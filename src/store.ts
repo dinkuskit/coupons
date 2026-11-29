@@ -4,7 +4,8 @@ import { DEFAULT_ZONE, validZone } from "./dates.js";
 import { isCoupon, keyOf, type Coupon, type Terms } from "./terms.js";
 
 /** A use held for one cart's checkout until it is paid, or at most 60 minutes (coupons-hold-20261124). */
-export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string }
+export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string; committed?: boolean }
+export const isCommittedHold = (hold: Hold): boolean => hold.committed !== false;
 /** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
 export interface Use { coupon: string; order: string; email?: string; test: boolean; at: string }
 /** Wrong codes from one cart or one connection, counted for an hour (coupons-guessing-20261124). */
@@ -202,6 +203,7 @@ async function holdsOf(ctx: PluginContext, coupon: string): Promise<SeenHold[] |
     const found = await db(ctx).holds.query({ where: { coupon }, limit: 100, ...(cursor ? { cursor } : {}) });
     for (const item of found.items) {
       const data = item.data;
+      if (data.committed === false) continue;
       rows.push({ id: item.id, cart: data.cart, ref: data.ref, ...(data.email ? { email: data.email } : {}), until: Date.parse(data.until) });
     }
     if (!found.hasMore || !found.cursor) return rows;
@@ -252,7 +254,7 @@ async function confirmLive(ctx: PluginContext, coupon: string, seen: SeenHold[],
   for (const hold of seen) {
     if (hold.until <= now) continue;
     const row = await db(ctx).holds.getVersioned(hold.id);
-    if (!row || row.value.coupon !== coupon || row.value.ref !== hold.ref || Date.parse(row.value.until) <= now) continue;
+    if (!row || row.value.coupon !== coupon || row.value.ref !== hold.ref || Date.parse(row.value.until) <= now || row.value.committed === false) continue;
     live.push({
       id: hold.id,
       cart: row.value.cart,
@@ -372,7 +374,7 @@ export async function settleLimitPaid(ctx: PluginContext, coupon: string): Promi
 /** True when this cart still has a live hold row for `ref`. An uncommitted claim has none. */
 async function persistedHold(ctx: PluginContext, coupon: string, cart: string, ref: string, now: number): Promise<boolean> {
   const page = await db(ctx).holds.query({ where: { coupon, cart }, limit: 5 });
-  return page.items.some(item => item.data.ref === ref && Date.parse(item.data.until) > now);
+  return page.items.some(item => item.data.ref === ref && item.data.committed !== false && Date.parse(item.data.until) > now);
 }
 
 /**
@@ -541,7 +543,7 @@ export async function claimShopper(ctx: PluginContext, coupon: string, email: st
 /** True when a live hold row still names this shopper slot's cart, ref and email. An uncommitted claim has none. */
 async function persistedShopperHold(ctx: PluginContext, coupon: string, email: string, slot: ShopperSlot, now: number): Promise<boolean> {
   const page = await db(ctx).holds.query({ where: { coupon, cart: slot.cart }, limit: 5 });
-  return page.items.some(item => item.data.ref === slot.ref && item.data.email === email && Date.parse(item.data.until) > now);
+  return page.items.some(item => item.data.ref === slot.ref && item.data.email === email && item.data.committed !== false && Date.parse(item.data.until) > now);
 }
 
 const sameSlot = (left: ShopperSlot, right: ShopperSlot) => left.cart === right.cart && left.ref === right.ref && left.until === right.until;

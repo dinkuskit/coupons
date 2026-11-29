@@ -1031,3 +1031,114 @@ test("a thrown final reservation read rolls the published one-use hold back", { 
   assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
   assert.deepEqual(await reserved(ctx, coupon.id), [await cartKey("cart-z")]);
 });
+test("subset retry does not adopt an uncommitted hold that later rolls back", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  const lanes = new AsyncLocalStorage();
+  const cartHash = await cartKey("cart-x");
+  let noted = false;
+  let paused = () => {};
+  const aPaused = new Promise(resolve => { paused = resolve; });
+  let resume = () => {};
+  const gate = new Promise(resolve => { resume = resolve; });
+  const publish = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  let aRef = null;
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    if (!noted && lanes.getStore() === "lane-a" && data?.coupon === bbb.id) {
+      noted = true;
+      paused();
+      await gate;
+      throw new Error("storage down");
+    }
+    const result = await publish(id, expected, data);
+    if (lanes.getStore() === "lane-a" && data?.coupon === aaa.id && result.applied) {
+      aRef = data.ref;
+    }
+    return result;
+  };
+  const aAsk = lanes.run("lane-a", () => ask(ctx, { cart: "cart-x", codes: ["AAA", "BBB"], hold: true }).catch(error => error));
+  await aPaused;
+  const snapshot = ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`);
+  assert.ok(snapshot, "AAA should be published before the pause");
+  assert.equal(snapshot.data.committed, false);
+  assert.equal(snapshot.data.ref, aRef);
+  const bResult = await lanes.run("lane-b", () => ask(ctx, { cart: "cart-x", codes: ["AAA"], hold: true }));
+  assert.equal(bResult.codes[0].ok, true, JSON.stringify(bResult.codes));
+  assert.notEqual(bResult.answer.ref, aRef, "subset retry must not adopt the uncommitted hold");
+  resume();
+  const aError = await aAsk;
+  assert.ok(aError instanceof Error && /storage down/.test(String(aError.message || aError)), JSON.stringify(aError));
+  const afterRollback = ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`);
+  assert.ok(afterRollback, "B's committed hold must survive A's rollback");
+  assert.equal(afterRollback.data.ref, bResult.answer.ref);
+  assert.notEqual(afterRollback.data.committed, false);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)), [bResult.answer.ref]);
+  assert.deepEqual(await reserved(ctx, bbb.id), []);
+  assert.equal(ctx.storage.holds.rows.has(`${cartHash}:${bbb.id}`), false);
+  const again = await ask(ctx, { cart: "cart-x", codes: ["AAA"], hold: true });
+  assert.equal(again.answer.ref, bResult.answer.ref);
+  const otherY = await ask(ctx, { cart: "cart-y", codes: ["AAA"], hold: true });
+  assert.equal(otherY.codes[0].reason, "used_up");
+});
+test("full-set retry does not adopt rows before the attempt commits", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  const lanes = new AsyncLocalStorage();
+  const cartHash = await cartKey("cart-x");
+  let published = false;
+  let aPaused = () => {};
+  const pausedGate = new Promise(resolve => { aPaused = resolve; });
+  let resume = () => {};
+  const gate = new Promise(resolve => { resume = resolve; });
+  let readsAfterPublish = 0;
+  const publish = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    const result = await publish(id, expected, data);
+    if (result.applied && lanes.getStore() === "lane-a" && (data.coupon === aaa.id || data.coupon === bbb.id)) {
+      const aaaRow = ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`);
+      const bbbRow = ctx.storage.holds.rows.get(`${cartHash}:${bbb.id}`);
+      if (aaaRow && bbbRow && aaaRow.data.ref === bbbRow.data.ref) published = true;
+    }
+    return result;
+  };
+  const getVersioned = ctx.kv.getVersioned.bind(ctx.kv);
+  ctx.kv.getVersioned = async key => {
+    if (published && lanes.getStore() === "lane-a" && key === `limit:${aaa.id}`) {
+      readsAfterPublish += 1;
+      if (readsAfterPublish === 1) {
+        aPaused();
+        await gate;
+        throw new Error("storage down");
+      }
+    }
+    return getVersioned(key);
+  };
+  const aAsk = lanes.run("lane-a", () => ask(ctx, { cart: "cart-x", codes: ["AAA", "BBB"], hold: true }).catch(error => error));
+  await pausedGate;
+  const aaaRow = ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`);
+  const bbbRow = ctx.storage.holds.rows.get(`${cartHash}:${bbb.id}`);
+  assert.ok(aaaRow && bbbRow, "attempt A should have published both rows before pausing");
+  assert.equal(aaaRow.data.ref, bbbRow.data.ref);
+  assert.equal(aaaRow.data.committed, false);
+  assert.equal(bbbRow.data.committed, false);
+  const aRef = aaaRow.data.ref;
+  const bResult = await lanes.run("lane-b", () => ask(ctx, { cart: "cart-x", codes: ["AAA", "BBB"], hold: true }));
+  assert.equal(bResult.codes.every(code => code.ok), true, JSON.stringify(bResult.codes));
+  assert.notEqual(bResult.answer.ref, aRef, "full-set retry must not adopt uncommitted rows");
+  resume();
+  const aError = await aAsk;
+  assert.ok(aError instanceof Error && /storage down/.test(String(aError.message || aError)), JSON.stringify(aError));
+  const finalAaa = ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`);
+  const finalBbb = ctx.storage.holds.rows.get(`${cartHash}:${bbb.id}`);
+  assert.ok(finalAaa && finalBbb, "B's committed rows must survive A's rollback");
+  assert.equal(finalAaa.data.ref, bResult.answer.ref);
+  assert.equal(finalBbb.data.ref, bResult.answer.ref);
+  assert.notEqual(finalAaa.data.committed, false);
+  assert.notEqual(finalBbb.data.committed, false);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)), [bResult.answer.ref]);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${bbb.id}`)), [bResult.answer.ref]);
+  const again = await ask(ctx, { cart: "cart-x", codes: ["AAA", "BBB"], hold: true });
+  assert.equal(again.answer.ref, bResult.answer.ref);
+});

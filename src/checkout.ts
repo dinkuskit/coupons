@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, reservationStands, restoreLimit, restoreShopper, sha256, shopperStands, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
+import { claimLimit, claimShopper, db, emailKey, findCode, isCommittedHold, newRef, releaseHoldRow, releaseShopper, reservationStands, restoreLimit, restoreShopper, sha256, shopperStands, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -241,7 +241,8 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
     const live = page.items.filter(item => Date.parse(item.data.until) > now);
     const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
-      new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
+      new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email) &&
+      live.every(item => isCommittedHold(item.data));
     if (same) return { ref: live[0]!.data.ref };
     // The ref names the coupons too, so the paid order is counted against them even after a rename.
     const ref = [newRef(), ...coupons].join("."), untilMs = now + HOLD_MS, until = new Date(untilMs).toISOString();
@@ -269,6 +270,7 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
         for (let attempt = 0; attempt < 4; attempt++) {
           const current = await db(ctx).holds.getVersioned(rowId);
           if (!current || current.value.ref !== ref) break;
+          if (current.value.committed === true) break;
           const priorRow = priorRows.get(id);
           const wrote = priorRow
             ? await db(ctx).holds.compareAndSet(rowId, current.revision, priorRow.value)
@@ -276,6 +278,26 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
           if (wrote.applied) break;
         }
       }
+    };
+    const commitRows = async (): Promise<boolean> => {
+      for (const id of published) {
+        const rowId = `${cart}:${id}`;
+        let ok = false;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const current = await db(ctx).holds.getVersioned(rowId);
+          if (!current || current.value.ref !== ref || current.value.committed === true) {
+            ok = Boolean(current && current.value.ref === ref && current.value.committed === true);
+            break;
+          }
+          const wrote = await db(ctx).holds.compareAndSet(rowId, current.revision, { ...current.value, committed: true });
+          if (wrote.applied) {
+            ok = true;
+            break;
+          }
+        }
+        if (!ok) return false;
+      }
+      return true;
     };
     const revert = async () => {
       await rollbackRows();
@@ -316,7 +338,7 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
         await releaseHoldRow(ctx, item.id, current.revision, current.value);
       }
       for (const { id, coupon } of accepted) {
-        const row = { coupon: id, cart, ref, ...(email ? { email } : {}), until };
+        const row: Hold = { coupon: id, cart, ref, ...(email ? { email } : {}), until, committed: false };
         if (!await generationStands(id, coupon, ref)) {
           conflict = true;
           break;
@@ -366,6 +388,17 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
       throw error;
     }
     if (conflict) {
+      await revert();
+      continue;
+    }
+    let committed = false;
+    try {
+      committed = await commitRows();
+    } catch (error) {
+      await revert();
+      throw error;
+    }
+    if (!committed) {
       await revert();
       continue;
     }
