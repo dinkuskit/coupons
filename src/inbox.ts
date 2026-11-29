@@ -84,10 +84,12 @@ interface Seen {
   code: Map<string, { id: string; coupon: Coupon } | null>;
 }
 
+/** Uses persisted so far in this delivery, counted as each write lands so a budget pause mid-order still reports them. */
+interface Progress { saved: number }
+
 /** Records one paid order's uses and drops its holds; a repeated delivery changes nothing. */
-async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paidUse>>, at: string, seen: Seen): Promise<number> {
+async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paidUse>>, at: string, seen: Seen, progress: Progress): Promise<void> {
   const email = use.email ? await emailKey(use.email) : undefined;
-  let saved = 0;
   // The coupons the hold named, so an edit, rename or turn-off since checkout never loses the use; else the codes.
   const named = (use.ref?.split(".").slice(1) ?? []).filter(id => /^c_[0-9a-f]{20}$/.test(id));
   let ids: string[];
@@ -105,7 +107,7 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
     if (alive === undefined) { alive = (await readCoupon(ctx, id)) !== null; seen.coupon.set(id, alive); }
     if (!alive) continue;
     const row = { coupon: id, order: use.order, ...(email ? { email } : {}), test: use.test, at };
-    if ((await db(ctx).uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) saved++;
+    if ((await db(ctx).uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) progress.saved++;
   }
   if (use.ref) {
     const holds = db(ctx).holds;
@@ -116,7 +118,6 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
       if (current?.value.ref === use.ref) await holds.compareAndDelete(id, current.revision);
     }
   }
-  return saved;
 }
 
 /** A fingerprint of the page the pause was stored against, so another page never inherits it. */
@@ -153,14 +154,14 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   const inner = metered(ctx, gate);
   const before = await inner.kv.getVersioned<unknown>(BOOKMARK);
   const now = new Date().toISOString();
-  let saved = 0;
+  const progress: Progress = { saved: 0 };
   let done = await partialOf(inner, after, items);
   const seen: Seen = { coupon: new Map(), code: new Map() };
   let over = false;
   for (let index = done; index < items.length; index++) {
     const use = paidUse(items[index]);
     try {
-      if (use) saved += await count(inner, use, now, seen);
+      if (use) await count(inner, use, now, seen, progress);
     } catch (error) {
       if (!(error instanceof OverBudget)) throw error;
       over = true;
@@ -168,6 +169,7 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
     }
     done = index + 1;
   }
+  const saved = progress.saved;
   // The bookmark moves only after the uses are saved, and only from the bookmark this batch was asked from.
   const current = typeof before?.value === "string" ? before.value : null;
   gate.limit = OPS;

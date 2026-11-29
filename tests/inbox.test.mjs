@@ -7,6 +7,7 @@ const routes = plugin.routes;
 const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), ctx);
 const save = async (ctx, fields) => (await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx)).coupon;
 const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
+const PARTIAL_KEY = `${BOOKMARK_KEY}:partial`;
 /** Every storage and kv call counted one; the `cap + 1`th call fails the way an exhausted D1 budget would. */
 const meter = (ctx, cap, state = { calls: 0 }) => {
   const gate = obj => new Proxy(obj, {
@@ -70,8 +71,8 @@ test("a payment after the hold lapsed still counts, even over the limit, and a r
   assert.equal(await used(ctx, coupon.id), 2);
 });
 
-test("a batch taller than the D1 budget still counts every paid order, one window at a time", async () => {
-  const ctx = store();
+/** Eight six-code test orders plus one real one-use order: 49 holds, taller than one 50-call window. */
+const tallBatch = async ctx => {
   const money = [];
   for (let i = 1; i <= 5; i++) {
     money.push(await save(ctx, { code: `A${i}`, percent: String(i), combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true }));
@@ -87,6 +88,12 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   }
   const { answer: last } = await routes["checkout/answer"].handler(storeCode({ cart: "real-9", codes: ["ONCE"], lines: lines(), hold: true }), ctx);
   items.push(paid("real-9", [{ from: "dinkus-coupons", ref: last.ref, codes: last.codes }]));
+  return { money, ship, ninth, items };
+};
+
+test("a batch taller than the D1 budget still counts every paid order, one window at a time", async () => {
+  const ctx = store();
+  const { money, ship, ninth, items } = await tallBatch(ctx);
   assert.equal(ctx.storage.holds.rows.size, 49);
   assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
   const state = { calls: 0 };
@@ -94,9 +101,11 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   // The courier re-reads the same page while the bookmark stands still, so each tick offers the same 9 orders.
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   let moved = false, ticks = 0, result;
+  const saves = [];
   while (!moved && ticks < 20) {
     state.calls = 0;
     result = await inbox(mctx, delivery);
+    saves.push(result.saved);
     assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
     ticks++;
     moved = result.moved;
@@ -105,6 +114,11 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   assert.equal(moved, true, "the batch must finish under the 50-call budget");
   assert.ok(ticks > 1, "the batch took more than one window");
   assert.equal(result.moved, true);
+  // The first window is interrupted during the second order's hold cleanup, after its 6 uses landed:
+  // the response must report those 6 alongside the first order's 6, not drop the interrupted order.
+  assert.equal(saves[0], 12, "the first interrupted delivery reports every use it persisted");
+  assert.equal(saves.reduce((sum, saved) => sum + saved, 0), 49, "saved across deliveries adds up to every persisted use");
+  assert.equal(saves.reduce((sum, saved) => sum + saved, 0), ctx.storage.uses.rows.size);
   // Test uses are kept but stay out of merchant counts; the one-use code counted exactly once.
   assert.equal(await used(ctx, ninth.id), 1);
   for (const coupon of [...money, ship]) assert.equal(await used(ctx, coupon.id), 0);
@@ -115,6 +129,50 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   // Replay adds no uses.
   assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
   assert.equal(await used(ctx, ninth.id), 1);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+});
+
+test("pre-budget inbox state without a resume cursor resumes without dropping or double-counting uses", async () => {
+  const ctx = store();
+  const { money, ship, ninth, items } = await tallBatch(ctx);
+  // State as the pre-change code left it: the first order was already counted (its uses are in and
+  // its holds are out), the bookmark never moved, and the resume-cursor key does not exist yet.
+  for (const coupon of [...money, ship]) {
+    await ctx.storage.uses.put(`test-1:${coupon.id}`, { coupon: coupon.id, order: "test-1", test: true, at: "2026-11-24T14:00:00.000Z" });
+  }
+  const firstRef = items[0].data.addons[0].ref;
+  for (const [key, row] of [...ctx.storage.holds.rows]) if (row.data.ref === firstRef) await ctx.storage.holds.delete(key);
+  assert.equal(ctx.storage.uses.rows.size, 6);
+  assert.equal(ctx.storage.holds.rows.size, 43);
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
+  assert.equal(await ctx.kv.get(PARTIAL_KEY), null, "no resume cursor exists before the change");
+  // A cursor-shaped value without the new fields must be ignored, not taken as orders already done.
+  await ctx.kv.set(PARTIAL_KEY, { after: null, done: 8 });
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  let moved = false, ticks = 0;
+  const saves = [];
+  while (!moved && ticks < 20) {
+    state.calls = 0;
+    const result = await inbox(mctx, delivery);
+    saves.push(result.saved);
+    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    ticks++;
+    moved = result.moved;
+    if (!moved) assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "the bookmark must not move before every use is saved");
+  }
+  assert.equal(moved, true, "the batch must finish under the 50-call budget");
+  assert.ok(ticks > 1, "the batch took more than one window");
+  // The 6 pre-existing uses are not counted again; every later use is counted exactly once.
+  assert.equal(saves.reduce((sum, saved) => sum + saved, 0), 43);
+  assert.equal(6 + saves.reduce((sum, saved) => sum + saved, 0), 49);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+  assert.equal(6 + saves.reduce((sum, saved) => sum + saved, 0), ctx.storage.uses.rows.size);
+  assert.equal(ctx.storage.holds.rows.size, 0, "every hold cleared with its use");
+  assert.equal(await used(ctx, ninth.id), 1);
+  // Replay adds no uses and reports none saved.
+  assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
   assert.equal(ctx.storage.uses.rows.size, 49);
 });
 
