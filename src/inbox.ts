@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, PluginRouteError } from "./checkout.js";
-import { db, emailKey, findCode, readCoupon } from "./store.js";
+import { db, emailKey, findCode, readCoupon, releaseHeld } from "./store.js";
 
 /**
  * Coupons' courier inbox (dinkuskit/courier docs/doors.md). Commerce's `order.paid` news, carried by the store's
@@ -62,9 +62,9 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
     const holds = db(ctx).holds;
     const page = await holds.query({ where: { ref: use.ref }, limit: 20 });
     for (const { id } of page.items) {
-      // A newer checkout can reuse this cart/coupon key after the old hold expires.
+      // A newer checkout can reuse this cart/coupon key after the old hold expires; only this ref's row is removed.
       const current = await holds.getVersioned(id);
-      if (current?.value.ref === use.ref) await holds.compareAndDelete(id, current.revision);
+      if (current?.value.ref === use.ref && (await holds.compareAndDelete(id, current.revision)).applied) await releaseHeld(ctx, current.value);
     }
   }
   return saved;

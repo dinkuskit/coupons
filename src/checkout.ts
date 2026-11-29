@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, findCode, newRef, sha256, type Guess } from "./store.js";
+import { claimShopper, db, emailKey, findCode, guardLimit, newRef, releaseHeld, releaseLimit, restoreShopper, sha256, takeExpiredHold, type Guess, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -200,27 +200,101 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     ...(priced.freeShipping ? { ship: "free" as const } : {}),
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
-  if (input.hold) answer.ref = await hold(ctx, cart, accepted.map(entry => entry.id), email, now);
+  if (input.hold) {
+    const reserved = await hold(ctx, cart, accepted, email, now);
+    if ("problem" in reserved) {
+      const failed = accepted.find(entry => entry.id === reserved.problem.id);
+      if (failed) results[failed.at] = { code: failed.coupon.code, ok: false, reason: reserved.problem.reason, message: MESSAGES[reserved.problem.reason]() };
+      return { codes: results as CodeResult[], answer: null };
+    }
+    answer.ref = reserved.ref;
+  }
   return { codes, answer };
 }
 
-/** Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time. */
-async function hold(ctx: PluginContext, cart: string, coupons: string[], email: string | undefined, now: number): Promise<string> {
+type LimitTake = "have" | "inc" | "inherit" | "full";
+
+/**
+ * Takes this cart's slot of a limited coupon. A live row is already counted. An expired row is removed and its
+ * counted slot is reused, so two checkouts racing to reclaim it cannot both keep a row. Otherwise the counter
+ * grows only while it is still under the coupon's remaining uses.
+ */
+async function takeLimit(ctx: PluginContext, coupon: string, cart: string, limit: number, now: number): Promise<LimitTake> {
+  const rowId = `${cart}:${coupon}`;
+  const own = await db(ctx).holds.get(rowId);
+  if (own && Date.parse(own.until) > now) return "have";
+  // Removing the expired row takes its counted slot. delete is once-only, so a second checkout
+  // reclaiming this same row does not get a slot of its own.
+  if (own && Date.parse(own.until) <= now && await db(ctx).holds.delete(rowId)) return "inherit";
+  if (await takeExpiredHold(ctx, coupon, now)) return "inherit";
+  const used = await db(ctx).uses.count({ coupon, test: false });
+  if (limit - used <= 0) return "full";
+  return await guardLimit(ctx, coupon, limit - used) ? "inc" : "full";
+}
+
+/**
+ * Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time.
+ * Limited coupons and one-use-per-shopper coupons are reserved before a row is written. If one code loses,
+ * the reservations taken earlier in this checkout are given back and no row is left behind.
+ */
+async function hold(ctx: PluginContext, cart: string, accepted: { id: string; coupon: Coupon }[], email: string | undefined, now: number): Promise<{ ref: string } | { problem: { id: string; reason: Reason } }> {
+  const coupons = accepted.map(entry => entry.id);
   const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
   const live = page.items.filter(item => Date.parse(item.data.until) > now);
   const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
     new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
-  if (same) return live[0]!.data.ref;
-  if (page.items.length) await db(ctx).holds.deleteMany(page.items.map(item => item.id));
+  if (same) return { ref: live[0]!.data.ref };
   // The ref names the coupons too, so the paid order is counted against them even after a rename.
   const ref = [newRef(), ...coupons].join("."), until = new Date(now + HOLD_MS).toISOString();
-  for (const coupon of coupons) await db(ctx).holds.put(`${cart}:${coupon}`, { coupon, cart, ref, ...(email ? { email } : {}), until });
-  return ref;
+  const undo: Array<() => Promise<void>> = [];
+  const revert = async () => {
+    for (const step of undo.reverse()) await step();
+  };
+  for (const { id, coupon } of accepted) {
+    if (coupon.oncePerShopper) {
+      if (!email) {
+        await revert();
+        return { problem: { id, reason: "needs_email" } };
+      }
+      const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
+      if (!claimed.ok) {
+        await revert();
+        return { problem: { id, reason: "used_by_you" } };
+      }
+      if (claimed.changed) {
+        const previous: ShopperUndo | null = claimed.previous;
+        undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+      }
+    }
+    if (coupon.limit !== undefined) {
+      const taken = await takeLimit(ctx, id, cart, coupon.limit, now);
+      if (taken === "full") {
+        await revert();
+        return { problem: { id, reason: "used_up" } };
+      }
+      if (taken === "inc" || taken === "inherit") undo.push(() => releaseLimit(ctx, id));
+    }
+  }
+  for (const item of page.items) {
+    if (coupons.includes(item.data.coupon)) continue;
+    const current = await db(ctx).holds.getVersioned(item.id);
+    if (!current || !(await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) continue;
+    await releaseHeld(ctx, current.value);
+  }
+  for (const id of coupons) await db(ctx).holds.put(`${cart}:${id}`, { coupon: id, cart, ref, ...(email ? { email } : {}), until });
+  return { ref };
 }
 
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
   const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  return page.items.length ? db(ctx).holds.deleteMany(page.items.map(item => item.id)) : 0;
+  let released = 0;
+  for (const item of page.items) {
+    const current = await db(ctx).holds.getVersioned(item.id);
+    if (!current || !(await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) continue;
+    released += 1;
+    await releaseHeld(ctx, current.value);
+  }
+  return released;
 }
 
 /** `POST checkout/release`: the payment page closed without a payment, so the cart's held uses go back. */

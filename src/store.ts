@@ -104,15 +104,184 @@ export async function countsOf(ctx: PluginContext, id: string, now = new Date().
 
 /** Deletes up to `rounds` pages of rows whose time has passed: ended holds and finished guess counts. */
 export async function sweep(ctx: PluginContext, rounds = 10): Promise<number> {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   let gone = 0;
-  for (const name of ["holds", "guesses"] as const) {
-    for (let round = 0; round < rounds; round++) {
-      const page = await db(ctx)[name].query({ where: { until: { lte: now } }, limit: 100 });
-      if (!page.items.length) break;
-      gone += await db(ctx)[name].deleteMany(page.items.map(item => item.id));
-      if (!page.hasMore) break;
+  for (let round = 0; round < rounds; round++) {
+    const page = await db(ctx).holds.query({ where: { until: { lte: now } }, limit: 100 });
+    if (!page.items.length) break;
+    let deleted = 0;
+    for (const item of page.items) {
+      const current = await db(ctx).holds.getVersioned(item.id);
+      // A replacement written since this page was read keeps its row and its counted slot.
+      if (!current || Date.parse(current.value.until) > nowMs) continue;
+      if (!(await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) continue;
+      deleted += 1;
+      await releaseHeld(ctx, current.value);
     }
+    gone += deleted;
+    if (!page.hasMore || deleted === 0) break;
+  }
+  for (let round = 0; round < rounds; round++) {
+    const page = await db(ctx).guesses.query({ where: { until: { lte: now } }, limit: 100 });
+    if (!page.items.length) break;
+    gone += await db(ctx).guesses.deleteMany(page.items.map(item => item.id));
+    if (!page.hasMore) break;
   }
   return gone;
+}
+
+/**
+ * Active reservations of one limited coupon, in one versioned counter. The count grows only by a
+ * compare-and-set that still sees room, so two checkouts cannot both take the last use. Expired rows
+ * stay counted until a checkout reclaims one or the sweep releases it.
+ */
+interface LimitCounter { active: number }
+const limitKey = (coupon: string) => `limit:${coupon}`;
+const shopperId = (coupon: string, email: string) => `shopper:${coupon}:${email}`;
+
+const isCounter = (value: unknown): value is LimitCounter =>
+  typeof value === "object" && value !== null && typeof (value as { active?: unknown }).active === "number";
+
+export interface ShopperSlot { cart: string; ref: string; until: string }
+export interface ShopperUndo { revision: string; value: ShopperSlot }
+
+const isSlot = (value: unknown): value is ShopperSlot => {
+  if (typeof value !== "object" || value === null) return false;
+  const slot = value as Record<string, unknown>;
+  return typeof slot.cart === "string" && typeof slot.ref === "string" && typeof slot.until === "string";
+};
+
+const slotOf = (slot: ShopperSlot): ShopperSlot => ({ cart: slot.cart, ref: slot.ref, until: slot.until });
+
+async function countCouponHolds(ctx: PluginContext, coupon: string): Promise<number> {
+  let total = 0;
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const found = await db(ctx).holds.query({ where: { coupon }, limit: 100, ...(cursor ? { cursor } : {}) });
+    total += found.items.length;
+    if (!found.hasMore || !found.cursor) return total;
+    cursor = found.cursor;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+const retryable = (error: unknown) => error instanceof Error && error.message.includes("must be retried");
+
+/** Creates the counter from the hold rows already stored. A lost create means another checkout wrote it. */
+async function prepareLimit(ctx: PluginContext, coupon: string): Promise<boolean> {
+  const key = limitKey(coupon);
+  const current = await ctx.kv.getVersioned<unknown>(key);
+  if (current && isCounter(current.value)) return true;
+  const active = await countCouponHolds(ctx, coupon);
+  if (!Number.isFinite(active)) return false;
+  await ctx.kv.compareAndSet(key, current?.revision ?? null, { active });
+  return true;
+}
+
+/** Grants one counted hold while the counter is still below `room`. False when the coupon is already full. */
+export async function guardLimit(ctx: PluginContext, coupon: string, room: number): Promise<boolean> {
+  if (!(room > 0)) return false;
+  const key = limitKey(coupon);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (!await prepareLimit(ctx, coupon)) return false;
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (!current || !isCounter(current.value)) continue;
+    if (current.value.active >= room) return false;
+    try {
+      if ((await ctx.kv.compareAndSet(key, current.revision, { active: current.value.active + 1 })).applied) return true;
+    } catch (error) {
+      if (attempt === 7 || !retryable(error)) throw error;
+    }
+  }
+  return false;
+}
+
+/** Gives back one counted hold. A missing counter, or one already at zero, is left as it is. */
+export async function releaseLimit(ctx: PluginContext, coupon: string): Promise<void> {
+  const key = limitKey(coupon);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (!current || !isCounter(current.value) || current.value.active <= 0) return;
+    try {
+      if ((await ctx.kv.compareAndSet(key, current.revision, { active: current.value.active - 1 })).applied) return;
+    } catch (error) {
+      if (attempt === 7 || !retryable(error)) throw error;
+    }
+  }
+}
+
+/** Takes one expired hold row for this coupon. The caller keeps its counted slot and writes the new row. */
+export async function takeExpiredHold(ctx: PluginContext, coupon: string, now: number): Promise<boolean> {
+  const at = new Date(now).toISOString();
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const found = await db(ctx).holds.query({ where: { coupon, until: { lte: at } }, limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const item of found.items) {
+      const current = await db(ctx).holds.getVersioned(item.id);
+      if (!current || Date.parse(current.value.until) > now) continue;
+      if ((await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) return true;
+    }
+    if (!found.hasMore || !found.cursor) return false;
+    cursor = found.cursor;
+  }
+  return false;
+}
+
+/**
+ * Reserves this shopper's one use. Two checkouts compare-and-set the same slot; the loser is `used_by_you`.
+ * An expired slot can be replaced, and only one replacement lands.
+ */
+export async function claimShopper(ctx: PluginContext, coupon: string, email: string, desired: ShopperSlot, now: number): Promise<{ ok: true; changed: boolean; previous: ShopperUndo | null } | { ok: false }> {
+  const key = shopperId(coupon, email);
+  const used = await db(ctx).uses.count({ coupon, email, test: false });
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (used > 0 && !(current && isSlot(current.value) && current.value.cart === desired.cart && Date.parse(current.value.until) > now)) return { ok: false };
+    if (!current) {
+      if ((await ctx.kv.compareAndSet(key, null, slotOf(desired))).applied) return { ok: true, changed: true, previous: null };
+      continue;
+    }
+    if (!isSlot(current.value)) {
+      if ((await ctx.kv.compareAndSet(key, current.revision, slotOf(desired))).applied) return { ok: true, changed: true, previous: null };
+      continue;
+    }
+    const slot = current.value;
+    const live = Date.parse(slot.until) > now;
+    if (live && slot.cart === desired.cart && slot.ref === desired.ref && slot.until === desired.until) return { ok: true, changed: false, previous: null };
+    if (live && slot.cart !== desired.cart) return { ok: false };
+    if ((await ctx.kv.compareAndSet(key, current.revision, slotOf(desired))).applied) {
+      return { ok: true, changed: true, previous: { revision: current.revision, value: slotOf(slot) } };
+    }
+  }
+  return { ok: false };
+}
+
+/** Puts a shopper slot back when a later code in the same checkout did not get a hold. */
+export async function restoreShopper(ctx: PluginContext, coupon: string, email: string, desired: ShopperSlot, previous: ShopperUndo | null): Promise<void> {
+  const key = shopperId(coupon, email);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (!current || !isSlot(current.value) || current.value.cart !== desired.cart || current.value.ref !== desired.ref) return;
+    const wrote = previous
+      ? await ctx.kv.compareAndSet(key, current.revision, previous.value)
+      : await ctx.kv.compareAndDelete(key, current.revision);
+    if (wrote.applied) return;
+  }
+}
+
+/** Drops the shopper slot when this hold is the one it names. A newer hold for the same shopper stays. */
+export async function releaseShopper(ctx: PluginContext, coupon: string, email: string, hold: { cart: string; ref: string }): Promise<void> {
+  const key = shopperId(coupon, email);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (!current || !isSlot(current.value) || current.value.cart !== hold.cart || current.value.ref !== hold.ref) return;
+    if ((await ctx.kv.compareAndDelete(key, current.revision)).applied) return;
+  }
+}
+
+/** Returns the counted slot and, when the hold names a shopper, that shopper's slot. */
+export async function releaseHeld(ctx: PluginContext, hold: Hold): Promise<void> {
+  await releaseLimit(ctx, hold.coupon);
+  if (hold.email) await releaseShopper(ctx, hold.coupon, hold.email, hold);
 }
