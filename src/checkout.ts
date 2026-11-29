@@ -20,7 +20,7 @@ export const CART_TRIES = 10;
 export const CONNECTION_TRIES = 50;
 const WAIT_MS = 60 * 60_000;
 
-export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later";
+export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "displaced";
 
 /**
  * A refusal, in the shape of EmDash's own route error. EmDash's sandbox passes only the words of a thrown error back
@@ -90,6 +90,7 @@ const MESSAGES: Record<Reason, (coupon?: Coupon) => string> = {
   not_combinable: () => "This code can't be used with your other codes.",
   needs_email: () => "Enter your email to use this code.",
   try_later: () => "Too many codes were tried. Try again in an hour.",
+  displaced: () => "Another code already covers these items.",
 };
 
 export type CodeResult = { code: string; ok: true; off: string; freeShipping: boolean } | { code: string; ok: false; reason: Reason; message: string };
@@ -138,8 +139,10 @@ async function taken(ctx: PluginContext, id: string, coupon: Coupon, cart: strin
 
 /**
  * `POST checkout/answer`: checks the typed codes against the cart's lines and prices them. With `hold`, which the
- * store sends as checkout starts, it holds uses only when every distinct code applies and names the hold in
- * `ref`. A refused checkout still gets the per-code results, but no answer for Commerce.
+ * store sends as checkout starts, it holds a use of each code that applies and names the hold in `ref`. A product
+ * code that lost every line it could discount, and does not waive shipping, is `displaced`: the shopper sees it,
+ * and it is left out of the answer, so it is not held or counted. A refused checkout still gets the per-code
+ * results, but no answer for Commerce.
  */
 export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null }> {
   const input = ask(storeOnly(route));
@@ -184,23 +187,30 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   }
 
   const priced = price(accepted.map(entry => entry.coupon), input.lines);
+  const kept: typeof accepted = [];
   accepted.forEach((entry, index) => {
+    if (priced.displaced[index]) {
+      results[entry.at] = { code: entry.coupon.code, ok: false, reason: "displaced", message: MESSAGES.displaced() };
+      return;
+    }
     results[entry.at] = { code: entry.coupon.code, ok: true, off: String(priced.byCoupon[index]), freeShipping: entry.coupon.freeShipping };
+    kept.push(entry);
   });
   const codes = results as CodeResult[];
   // A refusal stops checkout. Keep the preview, but don't acquire or replace a hold for a payment that won't start.
-  if (input.hold && codes.some(result => !result.ok)) return { codes, answer: null };
-  if (!accepted.length) {
+  // `displaced` is not a refusal: the other codes still apply, and the replaced code is not held.
+  if (input.hold && codes.some(result => !result.ok && result.reason !== "displaced")) return { codes, answer: null };
+  if (!kept.length) {
     if (input.hold) await releaseCart(ctx, cart);
     return { codes, answer: null };
   }
   const answer: AddonAnswer = {
     from: ADDON,
-    codes: accepted.map(entry => entry.coupon.code),
-    ...(priced.freeShipping ? { ship: "free" as const } : {}),
+    codes: kept.map(entry => entry.coupon.code),
+    ...(kept.some(entry => entry.coupon.freeShipping) ? { ship: "free" as const } : {}),
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
-  if (input.hold) answer.ref = await hold(ctx, cart, accepted.map(entry => entry.id), email, now);
+  if (input.hold) answer.ref = await hold(ctx, cart, kept.map(entry => entry.id), email, now);
   return { codes, answer };
 }
 
