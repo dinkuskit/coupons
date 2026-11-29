@@ -261,4 +261,3 @@ export function factsOf(coupon: Coupon, zone: string): Array<[string, string]> {
     ["Combines with", combines.length ? combines.join(", ") : "No other codes"],
   ];
 }
-

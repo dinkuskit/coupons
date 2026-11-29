@@ -34,7 +34,7 @@ test("a pre-change store keeps live holds, ignores expired ones, and still check
   const checkout = await ask(ctx, { cart: "cart-new", codes: ["KEEP"], hold: true });
   assert.equal(checkout.codes[0].ok, true, JSON.stringify(checkout.codes));
   const upgraded = await ctx.kv.get(`limit:${coupon.id}`);
-  assert.equal(upgraded.version, 2);
+  assert.equal(upgraded.version, 3);
   assert.equal(upgraded.active, undefined);
   assert.equal(Object.hasOwn(upgraded.carts, live.id), true);
   assert.equal(upgraded.carts[live.id].ref, live.ref);
@@ -68,7 +68,7 @@ test("a pre-change store keeps live holds, ignores expired ones, and still check
   const second = await ask(counted, { cart: "cart-new", codes: ["OLD"], hold: true });
   assert.equal(second.codes[0].ok, true, JSON.stringify(second.codes));
   const rebuilt = await counted.kv.get(`limit:${old.id}`);
-  assert.equal(rebuilt.version, 2);
+  assert.equal(rebuilt.version, 3);
   assert.equal(rebuilt.active, undefined);
   assert.equal(rebuilt.carts[kept.id].ref, kept.ref);
   assert.equal(Object.hasOwn(rebuilt.carts, lapsed.id), false);
@@ -84,7 +84,7 @@ test("a pre-change store keeps live holds, ignores expired ones, and still check
   const reclaimed = await ask(open, { cart: "cart-new", codes: ["ONCE"], hold: true });
   assert.equal(reclaimed.codes[0].ok, true, JSON.stringify(reclaimed.codes));
   const freed = await open.kv.get(`limit:${once.id}`);
-  assert.equal(freed.version, 2);
+  assert.equal(freed.version, 3);
   assert.equal(freed.active, undefined);
   assert.equal(Object.hasOwn(freed.carts, gone.id), false);
   assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-new" }), open), { released: 1 });
@@ -99,4 +99,58 @@ test("a pre-change store keeps live holds, ignores expired ones, and still check
   assert.equal(open.storage.holds.rows.size, 0);
   assert.deepEqual(Object.keys((await open.kv.get(`limit:${once.id}`)).carts), []);
   assert.equal((await ask(open, { cart: "cart-last", codes: ["ONCE"], hold: true })).codes[0].reason, "used_up");
+});
+test("paid uses and a version 2 book upgrade in place, and release races reserve on a pre-upgrade store", { timeout: 10_000 }, async () => {
+  const future = new Date(Date.now() + 60_000).toISOString();
+
+  // A version 2 cart-keyed book has no paid count: a recorded paid use plus its live reservation fill a
+  // two-use coupon, and the refused claim still upgrades the book in place with the paid use seeded.
+  const seeded = store();
+  const two = await save(seeded, { code: "TWO", limit: "2" });
+  const keptLive = await plant(seeded, two.id, "cart-live", future);
+  await seeded.storage.uses.put(`order-0:${two.id}`, { coupon: two.id, order: "order-0", test: false, at: "2026-11-24T15:00:00.000Z" });
+  await seeded.kv.set(`limit:${two.id}`, { version: 2, carts: { [keptLive.id]: { expiresAt: Date.parse(future), ref: keptLive.ref } } });
+  assert.equal((await ask(seeded, { cart: "cart-new", codes: ["TWO"], hold: true })).codes[0].reason, "used_up");
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-live" }), seeded), { released: 1 });
+  const upgradedBook = await seeded.kv.get(`limit:${two.id}`);
+  assert.equal(upgradedBook.version, 3);
+  assert.equal(upgradedBook.paid, 1);
+  assert.deepEqual(Object.keys(upgradedBook.carts), []);
+  assert.equal((await ask(seeded, { cart: "cart-new", codes: ["TWO"], hold: true })).codes[0].ok, true);
+  assert.equal((await ask(seeded, { cart: "cart-more", codes: ["TWO"], hold: true })).codes[0].reason, "used_up");
+
+  // No book at all, one paid use and one live pre-upgrade hold on a three-use coupon. A release paused
+  // just before it deletes the legacy row must already have joined first initialization: the reserve
+  // that lands meanwhile must not copy the released cart into the new book as a phantom.
+  const ctx = store();
+  const three = await save(ctx, { code: "THREE", limit: "3" });
+  const legacy = await plant(ctx, three.id, "cart-legacy", future);
+  await ctx.storage.uses.put(`order-0:${three.id}`, { coupon: three.id, order: "order-0", test: false, at: "2026-11-24T15:00:00.000Z" });
+  assert.equal(await ctx.kv.get(`limit:${three.id}`), null);
+  let paused = () => {};
+  const releasePaused = new Promise(resolve => { paused = resolve; });
+  let resume = () => {};
+  const releaseGate = new Promise(resolve => { resume = resolve; });
+  let noted = false;
+  const compareAndDelete = ctx.storage.holds.compareAndDelete.bind(ctx.storage.holds);
+  ctx.storage.holds.compareAndDelete = async (id, expected) => {
+    if (!noted) {
+      noted = true;
+      paused();
+      await releaseGate;
+    }
+    return compareAndDelete(id, expected);
+  };
+  const releasing = routes["checkout/release"].handler(storeCode({ cart: "cart-legacy" }), ctx);
+  await releasePaused;
+  assert.equal((await ask(ctx, { cart: "cart-b", codes: ["THREE"], hold: true })).codes[0].ok, true);
+  resume();
+  assert.deepEqual(await releasing, { released: 1 });
+  const book = await ctx.kv.get(`limit:${three.id}`);
+  assert.equal(book.version, 3);
+  assert.equal(book.paid, 1);
+  assert.equal(Object.hasOwn(book.carts, legacy.id), false);
+  assert.equal(Object.keys(book.carts).length, 1);
+  assert.equal((await ask(ctx, { cart: "cart-c", codes: ["THREE"], hold: true })).codes[0].ok, true);
+  assert.equal((await ask(ctx, { cart: "cart-d", codes: ["THREE"], hold: true })).codes[0].reason, "used_up");
 });

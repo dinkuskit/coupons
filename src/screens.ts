@@ -158,4 +158,3 @@ export function formScreen(mode: FormMode, draft: Draft, zone: string, problems:
 export function goneScreen(): BlockResponse {
   return page([{ type: "header", text: "Coupons" }, banner("That coupon is no longer here", "Go back to the list and open it again."), { type: "actions", elements: [button("Back to coupons", "list")] }]);
 }
-

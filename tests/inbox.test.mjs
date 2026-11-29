@@ -78,9 +78,14 @@ for (const when of ["after the ref query", "after the revision read"]) {
       };
     } else {
       const getVersioned = holds.getVersioned;
+      let replacing = false;
       holds.getVersioned = async id => {
         const snapshot = await getVersioned(id);
-        if (snapshot?.value.ref === previous.ref) await replace();
+        // One replacement only: the replacing checkout reads the same row's revision to publish over it.
+        if (!replacing && snapshot?.value.ref === previous.ref) {
+          replacing = true;
+          await replace();
+        }
         return snapshot;
       };
     }

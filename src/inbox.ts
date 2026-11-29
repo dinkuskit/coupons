@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, PluginRouteError } from "./checkout.js";
-import { db, emailKey, findCode, readCoupon, releaseHoldRow } from "./store.js";
+import { db, emailKey, findCode, readCoupon, releaseHoldRow, settleLimitPaid } from "./store.js";
 
 /**
  * Coupons' courier inbox (dinkuskit/courier docs/doors.md). Commerce's `order.paid` news, carried by the store's
@@ -54,9 +54,15 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   const named = (use.ref?.split(".").slice(1) ?? []).filter(id => /^c_[0-9a-f]{20}$/.test(id));
   const ids = named.length ? named : (await Promise.all(use.codes.map(code => findCode(ctx, code)))).flatMap(found => (found ? [found.id] : []));
   for (const id of new Set(ids)) {
-    if (!await readCoupon(ctx, id)) continue;
+    const coupon = await readCoupon(ctx, id);
+    if (!coupon) continue;
     const row = { coupon: id, order: use.order, ...(email ? { email } : {}), test: use.test, at };
     if ((await db(ctx).uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) saved++;
+    // Settlement ordering: the paid use is stored first, then the reservation book is settled under its
+    // revision, and only then is the hold released below. A claim that read the older revision fails its
+    // compare-and-set and retries with this use counted, instead of granting from a stale count. Settling
+    // also runs on a repeated delivery, so a delivery that stopped after saving the use still finishes it.
+    if (!row.test && coupon.limit !== undefined) await settleLimitPaid(ctx, id);
   }
   if (use.ref) {
     const holds = db(ctx).holds;

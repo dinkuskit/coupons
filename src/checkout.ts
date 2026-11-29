@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, restoreLimit, restoreShopper, sha256, type Guess, type LimitReservation, type ShopperUndo } from "./store.js";
+import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, restoreLimit, restoreShopper, sha256, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -230,69 +230,110 @@ async function takeLimit(ctx: PluginContext, coupon: string, cart: string, limit
  */
 async function hold(ctx: PluginContext, cart: string, accepted: { id: string; coupon: Coupon }[], email: string | undefined, now: number): Promise<{ ref: string } | { problem: { id: string; reason: Reason } }> {
   const coupons = accepted.map(entry => entry.id);
-  const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  const live = page.items.filter(item => Date.parse(item.data.until) > now);
-  const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
-    new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
-  if (same) return { ref: live[0]!.data.ref };
-  // The ref names the coupons too, so the paid order is counted against them even after a rename.
-  const ref = [newRef(), ...coupons].join("."), untilMs = now + HOLD_MS, until = new Date(untilMs).toISOString();
-  const desired: LimitReservation = { expiresAt: untilMs, ref, ...(email ? { email } : {}) };
-  const undo: Array<() => Promise<void>> = [];
-  const revert = async () => {
-    for (const step of [...undo].reverse()) await step();
-  };
-  const prior = new Map(page.items.map(item => [item.data.coupon, item.data]));
-  try {
-    for (const { id, coupon } of accepted) {
-      if (coupon.oncePerShopper) {
-        if (!email) {
-          await revert();
-          return { problem: { id, reason: "needs_email" } };
-        }
-        const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
-        if (!claimed.ok) {
-          await revert();
-          return { problem: { id, reason: "used_by_you" } };
-        }
-        if (claimed.changed) {
-          const previous: ShopperUndo | null = claimed.previous;
-          undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+  for (let tries = 0; tries < 4; tries++) {
+    const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
+    const live = page.items.filter(item => Date.parse(item.data.until) > now);
+    const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
+      new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
+    if (same) return { ref: live[0]!.data.ref };
+    // The ref names the coupons too, so the paid order is counted against them even after a rename.
+    const ref = [newRef(), ...coupons].join("."), untilMs = now + HOLD_MS, until = new Date(untilMs).toISOString();
+    const desired: LimitReservation = { expiresAt: untilMs, ref, ...(email ? { email } : {}) };
+    const undo: Array<() => Promise<void>> = [];
+    const published: string[] = [];
+    // The revision each row had when this attempt read the cart. Publication compare-and-sets that
+    // revision, so of two overlapping attempts for one cart only the first to publish a row lands; the
+    // other rolls its reservations back and retries, where the winner's hold is the `same` hold above.
+    // An older attempt can therefore never publish over a newer claim and leave the row and the
+    // reservation book naming different refs.
+    const priorRows = new Map<string, { revision: string; value: Hold } | null>();
+    for (const id of coupons) priorRows.set(id, await db(ctx).holds.getVersioned(`${cart}:${id}`));
+    // Rows this attempt published go back with its reservations: a prior row is restored as it was, a
+    // brand-new row is deleted, and a row a concurrent attempt has since replaced is left alone. Rows go
+    // back before reservations, so restoring the prior reservation can still find its live hold row.
+    const rollbackRows = async () => {
+      for (const id of [...published].reverse()) {
+        const rowId = `${cart}:${id}`;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const current = await db(ctx).holds.getVersioned(rowId);
+          if (!current || current.value.ref !== ref) break;
+          const priorRow = priorRows.get(id);
+          const wrote = priorRow
+            ? await db(ctx).holds.compareAndSet(rowId, current.revision, priorRow.value)
+            : await db(ctx).holds.compareAndDelete(rowId, current.revision);
+          if (wrote.applied) break;
         }
       }
-      if (coupon.limit !== undefined) {
-        const taken = await takeLimit(ctx, id, cart, coupon.limit, desired, now);
-        if (!taken.ok) {
-          await revert();
-          return { problem: { id, reason: "used_up" } };
-        }
-        if (taken.undo) undo.push(taken.undo);
-      }
-    }
-    for (const item of page.items) {
-      if (coupons.includes(item.data.coupon)) continue;
-      const current = await db(ctx).holds.getVersioned(item.id);
-      if (!current) continue;
-      await releaseHoldRow(ctx, item.id, current.revision, current.value);
-    }
-    for (const id of coupons) await db(ctx).holds.put(`${cart}:${id}`, { coupon: id, cart, ref, ...(email ? { email } : {}), until });
-  } catch (error) {
-    await revert();
-    throw error;
-  }
-  // The new row is in place. The shopper this cart used to name is no longer holding it.
-  // That cleanup is best-effort: the replacement hold is already stored, so a storage error must not
-  // make this checkout look failed. A release of a hold that still names the old slot can try again.
-  for (const id of coupons) {
-    const previous = prior.get(id);
-    if (!previous?.email || previous.email === email) continue;
+    };
+    const revert = async () => {
+      await rollbackRows();
+      for (const step of [...undo].reverse()) await step();
+    };
+    const prior = new Map(page.items.map(item => [item.data.coupon, item.data]));
+    let conflict = false;
     try {
-      await releaseShopper(ctx, id, previous.email, previous);
-    } catch {
-      // The previous shopper slot stays until its time passes.
+      for (const { id, coupon } of accepted) {
+        if (coupon.oncePerShopper) {
+          if (!email) {
+            await revert();
+            return { problem: { id, reason: "needs_email" } };
+          }
+          const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
+          if (!claimed.ok) {
+            await revert();
+            return { problem: { id, reason: "used_by_you" } };
+          }
+          if (claimed.changed) {
+            const previous: ShopperUndo | null = claimed.previous;
+            undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+          }
+        }
+        if (coupon.limit !== undefined) {
+          const taken = await takeLimit(ctx, id, cart, coupon.limit, desired, now);
+          if (!taken.ok) {
+            await revert();
+            return { problem: { id, reason: "used_up" } };
+          }
+          if (taken.undo) undo.push(taken.undo);
+        }
+      }
+      for (const item of page.items) {
+        if (coupons.includes(item.data.coupon)) continue;
+        const current = await db(ctx).holds.getVersioned(item.id);
+        if (!current) continue;
+        await releaseHoldRow(ctx, item.id, current.revision, current.value);
+      }
+      for (const id of coupons) {
+        const row = { coupon: id, cart, ref, ...(email ? { email } : {}), until };
+        if (!(await db(ctx).holds.compareAndSet(`${cart}:${id}`, priorRows.get(id)?.revision ?? null, row)).applied) {
+          conflict = true;
+          break;
+        }
+        published.push(id);
+      }
+    } catch (error) {
+      await revert();
+      throw error;
     }
+    if (conflict) {
+      await revert();
+      continue;
+    }
+    // The new row is in place. The shopper this cart used to name is no longer holding it.
+    // That cleanup is best-effort: the replacement hold is already stored, so a storage error must not
+    // make this checkout look failed. A release of a hold that still names the old slot can try again.
+    for (const id of coupons) {
+      const previous = prior.get(id);
+      if (!previous?.email || previous.email === email) continue;
+      try {
+        await releaseShopper(ctx, id, previous.email, previous);
+      } catch {
+        // The previous shopper slot stays until its time passes.
+      }
+    }
+    return { ref };
   }
-  return { ref };
+  throw new Error("The coupon hold could not be placed and must be retried.");
 }
 
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
@@ -312,4 +353,3 @@ export async function releaseCheckout(route: SandboxedRouteContext, ctx: PluginC
   if (!keysAre(input, ["cart"], ["cart"]) || !text(input.cart, 200)) bad("Send { cart }.");
   return { released: await releaseCart(ctx, await sha256(`cart:${input.cart}`)) };
 }
-
