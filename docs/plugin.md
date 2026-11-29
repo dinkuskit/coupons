@@ -109,7 +109,9 @@ cart's held uses go back. Holds lapse on their own after 60 minutes.
 Commerce (`dinkus-commerce`) for `order.paid`, 50 at a time; `deliver` counts
 each order whose `addons` include `dinkus-coupons`. The ref names the coupons
 it held, so a rename after checkout never loses a use. The bookmark moves only
-after the uses are saved.
+after the uses are saved. A batch taller than one invocation's D1 budget
+pauses where it stopped, keeps the bookmark, and resumes there on the next
+tick; it never skips an unsaved use to move the bookmark.
 
 ## The owner's page and agent tools
 

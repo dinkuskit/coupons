@@ -6,6 +6,22 @@ import { courier, lines, owner, storeCode, store } from "./store.mjs";
 const routes = plugin.routes;
 const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), ctx);
 const save = async (ctx, fields) => (await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx)).coupon;
+const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
+/** Every storage and kv call counted one; the `cap + 1`th call fails the way an exhausted D1 budget would. */
+const meter = (ctx, cap, state = { calls: 0 }) => {
+  const gate = obj => new Proxy(obj, {
+    get: (target, prop) => {
+      const value = target[prop];
+      return typeof value === "function" ? async (...args) => {
+        if (++state.calls > cap) throw new Error("D1 budget exceeded");
+        return value.apply(target, args);
+      } : value;
+    },
+  });
+  const storage = {};
+  for (const [name, collection] of Object.entries(ctx.storage)) storage[name] = gate(collection);
+  return { ...ctx, storage, kv: gate(ctx.kv) };
+};
 const paid = (orderId, addons, over = {}) => ({ id: `${orderId}:paid`, at: "2026-11-24T15:00:00.000Z",
   data: { orderId, number: 1001, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "12600" }, addons, ...over } });
 const used = async (ctx, id) => (await routes["tools/get"].handler(owner({ id }), ctx)).coupon.used;
@@ -52,6 +68,75 @@ test("a payment after the hold lapsed still counts, even over the limit, and a r
     paid("order-a", [{ from: "dinkus-coupons", ref: first.answer.ref, codes: ["LAST"] }]),
   ] });
   assert.equal(await used(ctx, coupon.id), 2);
+});
+
+test("a batch taller than the D1 budget still counts every paid order, one window at a time", async () => {
+  const ctx = store();
+  const money = [];
+  for (let i = 1; i <= 5; i++) {
+    money.push(await save(ctx, { code: `A${i}`, percent: String(i), combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true }));
+  }
+  const ship = await save(ctx, { code: "SHIPX", discount: "none", freeShipping: true, combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true });
+  const ninth = await save(ctx, { code: "ONCE", limit: "1" });
+  const six = [...money, ship].map(coupon => coupon.code);
+  const items = [];
+  for (let i = 1; i <= 8; i++) {
+    const { answer } = await routes["checkout/answer"].handler(storeCode({ cart: `test-${i}`, codes: six, lines: lines(), hold: true }), ctx);
+    assert.equal(answer.codes.length, 6);
+    items.push(paid(`test-${i}`, [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }], { test: true }));
+  }
+  const { answer: last } = await routes["checkout/answer"].handler(storeCode({ cart: "real-9", codes: ["ONCE"], lines: lines(), hold: true }), ctx);
+  items.push(paid("real-9", [{ from: "dinkus-coupons", ref: last.ref, codes: last.codes }]));
+  assert.equal(ctx.storage.holds.rows.size, 49);
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  // The courier re-reads the same page while the bookmark stands still, so each tick offers the same 9 orders.
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  let moved = false, ticks = 0, result;
+  while (!moved && ticks < 20) {
+    state.calls = 0;
+    result = await inbox(mctx, delivery);
+    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    ticks++;
+    moved = result.moved;
+    if (!moved) assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "the bookmark must not move before every use is saved");
+  }
+  assert.equal(moved, true, "the batch must finish under the 50-call budget");
+  assert.ok(ticks > 1, "the batch took more than one window");
+  assert.equal(result.moved, true);
+  // Test uses are kept but stay out of merchant counts; the one-use code counted exactly once.
+  assert.equal(await used(ctx, ninth.id), 1);
+  for (const coupon of [...money, ship]) assert.equal(await used(ctx, coupon.id), 0);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+  assert.equal(ctx.storage.holds.rows.size, 0, "every hold cleared with its use");
+  const late = await routes["checkout/answer"].handler(storeCode({ cart: "late", codes: ["ONCE"], lines: lines() }), ctx);
+  assert.equal(late.codes[0].reason, "used_up");
+  // Replay adds no uses.
+  assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
+  assert.equal(await used(ctx, ninth.id), 1);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+});
+
+test("a failure mid-batch never advances the bookmark, and the batch still finishes", async () => {
+  const ctx = store();
+  await save(ctx, { code: "MID", percent: "10" });
+  const items = [];
+  for (let i = 1; i <= 3; i++) {
+    const { answer } = await routes["checkout/answer"].handler(storeCode({ cart: `m-${i}`, codes: ["MID"], lines: lines(), hold: true }), ctx);
+    items.push(paid(`order-${i}`, [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }]));
+  }
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  const fragile = meter(ctx, 5);
+  await assert.rejects(inbox(fragile, delivery), /D1 budget exceeded/);
+  assert.equal(ctx.storage.uses.rows.size, 1, "the first use landed before the failure");
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "a failure mid-batch advances no bookmark");
+  const done = await inbox(ctx, delivery);
+  assert.equal(done.moved, true);
+  assert.equal(ctx.storage.uses.rows.size, 3);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
+  assert.equal(ctx.storage.uses.rows.size, 3);
 });
 
 for (const when of ["after the ref query", "after the revision read"]) {

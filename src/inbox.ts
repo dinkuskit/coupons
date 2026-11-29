@@ -1,6 +1,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, PluginRouteError } from "./checkout.js";
 import { db, emailKey, findCode, readCoupon } from "./store.js";
+import { keyOf, type Coupon } from "./terms.js";
 
 /**
  * Coupons' courier inbox (dinkuskit/courier docs/doors.md). Commerce's `order.paid` news, carried by the store's
@@ -15,6 +16,10 @@ const MAX_ITEMS = 100;
 const LAST_VISIT = "courier:last-visit";
 const BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(TOPIC)}`;
 const LATE_AFTER_MS = 5 * 60_000;
+/** Every storage or kv call is one D1 query and an invocation holds about 50; 45 leaves room for the runtime's own. */
+const OPS = 45;
+/** Where a tall batch paused; the courier re-offers the same page, so the next tick starts there, not at its start. */
+const PARTIAL = `${BOOKMARK}:partial`;
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
@@ -46,15 +51,59 @@ function request(route: SandboxedRouteContext): Record<string, unknown> {
   return input;
 }
 
+/** Every call under one invocation counts against its D1 budget, and the call past the budget stops the batch, not the process. */
+interface Gate { used: number; limit: number }
+class OverBudget extends Error { override name = "OverBudget"; }
+
+/** The same context counting its own calls, so a tall batch pauses before the budget fails it. */
+function metered(ctx: PluginContext, gate: Gate): PluginContext {
+  const hit = (run: () => Promise<unknown>): Promise<unknown> => {
+    if (gate.used >= gate.limit) throw new OverBudget();
+    gate.used++;
+    return run();
+  };
+  const wrap = (owner: object): object => new Proxy(owner, {
+    get: (target, prop) => {
+      const value = (target as Record<string | symbol, unknown>)[prop];
+      return typeof value === "function"
+        ? (...args: unknown[]) => hit(() => (value as (...a: unknown[]) => Promise<unknown>).apply(target, args))
+        : value;
+    },
+  });
+  const inner = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx) as PluginContext;
+  const storage: Record<string, object> = {};
+  for (const [name, collection] of Object.entries(ctx.storage as Record<string, object>)) storage[name] = wrap(collection);
+  inner.storage = storage as PluginContext["storage"];
+  inner.kv = wrap(ctx.kv as object) as PluginContext["kv"];
+  return inner;
+}
+
+/** What one batch learned about its coupons, so the ninth order does not re-read what the first read. */
+interface Seen {
+  coupon: Map<string, boolean>;
+  code: Map<string, { id: string; coupon: Coupon } | null>;
+}
+
 /** Records one paid order's uses and drops its holds; a repeated delivery changes nothing. */
-async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paidUse>>, at: string): Promise<number> {
+async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paidUse>>, at: string, seen: Seen): Promise<number> {
   const email = use.email ? await emailKey(use.email) : undefined;
   let saved = 0;
   // The coupons the hold named, so an edit, rename or turn-off since checkout never loses the use; else the codes.
   const named = (use.ref?.split(".").slice(1) ?? []).filter(id => /^c_[0-9a-f]{20}$/.test(id));
-  const ids = named.length ? named : (await Promise.all(use.codes.map(code => findCode(ctx, code)))).flatMap(found => (found ? [found.id] : []));
+  let ids: string[];
+  if (named.length) ids = named;
+  else {
+    ids = [];
+    for (const code of use.codes) {
+      let hit = seen.code.get(keyOf(code));
+      if (hit === undefined) { hit = await findCode(ctx, code); seen.code.set(keyOf(code), hit); }
+      if (hit) ids.push(hit.id);
+    }
+  }
   for (const id of new Set(ids)) {
-    if (!await readCoupon(ctx, id)) continue;
+    let alive = seen.coupon.get(id);
+    if (alive === undefined) { alive = (await readCoupon(ctx, id)) !== null; seen.coupon.set(id, alive); }
+    if (!alive) continue;
     const row = { coupon: id, order: use.order, ...(email ? { email } : {}), test: use.test, at };
     if ((await db(ctx).uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) saved++;
   }
@@ -70,6 +119,22 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   return saved;
 }
 
+/** A fingerprint of the page the pause was stored against, so another page never inherits it. */
+const tagOf = (items: unknown[]): string => {
+  let hash = 2166136261;
+  const page = JSON.stringify(items);
+  for (let index = 0; index < page.length; index++) { hash ^= page.charCodeAt(index); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(36);
+};
+
+/** How many of this exact page the last tick counted, or 0 when there is nothing to resume. */
+async function partialOf(ctx: PluginContext, after: string | null, items: unknown[]): Promise<number> {
+  const value = await ctx.kv.get<unknown>(PARTIAL);
+  if (record(value) && value.after === after && value.tag === tagOf(items) && typeof value.done === "number" &&
+    Number.isSafeInteger(value.done) && value.done >= 0 && value.done <= items.length) return value.done;
+  return 0;
+}
+
 /** `POST courier/inbox`: says what Coupons listens to, then takes each batch of paid orders. */
 export async function courierInbox(route: SandboxedRouteContext, ctx: PluginContext): Promise<unknown> {
   const input = request(route);
@@ -83,17 +148,37 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   if (from !== SENDER || topic !== TOPIC) throw new PluginRouteError("UNWANTED_TOPIC", "Coupons only takes paid orders from Commerce.", 400);
   if (!Array.isArray(items) || items.length > MAX_ITEMS) throw new PluginRouteError("BAD_COURIER_REQUEST", "A delivery needs at most 100 items.", 400);
   const after = typeof input.after === "string" ? input.after : null, next = typeof input.next === "string" ? input.next : null;
-  const before = await ctx.kv.getVersioned<unknown>(BOOKMARK);
+  // Two calls stay in hand for the page's own bookkeeping, after the orders stop the budget.
+  const gate: Gate = { used: 0, limit: OPS - 2 };
+  const inner = metered(ctx, gate);
+  const before = await inner.kv.getVersioned<unknown>(BOOKMARK);
   const now = new Date().toISOString();
   let saved = 0;
-  for (const item of items) {
-    const use = paidUse(item);
-    if (use) saved += await count(ctx, use, now);
+  let done = await partialOf(inner, after, items);
+  const seen: Seen = { coupon: new Map(), code: new Map() };
+  let over = false;
+  for (let index = done; index < items.length; index++) {
+    const use = paidUse(items[index]);
+    try {
+      if (use) saved += await count(inner, use, now, seen);
+    } catch (error) {
+      if (!(error instanceof OverBudget)) throw error;
+      over = true;
+      break;
+    }
+    done = index + 1;
   }
   // The bookmark moves only after the uses are saved, and only from the bookmark this batch was asked from.
   const current = typeof before?.value === "string" ? before.value : null;
+  gate.limit = OPS;
+  if (over || done < items.length) {
+    // The budget ran out, so the page stays where it is; the next tick starts by skipping what this one counted.
+    await inner.kv.set(PARTIAL, { after, done, tag: tagOf(items) });
+    return { courier: COURIER, saved, moved: false };
+  }
   let moved = false;
-  if (current === after && next !== null && next !== after) moved = (await ctx.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
+  if (current === after && next !== null && next !== after) moved = (await inner.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
+  await inner.kv.set(PARTIAL, null);
   return { courier: COURIER, saved, moved };
 }
 
