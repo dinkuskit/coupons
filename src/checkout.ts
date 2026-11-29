@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, restoreLimit, restoreShopper, sha256, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
+import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, reservationStands, restoreLimit, restoreShopper, sha256, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -230,6 +230,7 @@ async function takeLimit(ctx: PluginContext, coupon: string, cart: string, limit
  */
 async function hold(ctx: PluginContext, cart: string, accepted: { id: string; coupon: Coupon }[], email: string | undefined, now: number): Promise<{ ref: string } | { problem: { id: string; reason: Reason } }> {
   const coupons = accepted.map(entry => entry.id);
+  const limited = new Set(accepted.filter(entry => entry.coupon.limit !== undefined).map(entry => entry.id));
   for (let tries = 0; tries < 4; tries++) {
     const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
     const live = page.items.filter(item => Date.parse(item.data.until) > now);
@@ -245,7 +246,11 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     // revision, so of two overlapping attempts for one cart only the first to publish a row lands; the
     // other rolls its reservations back and retries, where the winner's hold is the `same` hold above.
     // An older attempt can therefore never publish over a newer claim and leave the row and the
-    // reservation book naming different refs.
+    // reservation book naming different refs. A limited row also has to match this attempt's reservation
+    // generation (`ref`). A same-cart attempt can replace that reservation and roll it back while this
+    // row is still absent; the revision would still match, and another cart can already hold the one use.
+    // The generation is checked before the write and again after it. A row whose generation is no longer
+    // the book's entry is deleted before this attempt can return a hold.
     const priorRows = new Map<string, { revision: string; value: Hold } | null>();
     for (const id of coupons) priorRows.set(id, await db(ctx).holds.getVersioned(`${cart}:${id}`));
     // Rows this attempt published go back with its reservations: a prior row is restored as it was, a
@@ -305,11 +310,19 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
       }
       for (const id of coupons) {
         const row = { coupon: id, cart, ref, ...(email ? { email } : {}), until };
+        if (limited.has(id) && !await reservationStands(ctx, id, cart, ref, now)) {
+          conflict = true;
+          break;
+        }
         if (!(await db(ctx).holds.compareAndSet(`${cart}:${id}`, priorRows.get(id)?.revision ?? null, row)).applied) {
           conflict = true;
           break;
         }
         published.push(id);
+        if (limited.has(id) && !await reservationStands(ctx, id, cart, ref, now)) {
+          conflict = true;
+          break;
+        }
       }
     } catch (error) {
       await revert();
@@ -330,6 +343,17 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
       } catch {
         // The previous shopper slot stays until its time passes.
       }
+    }
+    // A same-cart rollback can still drop this generation after the row landed and before we answer.
+    // That answer would be a hold the book no longer names, so the row goes back and this attempt retries.
+    for (const id of limited) {
+      if (await reservationStands(ctx, id, cart, ref, now)) continue;
+      conflict = true;
+      break;
+    }
+    if (conflict) {
+      await revert();
+      continue;
     }
     return { ref };
   }

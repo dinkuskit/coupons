@@ -817,3 +817,81 @@ test("release joins first book initialization instead of leaving a phantom reser
   assert.equal((await reserved(ctx, coupon.id)).length, 2);
   assert.equal((await ask(ctx, { cart: "cart-d", codes: ["TWICE"], hold: true })).codes[0].reason, "used_up");
 });
+
+test("a rolled-back reservation cannot publish a one-use hold another cart already took", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const lanes = new AsyncLocalStorage();
+  const cartX = await cartKey("cart-x");
+  const cartY = await cartKey("cart-y");
+  let noted = false;
+  let paused = () => {};
+  const aPaused = new Promise(resolve => { paused = resolve; });
+  let resume = () => {};
+  const aGate = new Promise(resolve => { resume = resolve; });
+  const publish = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    // After cart X has reserved AAA and before that row exists. A same-cart rollback can drop the slot here.
+    if (!noted && lanes.getStore() === "lane-a" && data?.coupon === aaa.id) {
+      noted = true;
+      paused();
+      await aGate;
+    }
+    return publish(id, expected, data);
+  };
+  const aAsk = lanes.run("lane-a", () => ask(ctx, { cart: "cart-x", codes: ["AAA"], hold: true }));
+  await aPaused;
+  assert.deepEqual(await reserved(ctx, aaa.id), [cartX]);
+  const bResult = await lanes.run("lane-b", () => ask(ctx, { cart: "cart-x", codes: ["AAA", "BBB"], hold: true }));
+  assert.equal(bResult.answer, null);
+  assert.equal(bResult.codes.find(result => result.code === "BBB").reason, "used_up");
+  assert.deepEqual(await reserved(ctx, aaa.id), []);
+  assert.equal(ctx.storage.holds.rows.has(`${cartX}:${aaa.id}`), false);
+  const yResult = await lanes.run("lane-y", () => ask(ctx, { cart: "cart-y", codes: ["AAA"], hold: true }));
+  assert.equal(yResult.codes[0].ok, true, JSON.stringify(yResult.codes));
+  assert.equal(ctx.storage.holds.rows.get(`${cartY}:${aaa.id}`).data.ref, yResult.answer.ref);
+  resume();
+  const aResult = await aAsk;
+  assert.equal(aResult.answer, null);
+  assert.equal(aResult.codes[0].reason, "used_up");
+  assert.equal(ctx.storage.holds.rows.has(`${cartX}:${aaa.id}`), false);
+  assert.equal(ctx.storage.holds.rows.get(`${cartY}:${aaa.id}`).data.ref, yResult.answer.ref);
+  assert.deepEqual(await reserved(ctx, aaa.id), [cartY]);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)), [yResult.answer.ref]);
+  assert.equal(active(ctx.storage.holds, aaa.id).length, 1);
+});
+
+test("a thrown paid-use recheck rolls the new reservation back before the error leaves", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "1" });
+  const compareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
+  const count = ctx.storage.uses.count.bind(ctx.storage.uses);
+  let armed = false;
+  let thrown = false;
+  ctx.kv.compareAndSet = async (key, expected, value) => {
+    const result = await compareAndSet(key, expected, value);
+    if (result.applied && key === `limit:${coupon.id}`) armed = true;
+    return result;
+  };
+  ctx.storage.uses.count = async where => {
+    // The recheck is the first paid-use read after the reservation write. Later reads must still work so the rollback can finish.
+    if (armed && !thrown && where?.coupon === coupon.id && where.test === false) {
+      thrown = true;
+      throw new Error("storage down");
+    }
+    return count(where);
+  };
+  await assert.rejects(() => ask(ctx, { cart: "cart-x", codes: ["ONCE"], hold: true }), /storage down/);
+  assert.equal(thrown, true);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.deepEqual(await reserved(ctx, coupon.id), []);
+  const other = await ask(ctx, { cart: "cart-z", codes: ["ONCE"], hold: true });
+  assert.equal(other.codes[0].ok, true, JSON.stringify(other.codes));
+  assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
+  assert.deepEqual(await reserved(ctx, coupon.id), [await cartKey("cart-z")]);
+});

@@ -277,6 +277,18 @@ async function writeBook(ctx: PluginContext, key: string, revision: string | nul
 const paidUses = (ctx: PluginContext, coupon: string) => db(ctx).uses.count({ coupon, test: false });
 
 /**
+ * True when the book still names this cart's reservation as `ref`.
+ * `ref` is the attempt's generation. A hold row may be published only while this stays true: the row's own
+ * revision can still match after a same-cart attempt replaced the reservation and rolled it back.
+ */
+export async function reservationStands(ctx: PluginContext, coupon: string, cart: string, ref: string, now: number): Promise<boolean> {
+  const current = await ctx.kv.getVersioned<unknown>(limitKey(coupon));
+  const stored = current ? readBook(current.value) : null;
+  const entry = stored?.carts[cart];
+  return entry !== undefined && entry.ref === ref && entry.expiresAt > now;
+}
+
+/**
  * Reserves this cart's one slot of a limited coupon. False when the paid uses and live reservations already
  * fill `limit`. The same cart refreshes its reservation in place and does not take a second slot.
  * An initialized book is not filled back in from the hold snapshot: that snapshot can be older than a
@@ -312,7 +324,15 @@ export async function claimLimit(ctx: PluginContext, coupon: string, cart: strin
     if (changed && !own) {
       // A paid use written after the count above but before its settlement could change this revision is
       // caught here: this brand-new slot is the marginal one, so it goes back instead of over-granting.
-      const usedNow = await paidUses(ctx, coupon);
+      // The reservation is already stored, and the caller has no undo until this function returns. A throw
+      // from the recheck has to drop this attempt's slot first, or the next cart sees used_up until it expires.
+      let usedNow: number;
+      try {
+        usedNow = await paidUses(ctx, coupon);
+      } catch (error) {
+        await restoreLimit(ctx, coupon, cart, desired, null);
+        throw error;
+      }
       if (usedNow > paid && usedNow + Object.keys(next).length - 1 >= limit) {
         await restoreLimit(ctx, coupon, cart, desired, null);
         return { ok: false };
