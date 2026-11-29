@@ -167,7 +167,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   } else {
     const value = cents(draft.dollars);
     if (value && value > 0n) amount = { type: draft.discount, cents: String(value) };
-    else problems.push("Enter the dollars off, such as 5 or 12.50.");
+    else problems.push("Enter the dollars off in US dollars, such as 5 or 12.50.");
   }
 
   const ids = draft.appliesTo === "all" ? [] : [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
@@ -182,7 +182,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   if (draft.minimum === "amount") {
     const value = cents(draft.minimumDollars);
     minimum = value && value > 0n ? { type: "amount", cents: String(value) } : null;
-    if (!minimum) problems.push("Enter the minimum order amount in dollars, such as 50.");
+    if (!minimum) problems.push("Enter the minimum order amount in US dollars, such as 12.50 or 50.");
   } else if (draft.minimum === "items") {
     const count = /^\d{1,4}$/.test(draft.minimumItems) ? Number(draft.minimumItems) : 0;
     minimum = count >= 1 ? { type: "items", count } : null;
@@ -261,4 +261,3 @@ export function factsOf(coupon: Coupon, zone: string): Array<[string, string]> {
     ["Combines with", combines.length ? combines.join(", ") : "No other codes"],
   ];
 }
-
