@@ -4,10 +4,29 @@ import plugin from "../dist/plugin.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
-const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), ctx);
+/**
+ * Workerd's plugin storage. Collections are created when read and are not own properties, so
+ * `Object.keys` and `Object.entries` stay empty. Symbols and other properties pass through.
+ */
+const workerdStorage = (storage) => new Proxy(Object.create(null), {
+  get: (_target, prop) => storage[prop],
+  has: (_target, prop) => prop in storage,
+  ownKeys: () => [],
+  getOwnPropertyDescriptor: () => undefined,
+  set: (_target, prop, value) => { storage[prop] = value; return true; },
+  deleteProperty: (_target, prop) => { delete storage[prop]; return true; },
+});
+const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), { ...ctx, storage: workerdStorage(ctx.storage) });
 const save = async (ctx, fields) => (await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx)).coupon;
 const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
 const PARTIAL_KEY = `${BOOKMARK_KEY}:partial`;
+/** The page fingerprint the inbox stored before it kept a completed prefix. */
+const pageTag = (items) => {
+  let hash = 2166136261;
+  const page = JSON.stringify(items);
+  for (let index = 0; index < page.length; index++) { hash ^= page.charCodeAt(index); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(36);
+};
 /** Every storage and kv call counted one; the `cap + 1`th call fails the way an exhausted D1 budget would. */
 const meter = (ctx, cap, state = { calls: 0 }) => {
   const gate = obj => new Proxy(obj, {
@@ -19,9 +38,32 @@ const meter = (ctx, cap, state = { calls: 0 }) => {
       } : value;
     },
   });
-  const storage = {};
-  for (const [name, collection] of Object.entries(ctx.storage)) storage[name] = gate(collection);
+  const cached = new Map();
+  const storage = new Proxy(ctx.storage, {
+    get: (target, prop) => {
+      if (typeof prop === "symbol") return target[prop];
+      if (cached.has(prop)) return cached.get(prop);
+      const value = target[prop];
+      if (value !== null && typeof value === "object") {
+        const gated = gate(value);
+        cached.set(prop, gated);
+        return gated;
+      }
+      return value;
+    },
+  });
   return { ...ctx, storage, kv: gate(ctx.kv) };
+};
+/** Orders whose use row is written during later deliveries, in the order the writes happen. */
+const trackUses = (ctx) => {
+  const orders = [];
+  const uses = ctx.storage.uses;
+  const compareAndSet = uses.compareAndSet;
+  uses.compareAndSet = async (id, expected, data) => {
+    orders.push(data.order);
+    return compareAndSet.call(uses, id, expected, data);
+  };
+  return orders;
 };
 const paid = (orderId, addons, over = {}) => ({ id: `${orderId}:paid`, at: "2026-11-24T15:00:00.000Z",
   data: { orderId, number: 1001, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "12600" }, addons, ...over } });
@@ -174,6 +216,188 @@ test("pre-budget inbox state without a resume cursor resumes without dropping or
   // Replay adds no uses and reports none saved.
   assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
   assert.equal(ctx.storage.uses.rows.size, 49);
+});
+
+test("workerd storage has no enumerable collections, and a paid order still counts", async () => {
+  const ctx = store();
+  const mark = Symbol("runtime");
+  ctx.storage[mark] = { ok: true };
+  ctx.storage.ready = true;
+  const storage = workerdStorage(ctx.storage);
+  assert.deepEqual(Object.keys(storage), []);
+  assert.deepEqual(Object.entries(storage), []);
+  assert.deepEqual(Object.getOwnPropertyNames(storage), []);
+  assert.equal(storage.ready, true);
+  assert.equal(storage[mark].ok, true);
+  assert.equal(storage.coupons, ctx.storage.coupons);
+  const coupon = await save(ctx, { code: "LAZY", limit: "1" });
+  const { answer } = await routes["checkout/answer"].handler(storeCode({ cart: "lazy", codes: ["LAZY"], lines: lines(), hold: true }), ctx);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1",
+    items: [paid("lazy-1", [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }])] };
+  assert.deepEqual(await inbox({ ...ctx, storage }, delivery), { courier: 1, saved: 1, moved: true });
+  assert.equal(await used(ctx, coupon.id), 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+});
+
+test("an underfilled page keeps its completed prefix when ordinary orders are appended", async () => {
+  const ctx = store();
+  const { ninth, items } = await tallBatch(ctx);
+  assert.ok(items.length < 50, "the page can still grow");
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  state.calls = 0;
+  const first = await inbox(mctx, delivery);
+  assert.equal(first.moved, false);
+  assert.equal(first.saved, 12, "the interrupted delivery still reports every use it persisted");
+  const cursor = await ctx.kv.get(PARTIAL_KEY);
+  assert.equal(cursor.after, null);
+  assert.ok(cursor.done > 0 && cursor.done < items.length);
+  assert.equal(cursor.prefixTag, pageTag(items.slice(0, cursor.done)));
+  assert.notEqual(cursor.prefixTag, pageTag(items));
+  assert.equal(await used(ctx, ninth.id), 0, "the one-use coupon is still past the pause");
+  const skipped = new Set(items.slice(0, cursor.done).map(item => item.data.orderId));
+  const touched = trackUses(ctx);
+  const grown = [...items];
+  let result = first;
+  let guard = 0;
+  while (!result.moved && guard < 12) {
+    grown.push(paid(`plain-${guard}`, [], { test: true }));
+    assert.ok(grown.length < 50, "the page stays underfilled");
+    touched.length = 0;
+    state.calls = 0;
+    result = await inbox(mctx, { ...delivery, items: grown });
+    assert.ok(state.calls <= 50, `tick ${guard} spent ${state.calls} D1 calls`);
+    for (const order of touched) assert.equal(skipped.has(order), false, `resumed into the finished prefix at ${order}`);
+    guard++;
+  }
+  assert.equal(result.moved, true, "the grown page finishes without rechecking the prefix");
+  assert.ok(guard >= 1);
+  assert.equal(await used(ctx, ninth.id), 1);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  const late = await routes["checkout/answer"].handler(storeCode({ cart: "late-grown", codes: ["ONCE"], lines: lines() }), ctx);
+  assert.equal(late.codes[0].reason, "used_up");
+});
+
+test("a changed completed prefix starts over instead of skipping orders", async () => {
+  const ctx = store();
+  const { ninth, items } = await tallBatch(ctx);
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  assert.equal((await inbox(mctx, delivery)).moved, false);
+  const cursor = await ctx.kv.get(PARTIAL_KEY);
+  assert.ok(cursor.done > 0);
+  const changed = items.map((item, index) => index === 0 ? { ...item, data: { ...item.data, number: 9 } } : item);
+  const touched = trackUses(ctx);
+  state.calls = 0;
+  const again = await inbox(mctx, { ...delivery, items: changed });
+  assert.equal(again.moved, false);
+  assert.equal(touched.includes(items[0].data.orderId), true, "a mutated prefix is counted again from the start");
+  assert.equal(await used(ctx, ninth.id), 0);
+  const saved = await ctx.kv.get(PARTIAL_KEY);
+  assert.equal(saved.prefixTag, pageTag(changed.slice(0, saved.done)));
+});
+
+test("a pre-change full-page cursor resumes when the page is unchanged, then stores a prefix", async () => {
+  const ctx = store();
+  const { money, ship, ninth, items } = await tallBatch(ctx);
+  for (const coupon of [...money, ship]) {
+    await ctx.storage.uses.put(`test-1:${coupon.id}`, { coupon: coupon.id, order: "test-1", test: true, at: "2026-11-24T14:00:00.000Z" });
+  }
+  const firstRef = items[0].data.addons[0].ref;
+  for (const [key, row] of [...ctx.storage.holds.rows]) if (row.data.ref === firstRef) await ctx.storage.holds.delete(key);
+  await ctx.kv.set(PARTIAL_KEY, { after: null, done: 1, tag: pageTag(items) });
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const touched = trackUses(ctx);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  state.calls = 0;
+  const first = await inbox(mctx, delivery);
+  assert.equal(first.moved, false);
+  assert.equal(touched.includes("test-1"), false, "the legacy cursor skips the order it already finished");
+  const upgraded = await ctx.kv.get(PARTIAL_KEY);
+  assert.ok(upgraded.done > 1);
+  assert.equal(upgraded.prefixTag, pageTag(items.slice(0, upgraded.done)));
+  assert.equal(upgraded.tag, undefined);
+  let moved = false, ticks = 1;
+  const saves = [first.saved];
+  while (!moved && ticks < 20) {
+    touched.length = 0;
+    state.calls = 0;
+    const result = await inbox(mctx, delivery);
+    saves.push(result.saved);
+    assert.equal(touched.includes("test-1"), false);
+    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    ticks++;
+    moved = result.moved;
+  }
+  assert.equal(moved, true);
+  assert.equal(6 + saves.reduce((sum, saved) => sum + saved, 0), 49);
+  assert.equal(ctx.storage.uses.rows.size, 49);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(await used(ctx, ninth.id), 1);
+  assert.deepEqual(await inbox(ctx, { ...delivery, after: "k1", next: "k1" }), { courier: 1, saved: 0, moved: false });
+  assert.equal(ctx.storage.uses.rows.size, 49);
+});
+
+test("a later page does not erase the bookmark page's partial cursor", async () => {
+  const ctx = store();
+  const { money, ship, ninth, items } = await tallBatch(ctx);
+  const page1 = [...items];
+  while (page1.length < 50) page1.push(paid(`pad-${page1.length}`, [], { test: true }));
+  const page1LastId = page1[page1.length - 1].id;
+  const fiftyFirst = paid("order-51", [], { test: true });
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const page = { op: "deliver", from: "dinkus-commerce", topic: "order.paid" };
+  state.calls = 0;
+  const first = await inbox(mctx, { ...page, after: null, next: page1LastId, items: page1 });
+  assert.equal(first.moved, false);
+  assert.equal(first.saved, 12);
+  const paused = structuredClone(await ctx.kv.get(PARTIAL_KEY));
+  assert.equal(paused.after, null);
+  assert.ok(paused.done > 0 && paused.done < page1.length);
+  assert.equal(paused.prefixTag, pageTag(page1.slice(0, paused.done)));
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
+  assert.equal(await used(ctx, ninth.id), 0);
+  const codes = [...money, ship].map(coupon => coupon.code);
+  const heavy = [];
+  for (let i = 1; i <= 8; i++) heavy.push(paid(`later-${i}`, [{ from: "dinkus-coupons", codes }], { test: true }));
+  state.calls = 0;
+  const stalled = await inbox(mctx, { ...page, after: page1LastId, next: "page-2", items: heavy });
+  assert.equal(stalled.moved, false, "a later page cannot move the bookmark");
+  assert.ok(stalled.saved > 0 && stalled.saved < heavy.length * codes.length, "the later page pauses before its own end");
+  assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), paused, "a pause on a later page must not replace the cursor");
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
+  state.calls = 0;
+  const tail = await inbox(mctx, { ...page, after: page1LastId, next: "page-2b", items: [fiftyFirst] });
+  assert.deepEqual(tail, { courier: 1, saved: 0, moved: false });
+  assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), paused, "a finished later page must not clear the cursor");
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
+  const skipped = new Set(page1.slice(0, paused.done).map(item => item.data.orderId));
+  const touched = trackUses(ctx);
+  let moved = false, guard = 0;
+  while (!moved && guard < 20) {
+    touched.length = 0;
+    state.calls = 0;
+    const result = await inbox(mctx, { ...page, after: null, next: page1LastId, items: page1 });
+    for (const order of touched) assert.equal(skipped.has(order), false, `page 1 restarted at ${order}`);
+    assert.ok(state.calls <= 50, `retry ${guard} spent ${state.calls} D1 calls`);
+    guard++;
+    moved = result.moved;
+    if (!moved) {
+      const next = await ctx.kv.get(PARTIAL_KEY);
+      assert.equal(next.after, null);
+      assert.ok(next.done >= paused.done);
+      assert.equal(next.prefixTag, pageTag(page1.slice(0, next.done)));
+    }
+  }
+  assert.equal(moved, true, "page 1 resumes from its saved prefix and finishes");
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), page1LastId);
+  assert.equal(await used(ctx, ninth.id), 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
 });
 
 test("a failure mid-batch never advances the bookmark, and the batch still finishes", async () => {

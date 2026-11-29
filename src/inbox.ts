@@ -18,7 +18,7 @@ const BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURICompone
 const LATE_AFTER_MS = 5 * 60_000;
 /** Every storage or kv call is one D1 query and an invocation holds about 50; 45 leaves room for the runtime's own. */
 const OPS = 45;
-/** Where a tall batch paused; the courier re-offers the same page, so the next tick starts there, not at its start. */
+/** Finished prefix of the bookmark's page. The courier re-offers that page, so the next tick starts there. */
 const PARTIAL = `${BOOKMARK}:partial`;
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -55,6 +55,12 @@ function request(route: SandboxedRouteContext): Record<string, unknown> {
 interface Gate { used: number; limit: number }
 class OverBudget extends Error { override name = "OverBudget"; }
 
+const isCollection = (value: unknown): value is object => {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { get?: unknown; query?: unknown };
+  return typeof candidate.get === "function" && typeof candidate.query === "function";
+};
+
 /** The same context counting its own calls, so a tall batch pauses before the budget fails it. */
 function metered(ctx: PluginContext, gate: Gate): PluginContext {
   const hit = (run: () => Promise<unknown>): Promise<unknown> => {
@@ -64,16 +70,28 @@ function metered(ctx: PluginContext, gate: Gate): PluginContext {
   };
   const wrap = (owner: object): object => new Proxy(owner, {
     get: (target, prop) => {
-      const value = (target as Record<string | symbol, unknown>)[prop];
+      const value: unknown = (target as Record<string | symbol, unknown>)[prop];
       return typeof value === "function"
         ? (...args: unknown[]) => hit(() => (value as (...a: unknown[]) => Promise<unknown>).apply(target, args))
         : value;
     },
   });
   const inner = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx) as PluginContext;
-  const storage: Record<string, object> = {};
-  for (const [name, collection] of Object.entries(ctx.storage as Record<string, object>)) storage[name] = wrap(collection);
-  inner.storage = storage as PluginContext["storage"];
+  // Workerd's storage is a proxy that creates a collection on access and has no enumerable keys.
+  // Wrapping each collection the first time it is read keeps symbols and non-collection properties as they are.
+  const cached = new Map<string, object>();
+  inner.storage = new Proxy(ctx.storage, {
+    get: (target, prop) => {
+      if (typeof prop === "symbol") return (target as Record<symbol, unknown>)[prop];
+      const found = cached.get(prop);
+      if (found) return found;
+      const value: unknown = (target as Record<string, unknown>)[prop];
+      if (!isCollection(value)) return value;
+      const wrapped = wrap(value);
+      cached.set(prop, wrapped);
+      return wrapped;
+    },
+  }) as PluginContext["storage"];
   inner.kv = wrap(ctx.kv as object) as PluginContext["kv"];
   return inner;
 }
@@ -120,7 +138,7 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   }
 }
 
-/** A fingerprint of the page the pause was stored against, so another page never inherits it. */
+/** A fingerprint of a finished prefix. Orders appended after it do not change it; an edit inside it does. */
 const tagOf = (items: unknown[]): string => {
   let hash = 2166136261;
   const page = JSON.stringify(items);
@@ -128,11 +146,18 @@ const tagOf = (items: unknown[]): string => {
   return (hash >>> 0).toString(36);
 };
 
-/** How many of this exact page the last tick counted, or 0 when there is nothing to resume. */
+/**
+ * How many leading orders of this page the last tick finished, or 0 when there is nothing to resume.
+ * The cursor stores that prefix. A cursor written before then stores `tag` for the whole page and is
+ * kept only when the page is still the same.
+ */
 async function partialOf(ctx: PluginContext, after: string | null, items: unknown[]): Promise<number> {
   const value = await ctx.kv.get<unknown>(PARTIAL);
-  if (record(value) && value.after === after && value.tag === tagOf(items) && typeof value.done === "number" &&
-    Number.isSafeInteger(value.done) && value.done >= 0 && value.done <= items.length) return value.done;
+  if (!record(value) || value.after !== after) return 0;
+  const done = value.done;
+  if (typeof done !== "number" || !Number.isSafeInteger(done) || done < 0 || done > items.length) return 0;
+  if (typeof value.prefixTag === "string") return value.prefixTag === tagOf(items.slice(0, done)) ? done : 0;
+  if (typeof value.tag === "string" && value.tag === tagOf(items)) return done;
   return 0;
 }
 
@@ -171,16 +196,17 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   }
   const saved = progress.saved;
   // The bookmark moves only after the uses are saved, and only from the bookmark this batch was asked from.
+  // The partial cursor belongs to that same page: a later or stale delivery must not write or clear it.
   const current = typeof before?.value === "string" ? before.value : null;
+  const owns = current === after;
   gate.limit = OPS;
   if (over || done < items.length) {
-    // The budget ran out, so the page stays where it is; the next tick starts by skipping what this one counted.
-    await inner.kv.set(PARTIAL, { after, done, tag: tagOf(items) });
+    if (owns) await inner.kv.set(PARTIAL, { after, done, prefixTag: tagOf(items.slice(0, done)) });
     return { courier: COURIER, saved, moved: false };
   }
   let moved = false;
-  if (current === after && next !== null && next !== after) moved = (await inner.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
-  await inner.kv.set(PARTIAL, null);
+  if (owns && next !== null && next !== after) moved = (await inner.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
+  if (owns) await inner.kv.set(PARTIAL, null);
   return { courier: COURIER, saved, moved };
 }
 
