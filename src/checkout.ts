@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { claimShopper, db, emailKey, findCode, guardLimit, newRef, releaseHeld, releaseLimit, restoreShopper, sha256, takeExpiredHold, type Guess, type ShopperUndo } from "./store.js";
+import { claimLimit, claimShopper, db, emailKey, findCode, newRef, releaseHoldRow, releaseShopper, restoreLimit, restoreShopper, sha256, type Guess, type LimitReservation, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -212,30 +212,21 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   return { codes, answer };
 }
 
-type LimitTake = "have" | "inc" | "inherit" | "full";
-
 /**
- * Takes this cart's slot of a limited coupon. A live row is already counted. An expired row is removed and its
- * counted slot is reused, so two checkouts racing to reclaim it cannot both keep a row. Otherwise the counter
- * grows only while it is still under the coupon's remaining uses.
+ * Takes this cart's slot in the coupon's reservation book. The book is keyed by cart, so a second checkout of
+ * the same cart does not take another slot. `undo` puts back the previous reservation when a later step fails.
  */
-async function takeLimit(ctx: PluginContext, coupon: string, cart: string, limit: number, now: number): Promise<LimitTake> {
-  const rowId = `${cart}:${coupon}`;
-  const own = await db(ctx).holds.get(rowId);
-  if (own && Date.parse(own.until) > now) return "have";
-  // Removing the expired row takes its counted slot. delete is once-only, so a second checkout
-  // reclaiming this same row does not get a slot of its own.
-  if (own && Date.parse(own.until) <= now && await db(ctx).holds.delete(rowId)) return "inherit";
-  if (await takeExpiredHold(ctx, coupon, now)) return "inherit";
-  const used = await db(ctx).uses.count({ coupon, test: false });
-  if (limit - used <= 0) return "full";
-  return await guardLimit(ctx, coupon, limit - used) ? "inc" : "full";
+async function takeLimit(ctx: PluginContext, coupon: string, cart: string, limit: number, desired: LimitReservation, now: number): Promise<{ ok: true; undo?: () => Promise<void> } | { ok: false }> {
+  const claimed = await claimLimit(ctx, coupon, cart, limit, desired, now);
+  if (!claimed.ok) return { ok: false };
+  if (!claimed.changed) return { ok: true };
+  return { ok: true, undo: () => restoreLimit(ctx, coupon, cart, desired, claimed.previous) };
 }
 
 /**
  * Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time.
  * Limited coupons and one-use-per-shopper coupons are reserved before a row is written. If one code loses,
- * the reservations taken earlier in this checkout are given back and no row is left behind.
+ * or a later write throws, the reservations taken earlier in this checkout are given back and no new row is left.
  */
 async function hold(ctx: PluginContext, cart: string, accepted: { id: string; coupon: Coupon }[], email: string | undefined, now: number): Promise<{ ref: string } | { problem: { id: string; reason: Reason } }> {
   const coupons = accepted.map(entry => entry.id);
@@ -245,43 +236,55 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
   if (same) return { ref: live[0]!.data.ref };
   // The ref names the coupons too, so the paid order is counted against them even after a rename.
-  const ref = [newRef(), ...coupons].join("."), until = new Date(now + HOLD_MS).toISOString();
+  const ref = [newRef(), ...coupons].join("."), untilMs = now + HOLD_MS, until = new Date(untilMs).toISOString();
+  const desired: LimitReservation = { expiresAt: untilMs, ref, ...(email ? { email } : {}) };
   const undo: Array<() => Promise<void>> = [];
   const revert = async () => {
-    for (const step of undo.reverse()) await step();
+    for (const step of [...undo].reverse()) await step();
   };
-  for (const { id, coupon } of accepted) {
-    if (coupon.oncePerShopper) {
-      if (!email) {
-        await revert();
-        return { problem: { id, reason: "needs_email" } };
+  const prior = new Map(page.items.map(item => [item.data.coupon, item.data]));
+  try {
+    for (const { id, coupon } of accepted) {
+      if (coupon.oncePerShopper) {
+        if (!email) {
+          await revert();
+          return { problem: { id, reason: "needs_email" } };
+        }
+        const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
+        if (!claimed.ok) {
+          await revert();
+          return { problem: { id, reason: "used_by_you" } };
+        }
+        if (claimed.changed) {
+          const previous: ShopperUndo | null = claimed.previous;
+          undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+        }
       }
-      const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
-      if (!claimed.ok) {
-        await revert();
-        return { problem: { id, reason: "used_by_you" } };
-      }
-      if (claimed.changed) {
-        const previous: ShopperUndo | null = claimed.previous;
-        undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+      if (coupon.limit !== undefined) {
+        const taken = await takeLimit(ctx, id, cart, coupon.limit, desired, now);
+        if (!taken.ok) {
+          await revert();
+          return { problem: { id, reason: "used_up" } };
+        }
+        if (taken.undo) undo.push(taken.undo);
       }
     }
-    if (coupon.limit !== undefined) {
-      const taken = await takeLimit(ctx, id, cart, coupon.limit, now);
-      if (taken === "full") {
-        await revert();
-        return { problem: { id, reason: "used_up" } };
-      }
-      if (taken === "inc" || taken === "inherit") undo.push(() => releaseLimit(ctx, id));
+    for (const item of page.items) {
+      if (coupons.includes(item.data.coupon)) continue;
+      const current = await db(ctx).holds.getVersioned(item.id);
+      if (!current) continue;
+      await releaseHoldRow(ctx, item.id, current.revision, current.value);
     }
+    for (const id of coupons) await db(ctx).holds.put(`${cart}:${id}`, { coupon: id, cart, ref, ...(email ? { email } : {}), until });
+  } catch (error) {
+    await revert();
+    throw error;
   }
-  for (const item of page.items) {
-    if (coupons.includes(item.data.coupon)) continue;
-    const current = await db(ctx).holds.getVersioned(item.id);
-    if (!current || !(await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) continue;
-    await releaseHeld(ctx, current.value);
+  // The new row is in place. The shopper this cart used to name is no longer holding it.
+  for (const id of coupons) {
+    const previous = prior.get(id);
+    if (previous?.email && previous.email !== email) await releaseShopper(ctx, id, previous.email, previous);
   }
-  for (const id of coupons) await db(ctx).holds.put(`${cart}:${id}`, { coupon: id, cart, ref, ...(email ? { email } : {}), until });
   return { ref };
 }
 
@@ -290,9 +293,8 @@ async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
   let released = 0;
   for (const item of page.items) {
     const current = await db(ctx).holds.getVersioned(item.id);
-    if (!current || !(await db(ctx).holds.compareAndDelete(item.id, current.revision)).applied) continue;
-    released += 1;
-    await releaseHeld(ctx, current.value);
+    if (!current) continue;
+    if (await releaseHoldRow(ctx, item.id, current.revision, current.value)) released += 1;
   }
   return released;
 }
