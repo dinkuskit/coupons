@@ -280,6 +280,7 @@ const paidUses = (ctx: PluginContext, coupon: string) => db(ctx).uses.count({ co
  * True when the book still names this cart's reservation as `ref`.
  * `ref` is the attempt's generation. A hold row may be published only while this stays true: the row's own
  * revision can still match after a same-cart attempt replaced the reservation and rolled it back.
+ * A one-use-per-shopper code with no total limit has no book entry; that fence is `shopperStands`.
  */
 export async function reservationStands(ctx: PluginContext, coupon: string, cart: string, ref: string, now: number): Promise<boolean> {
   const current = await ctx.kv.getVersioned<unknown>(limitKey(coupon));
@@ -379,25 +380,49 @@ async function persistedHold(ctx: PluginContext, coupon: string, cart: string, r
  * A reservation another checkout has already replaced is left alone. The remembered previous reservation
  * is restored only when a live hold row still names that same `ref`. Two overlapping attempts can each
  * remember the other's uncommitted claim; putting that claim back would leave a slot with no hold row.
+ * The restore is checked again after it lands. A release can remove that hold after the check and still
+ * leave the book revision unchanged, because the replacement ref is the one release compares. Putting the
+ * old generation back then would block the coupon until it expires, with no row for release or the sweep.
  */
 export async function restoreLimit(ctx: PluginContext, coupon: string, cart: string, desired: LimitReservation, previous: LimitReservation | null): Promise<void> {
   const key = limitKey(coupon);
   const now = Date.now();
+  const keptCarts = (stored: Record<string, LimitReservation>, at: number): Record<string, LimitReservation> => {
+    const carts: Record<string, LimitReservation> = {};
+    for (const [id, row] of Object.entries(stored)) {
+      if (id === cart || row.expiresAt <= at) continue;
+      carts[id] = copyReservation(row);
+    }
+    return carts;
+  };
+  let restored: LimitReservation | null = null;
   for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
     const current = await ctx.kv.getVersioned<unknown>(key);
     const stored = current ? readBook(current.value) : null;
     const entry = stored?.carts[cart];
     if (!current || !stored || !entry || !equalReservation(entry, desired)) return;
-    const carts: Record<string, LimitReservation> = {};
-    for (const [id, row] of Object.entries(stored.carts)) {
-      if (id === cart || row.expiresAt <= now) continue;
-      carts[id] = copyReservation(row);
-    }
+    const carts = keptCarts(stored.carts, now);
+    let kept: LimitReservation | null = null;
     if (previous && previous.expiresAt > now && await persistedHold(ctx, coupon, cart, previous.ref, now)) {
-      carts[cart] = copyReservation(previous);
+      kept = copyReservation(previous);
+      carts[cart] = kept;
     }
     const paid = Math.max(stored.paid ?? 0, await paidUses(ctx, coupon));
-    if (await writeBook(ctx, key, current.revision, carts, paid, attempt)) return;
+    if (await writeBook(ctx, key, current.revision, carts, paid, attempt)) {
+      restored = kept;
+      break;
+    }
+  }
+  if (!restored) return;
+  if (await persistedHold(ctx, coupon, cart, restored.ref, Date.now())) return;
+  for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
+    const fresh = Date.now();
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    const stored = current ? readBook(current.value) : null;
+    const entry = stored?.carts[cart];
+    if (!current || !stored || !entry || !equalReservation(entry, restored)) return;
+    const paid = Math.max(stored.paid ?? 0, await paidUses(ctx, coupon));
+    if (await writeBook(ctx, key, current.revision, keptCarts(stored.carts, fresh), paid, attempt)) return;
   }
 }
 
@@ -468,6 +493,19 @@ const isSlot = (value: unknown): value is ShopperSlot => {
   const slot = value as Record<string, unknown>;
   return typeof slot.cart === "string" && typeof slot.ref === "string" && typeof slot.until === "string";
 };
+
+/**
+ * True when this shopper's slot still names this cart's reservation as `ref`.
+ * `ref` is the attempt's generation. A hold for one use per shopper may be published only while this stays
+ * true, including when the code has no total limit and therefore no reservation book. A same-cart attempt
+ * can replace the slot and roll it back while this cart's row is still absent.
+ */
+export async function shopperStands(ctx: PluginContext, coupon: string, email: string, cart: string, ref: string, now: number): Promise<boolean> {
+  const current = await ctx.kv.getVersioned<unknown>(shopperId(coupon, email));
+  if (!current || !isSlot(current.value)) return false;
+  const slot = current.value;
+  return slot.cart === cart && slot.ref === ref && Date.parse(slot.until) > now;
+}
 
 const slotOf = (slot: ShopperSlot): ShopperSlot => ({ cart: slot.cart, ref: slot.ref, until: slot.until });
 

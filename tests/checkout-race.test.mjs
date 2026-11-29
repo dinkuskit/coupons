@@ -895,3 +895,139 @@ test("a thrown paid-use recheck rolls the new reservation back before the error 
   assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
   assert.deepEqual(await reserved(ctx, coupon.id), [await cartKey("cart-z")]);
 });
+
+test("a superseded shopper slot cannot publish a hold another cart already took", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", oncePerShopper: true, combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const email = "sam@example.test";
+  const lanes = new AsyncLocalStorage();
+  const cartX = await cartKey("cart-x");
+  const cartY = await cartKey("cart-y");
+  const shopperKey = `shopper:${aaa.id}:${await digest(`email:${email}`)}`;
+  let noted = false;
+  let paused = () => {};
+  const aPaused = new Promise(resolve => { paused = resolve; });
+  let resume = () => {};
+  const aGate = new Promise(resolve => { resume = resolve; });
+  const publish = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    // After cart X has reserved the shopper slot and before that row exists.
+    if (!noted && lanes.getStore() === "lane-a" && data?.coupon === aaa.id) {
+      noted = true;
+      paused();
+      await aGate;
+    }
+    return publish(id, expected, data);
+  };
+  const aAsk = lanes.run("lane-a", () => ask(ctx, { cart: "cart-x", email, codes: ["AAA"], hold: true }));
+  await aPaused;
+  assert.equal((await ctx.kv.get(shopperKey)).cart, cartX);
+  assert.equal(ctx.storage.holds.rows.has(`${cartX}:${aaa.id}`), false);
+  const bResult = await lanes.run("lane-b", () => ask(ctx, { cart: "cart-x", email, codes: ["AAA", "BBB"], hold: true }));
+  assert.equal(bResult.answer, null);
+  assert.equal(bResult.codes.find(result => result.code === "BBB").reason, "used_up");
+  assert.equal(await ctx.kv.get(shopperKey), null);
+  assert.equal(ctx.storage.holds.rows.has(`${cartX}:${aaa.id}`), false);
+  const yResult = await lanes.run("lane-y", () => ask(ctx, { cart: "cart-y", email, codes: ["AAA"], hold: true }));
+  assert.equal(yResult.codes[0].ok, true, JSON.stringify(yResult.codes));
+  assert.equal((await ctx.kv.get(shopperKey)).ref, yResult.answer.ref);
+  assert.equal((await ctx.kv.get(shopperKey)).cart, cartY);
+  assert.equal(ctx.storage.holds.rows.get(`${cartY}:${aaa.id}`).data.ref, yResult.answer.ref);
+  resume();
+  const aResult = await aAsk;
+  assert.equal(aResult.answer, null);
+  assert.equal(aResult.codes[0].reason, "used_by_you");
+  assert.equal(ctx.storage.holds.rows.has(`${cartX}:${aaa.id}`), false);
+  assert.equal(ctx.storage.holds.rows.get(`${cartY}:${aaa.id}`).data.ref, yResult.answer.ref);
+  assert.equal((await ctx.kv.get(shopperKey)).cart, cartY);
+  assert.equal([...ctx.storage.holds.rows.values()].filter(row => row.data.coupon === aaa.id).length, 1);
+  assert.equal((await ask(ctx, { cart: "cart-z", email, codes: ["AAA"], hold: true })).codes[0].reason, "used_by_you");
+});
+
+test("a restored reservation is removed when its hold disappears before the rollback lands", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  const first = await ask(ctx, { cart: "cart-same", codes: ["AAA"], hold: true });
+  assert.equal(first.codes[0].ok, true, JSON.stringify(first.codes));
+  const pRef = first.answer.ref;
+  const cartHash = await cartKey("cart-same");
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  let noted = false;
+  let paused = () => {};
+  const holdSeen = new Promise(resolve => { paused = resolve; });
+  let resume = () => {};
+  const gate = new Promise(resolve => { resume = resolve; });
+  const query = ctx.storage.holds.query.bind(ctx.storage.holds);
+  ctx.storage.holds.query = async options => {
+    const result = await query(options);
+    const where = options?.where;
+    // restoreLimit has read the live hold and not yet written the previous reservation back.
+    if (!noted && where?.coupon === aaa.id && where?.cart === cartHash && result.items.some(item => item.data.ref === pRef)) {
+      noted = true;
+      paused();
+      await gate;
+    }
+    return result;
+  };
+  const stacked = ask(ctx, { cart: "cart-same", codes: ["AAA", "BBB"], hold: true });
+  await holdSeen;
+  const during = await ctx.kv.get(`limit:${aaa.id}`);
+  assert.equal(bookRefs(during).includes(pRef), false);
+  assert.equal(ctx.storage.holds.rows.get(`${cartHash}:${aaa.id}`).data.ref, pRef);
+  const beforeRelease = await ctx.kv.getVersioned(`limit:${aaa.id}`);
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-same" }), ctx), { released: 1 });
+  const afterRelease = await ctx.kv.getVersioned(`limit:${aaa.id}`);
+  assert.equal(afterRelease.revision, beforeRelease.revision);
+  assert.equal(bookRefs(afterRelease.value).includes(pRef), false);
+  assert.equal(ctx.storage.holds.rows.has(`${cartHash}:${aaa.id}`), false);
+  resume();
+  const failed = await stacked;
+  assert.equal(failed.answer, null);
+  assert.equal(failed.codes.find(code => code.code === "BBB").reason, "used_up");
+  assert.equal(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)).includes(pRef), false);
+  assert.deepEqual(await reserved(ctx, aaa.id), []);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  const other = await ask(ctx, { cart: "cart-other", codes: ["AAA"], hold: true });
+  assert.equal(other.codes[0].ok, true, JSON.stringify(other.codes));
+  assert.deepEqual(await reserved(ctx, aaa.id), [await cartKey("cart-other")]);
+  assert.equal(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)).includes(pRef), false);
+});
+
+test("a thrown final reservation read rolls the published one-use hold back", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "1" });
+  const publish = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  const getVersioned = ctx.kv.getVersioned.bind(ctx.kv);
+  let published = false;
+  let readsAfterPublish = 0;
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    const result = await publish(id, expected, data);
+    if (result.applied && data?.coupon === coupon.id) published = true;
+    return result;
+  };
+  ctx.kv.getVersioned = async key => {
+    if (published && key === `limit:${coupon.id}`) {
+      readsAfterPublish += 1;
+      // The post-publication check is the first read. Only the later read, the one before the answer, fails.
+      if (readsAfterPublish === 2) throw new Error("storage down");
+    }
+    return getVersioned(key);
+  };
+  await assert.rejects(() => ask(ctx, { cart: "cart-x", codes: ["ONCE"], hold: true }), /storage down/);
+  assert.equal(readsAfterPublish >= 2, true);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.deepEqual(await reserved(ctx, coupon.id), []);
+  const other = await ask(ctx, { cart: "cart-z", codes: ["ONCE"], hold: true });
+  assert.equal(other.codes[0].ok, true, JSON.stringify(other.codes));
+  assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
+  assert.deepEqual(await reserved(ctx, coupon.id), [await cartKey("cart-z")]);
+});

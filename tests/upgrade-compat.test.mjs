@@ -154,3 +154,140 @@ test("paid uses and a version 2 book upgrade in place, and release races reserve
   assert.equal((await ask(ctx, { cart: "cart-c", codes: ["THREE"], hold: true })).codes[0].ok, true);
   assert.equal((await ask(ctx, { cart: "cart-d", codes: ["THREE"], hold: true })).codes[0].reason, "used_up");
 });
+
+/** Pauses inside the availability count until `parties` checkouts have read it, then lets them reserve together. */
+function gateAvailability(holds, parties) {
+  let arrived = 0;
+  let release = () => {};
+  const gate = new Promise(resolve => { release = resolve; });
+  const count = holds.count.bind(holds);
+  holds.count = async where => {
+    const n = await count(where);
+    const watched = Boolean(where?.coupon && where.until && where.cart === undefined && where.email === undefined);
+    if (watched && arrived < parties) {
+      arrived += 1;
+      if (arrived === parties) release();
+      await gate;
+    }
+    return n;
+  };
+}
+
+test("the built bundle keeps pre-upgrade holds, paid uses and settings through overlap, retry, rollback and release", { timeout: 15_000 }, async () => {
+  assert.equal(typeof routes["checkout/answer"].handler, "function");
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const zone = "America/Denver";
+  const ctx = store();
+  await ctx.kv.set("settings:timeZone", zone);
+
+  // Rows only, as stored before a reservation book existed: one paid use and one live hold on a three-use code.
+  const keep = await save(ctx, { code: "KEEP", limit: "3", combinesWithOrder: true });
+  const legacy = await plant(ctx, keep.id, "cart-legacy", future);
+  await ctx.storage.uses.put(`order-0:${keep.id}`, { coupon: keep.id, order: "order-0", test: false, at: "2026-11-24T15:00:00.000Z" });
+  assert.equal(await ctx.kv.get(`limit:${keep.id}`), null);
+  gateAvailability(ctx.storage.holds, 2);
+  const [first, second] = await Promise.all([
+    ask(ctx, { cart: "cart-a", codes: ["KEEP"], hold: true }),
+    ask(ctx, { cart: "cart-b", codes: ["KEEP"], hold: true }),
+  ]);
+  const wins = [first, second].filter(result => result.answer?.ref);
+  const lost = [first, second].filter(result => result.codes[0]?.reason === "used_up");
+  assert.equal(wins.length, 1);
+  assert.equal(lost.length, 1);
+  assert.equal(lost[0].answer, null);
+  const winnerCart = wins[0] === first ? "cart-a" : "cart-b";
+  const winnerHash = await cartKey(winnerCart);
+  const again = await ask(ctx, { cart: winnerCart, codes: ["KEEP"], hold: true });
+  assert.equal(again.answer.ref, wins[0].answer.ref);
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.ref, legacy.ref);
+  assert.equal(ctx.storage.holds.rows.get(`${winnerHash}:${keep.id}`).data.ref, wins[0].answer.ref);
+  let book = await ctx.kv.get(`limit:${keep.id}`);
+  assert.equal(book.version, 3);
+  assert.equal(book.paid, 1);
+  assert.equal(book.carts[legacy.id].ref, legacy.ref);
+  assert.equal(book.carts[winnerHash].ref, wins[0].answer.ref);
+
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const failed = await ask(ctx, { cart: winnerCart, codes: ["KEEP", "BBB"], hold: true });
+  assert.equal(failed.answer, null);
+  assert.equal(failed.codes.find(code => code.code === "BBB").reason, "used_up");
+  assert.equal(ctx.storage.holds.rows.get(`${winnerHash}:${keep.id}`).data.ref, wins[0].answer.ref);
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.ref, legacy.ref);
+  book = await ctx.kv.get(`limit:${keep.id}`);
+  assert.equal(book.paid, 1);
+  assert.equal(book.carts[legacy.id].ref, legacy.ref);
+  assert.equal(book.carts[winnerHash].ref, wins[0].answer.ref);
+  assert.equal(ctx.storage.uses.rows.get(`order-0:${keep.id}`).data.order, "order-0");
+
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: winnerCart }), ctx), { released: 1 });
+  assert.equal(ctx.storage.holds.rows.has(`${winnerHash}:${keep.id}`), false);
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.ref, legacy.ref);
+  assert.equal(Object.hasOwn((await ctx.kv.get(`limit:${keep.id}`)).carts, legacy.id), true);
+  assert.equal(Object.hasOwn((await ctx.kv.get(`limit:${keep.id}`)).carts, winnerHash), false);
+  assert.equal((await ask(ctx, { cart: "cart-after", codes: ["KEEP"], hold: true })).codes[0].ok, true);
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-legacy" }), ctx), { released: 1 });
+  assert.equal(ctx.storage.holds.rows.has(`${legacy.id}:${keep.id}`), false);
+  assert.equal((await routes["tools/get"].handler(owner({ id: keep.id }), ctx)).coupon.used, 1);
+  assert.equal((await routes["tools/get"].handler(owner({ id: keep.id }), ctx)).coupon.timeZone, zone);
+
+  // The first reservation counter, `{ active }`, plus a paid use and a live hold. The counter is not a book:
+  // the next checkout rebuilds from the live row and the paid use, and leaves that row in place.
+  const counter = await save(ctx, { code: "COUNTER", limit: "3" });
+  const counterHold = await plant(ctx, counter.id, "cart-counter", future);
+  await ctx.storage.uses.put(`order-counter:${counter.id}`, { coupon: counter.id, order: "order-counter", test: false, at: "2026-11-24T15:00:00.000Z" });
+  await ctx.kv.set(`limit:${counter.id}`, { active: 1 });
+  const admitted = await ask(ctx, { cart: "cart-counter-new", codes: ["COUNTER"], hold: true });
+  assert.equal(admitted.codes[0].ok, true, JSON.stringify(admitted.codes));
+  const counted = await ctx.kv.get(`limit:${counter.id}`);
+  const counterNew = await cartKey("cart-counter-new");
+  assert.equal(counted.version, 3);
+  assert.equal(counted.active, undefined);
+  assert.equal(counted.paid, 1);
+  assert.equal(counted.carts[counterHold.id].ref, counterHold.ref);
+  assert.equal(counted.carts[counterNew].ref, admitted.answer.ref);
+  assert.equal(ctx.storage.holds.rows.get(`${counterHold.id}:${counter.id}`).data.ref, counterHold.ref);
+  assert.equal((await ask(ctx, { cart: "cart-counter-full", codes: ["COUNTER"], hold: true })).codes[0].reason, "used_up");
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-counter-new" }), ctx), { released: 1 });
+  assert.equal(Object.hasOwn((await ctx.kv.get(`limit:${counter.id}`)).carts, counterHold.id), true);
+  assert.equal(Object.hasOwn((await ctx.kv.get(`limit:${counter.id}`)).carts, counterNew), false);
+  assert.equal((await ctx.kv.get(`limit:${counter.id}`)).paid, 1);
+  assert.equal((await ask(ctx, { cart: "cart-counter-full", codes: ["COUNTER"], hold: true })).codes[0].ok, true);
+  assert.equal((await routes["tools/get"].handler(owner({ id: counter.id }), ctx)).coupon.used, 1);
+
+  // A version 2 cart-keyed book has no paid count. Rollback of a failed stack restores the pre-upgrade hold.
+  const keyed = await save(ctx, { code: "KEYED", limit: "2", combinesWithOrder: true });
+  const keyedHold = await plant(ctx, keyed.id, "cart-keyed", future);
+  await ctx.storage.uses.put(`order-keyed:${keyed.id}`, { coupon: keyed.id, order: "order-keyed", test: false, at: "2026-11-24T15:00:00.000Z" });
+  await ctx.kv.set(`limit:${keyed.id}`, {
+    version: 2,
+    carts: { [keyedHold.id]: { expiresAt: Date.parse(future), ref: keyedHold.ref } },
+  });
+  const side = await save(ctx, { code: "SIDE", limit: "1", combinesWithOrder: true });
+  await ctx.kv.set(`limit:${side.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_side" } },
+  });
+  const rolled = await ask(ctx, { cart: "cart-keyed", codes: ["KEYED", "SIDE"], hold: true });
+  assert.equal(rolled.answer, null);
+  assert.equal(rolled.codes.find(code => code.code === "SIDE").reason, "used_up");
+  assert.equal(ctx.storage.holds.rows.get(`${keyedHold.id}:${keyed.id}`).data.ref, keyedHold.ref);
+  const upgraded = await ctx.kv.get(`limit:${keyed.id}`);
+  assert.equal(upgraded.version, 3);
+  assert.equal(upgraded.paid, 1);
+  assert.equal(upgraded.carts[keyedHold.id].ref, keyedHold.ref);
+  const retry = await ask(ctx, { cart: "cart-keyed", codes: ["KEYED"], hold: true });
+  assert.equal(retry.answer.ref, keyedHold.ref);
+  assert.equal((await ask(ctx, { cart: "cart-keyed-other", codes: ["KEYED"], hold: true })).codes[0].reason, "used_up");
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-keyed" }), ctx), { released: 1 });
+  assert.equal(ctx.storage.holds.rows.has(`${keyedHold.id}:${keyed.id}`), false);
+  assert.equal(Object.hasOwn((await ctx.kv.get(`limit:${keyed.id}`)).carts, keyedHold.id), false);
+  assert.equal((await ctx.kv.get(`limit:${keyed.id}`)).paid, 1);
+  assert.equal((await ask(ctx, { cart: "cart-keyed-other", codes: ["KEYED"], hold: true })).codes[0].ok, true);
+  assert.equal((await routes["tools/get"].handler(owner({ id: keyed.id }), ctx)).coupon.used, 1);
+  assert.equal(await ctx.kv.get("settings:timeZone"), zone);
+  assert.equal((await routes["tools/get"].handler(owner({ id: keep.id }), ctx)).coupon.timeZone, zone);
+});
