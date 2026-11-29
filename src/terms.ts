@@ -139,7 +139,8 @@ export function draftFrom(values: Record<string, unknown>, base: Draft = blankDr
 }
 
 const PERCENT = /^(\d{1,3})(?:\.(\d{1,2}))?\s*%?$/;
-const CODE = /^[\p{L}\p{N}_-]+$/u;
+const CODE = /^[A-Za-z0-9_-]+$/;
+export const isCheckoutCode = (code: string): boolean => CODE.test(code);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt">;
@@ -153,7 +154,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   const code = draft.code.trim();
   if (!code) problems.push("Enter a code.");
   else if (code.length > CODE_MAX) problems.push(`Keep the code to ${CODE_MAX} characters or fewer.`);
-  else if (!CODE.test(code)) problems.push("A code is letters, numbers, dashes and underscores, with no spaces.");
+  else if (!CODE.test(code)) problems.push("A code is English letters, numbers, dashes and underscores, with no spaces. Use only ASCII letters (A-Z), numbers (0-9), dashes (-) and underscores (_).");
 
   let amount: Amount | null = null;
   if (draft.discount === "percent") {
