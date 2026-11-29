@@ -132,8 +132,11 @@ export async function sweep(ctx: PluginContext, rounds = 10): Promise<number> {
 /**
  * One cart's in-flight reservation of a limited coupon, stored together under `limit:<coupon>`.
  * The same cart is one key, so two checkouts of that cart cannot take two slots. `expiresAt` is when the
- * reservation stops counting even if the process died before the hold row was written. A missing key, or a
- * counter left by an older build, is rebuilt from the hold rows inside the same compare-and-set that claims.
+ * reservation stops counting even if the process died before the hold row was written. `ref` is that
+ * attempt's generation: an older hold row cannot cancel a newer one. A missing key, or a counter left by
+ * an older build (`{ active }`), is rebuilt from hold rows that are still present. A cart-keyed book is
+ * already initialized (`version` 2); once it is, the book is the list of live reservations and a stale
+ * copy of the hold rows cannot put a released cart back.
  */
 export interface LimitReservation { expiresAt: number; ref: string; email?: string }
 export type LimitClaim =
@@ -141,13 +144,16 @@ export type LimitClaim =
   | { ok: true; changed: false }
   | { ok: true; changed: true; previous: LimitReservation | null };
 
-interface LimitBook { carts: Record<string, LimitReservation> }
-interface SeenHold { cart: string; ref: string; email?: string; until: number }
+interface LimitBook { version: 2; carts: Record<string, LimitReservation> }
+interface ReadBook { version: 2 | 0; carts: Record<string, LimitReservation> }
+interface SeenHold { id: string; cart: string; ref: string; email?: string; until: number }
 
 const LIMIT_ATTEMPTS = 8;
+const BOOK_VERSION = 2;
 const limitKey = (coupon: string) => `limit:${coupon}`;
 const shopperId = (coupon: string, email: string) => `shopper:${coupon}:${email}`;
 const retryable = (error: unknown) => error instanceof Error && error.message.includes("must be retried");
+const RETRY_ERROR = "The coupon reservation could not be released and must be retried.";
 
 const isReservation = (value: unknown): value is LimitReservation => {
   if (typeof value !== "object" || value === null) return false;
@@ -163,14 +169,17 @@ const copyReservation = (entry: LimitReservation): LimitReservation => ({
 const equalReservation = (left: LimitReservation, right: LimitReservation) =>
   left.expiresAt === right.expiresAt && left.ref === right.ref && left.email === right.email;
 
-/** The cart map in `value`, or null when the key holds something else (including an older counter). */
-function readCarts(value: unknown): Record<string, LimitReservation> | null {
-  if (typeof value !== "object" || value === null) return null;
-  const carts = (value as { carts?: unknown }).carts;
-  if (typeof carts !== "object" || carts === null || Array.isArray(carts)) return null;
-  const clean: Record<string, LimitReservation> = {};
-  for (const [id, entry] of Object.entries(carts)) if (isReservation(entry)) clean[id] = copyReservation(entry);
-  return clean;
+/**
+ * The cart map in `value`, or null when the key is missing that map (including an older `{ active }` counter).
+ * A map without `version` 2 was written by the first cart-keyed build; it is still initialized.
+ */
+function readBook(value: unknown): ReadBook | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const body = value as { version?: unknown; carts?: unknown };
+  if (typeof body.carts !== "object" || body.carts === null || Array.isArray(body.carts)) return null;
+  const carts: Record<string, LimitReservation> = {};
+  for (const [id, entry] of Object.entries(body.carts)) if (isReservation(entry)) carts[id] = copyReservation(entry);
+  return { version: body.version === BOOK_VERSION ? BOOK_VERSION : 0, carts };
 }
 
 const booksEqual = (left: Record<string, LimitReservation>, right: Record<string, LimitReservation>) => {
@@ -190,7 +199,7 @@ async function holdsOf(ctx: PluginContext, coupon: string): Promise<SeenHold[] |
     const found = await db(ctx).holds.query({ where: { coupon }, limit: 100, ...(cursor ? { cursor } : {}) });
     for (const item of found.items) {
       const data = item.data;
-      rows.push({ cart: data.cart, ref: data.ref, ...(data.email ? { email: data.email } : {}), until: Date.parse(data.until) });
+      rows.push({ id: item.id, cart: data.cart, ref: data.ref, ...(data.email ? { email: data.email } : {}), until: Date.parse(data.until) });
     }
     if (!found.hasMore || !found.cursor) return rows;
     cursor = found.cursor;
@@ -199,36 +208,62 @@ async function holdsOf(ctx: PluginContext, coupon: string): Promise<SeenHold[] |
 }
 
 /**
- * Reservations that still occupy a slot. Expired timestamps are dropped. A hold row whose time has passed
- * drops that cart too, which is how a checkout reclaims a lapsed hold. A reservation with no hold row stays
- * until `expiresAt`, so a crash between the claim and the hold write cannot free the slot early. Live hold
- * rows missing from the book are added, which is how a store upgrades and how a release that lost the race
- * to delete the row is counted again.
+ * True when a hold row names this exact reservation and that row has ended.
+ * A newer `ref` for the same cart is a replacement and stays until its own `expiresAt`.
  */
-function assemble(stored: Record<string, LimitReservation>, holds: SeenHold[], now: number): Record<string, LimitReservation> {
-  const live = new Map<string, SeenHold>();
-  const expired = new Set<string>();
+function lapsedByHold(entry: LimitReservation, holds: SeenHold[], cart: string, now: number): boolean {
+  let named = false;
   for (const hold of holds) {
-    if (hold.until > now) {
-      live.set(hold.cart, hold);
-      expired.delete(hold.cart);
-    } else if (!live.has(hold.cart)) expired.add(hold.cart);
+    if (hold.cart !== cart || hold.ref !== entry.ref) continue;
+    named = true;
+    if (hold.until > now) return false;
   }
+  return named;
+}
+
+/** Drops reservations whose own time has passed, and reservations whose matching hold row has ended. */
+function withoutLapsed(stored: Record<string, LimitReservation>, holds: SeenHold[], now: number): Record<string, LimitReservation> {
   const carts: Record<string, LimitReservation> = {};
   for (const [id, entry] of Object.entries(stored)) {
-    if (entry.expiresAt <= now || expired.has(id)) continue;
+    if (entry.expiresAt <= now || lapsedByHold(entry, holds, id, now)) continue;
     carts[id] = copyReservation(entry);
-  }
-  for (const [id, hold] of live) {
-    if (carts[id]) continue;
-    carts[id] = { expiresAt: hold.until, ref: hold.ref, ...(hold.email ? { email: hold.email } : {}) };
   }
   return carts;
 }
 
+/** Live hold rows copied into a book. Used only while a missing or legacy key is first upgraded. */
+function fromLiveHolds(holds: SeenHold[]): Record<string, LimitReservation> {
+  const carts: Record<string, LimitReservation> = {};
+  for (const hold of holds) {
+    carts[hold.cart] = { expiresAt: hold.until, ref: hold.ref, ...(hold.email ? { email: hold.email } : {}) };
+  }
+  return carts;
+}
+
+/**
+ * Hold rows from `seen` that are still stored and still live. A checkout that released its row after the
+ * first read is left out, so the upgrade does not put that cart back.
+ */
+async function confirmLive(ctx: PluginContext, coupon: string, seen: SeenHold[], now: number): Promise<SeenHold[]> {
+  const live: SeenHold[] = [];
+  for (const hold of seen) {
+    if (hold.until <= now) continue;
+    const row = await db(ctx).holds.getVersioned(hold.id);
+    if (!row || row.value.coupon !== coupon || row.value.ref !== hold.ref || Date.parse(row.value.until) <= now) continue;
+    live.push({
+      id: hold.id,
+      cart: row.value.cart,
+      ref: row.value.ref,
+      ...(row.value.email ? { email: row.value.email } : {}),
+      until: Date.parse(row.value.until),
+    });
+  }
+  return live;
+}
+
 async function writeBook(ctx: PluginContext, key: string, revision: string | null, carts: Record<string, LimitReservation>, attempt: number): Promise<boolean> {
   try {
-    return (await ctx.kv.compareAndSet(key, revision, { carts } satisfies LimitBook)).applied;
+    return (await ctx.kv.compareAndSet(key, revision, { version: BOOK_VERSION, carts } satisfies LimitBook)).applied;
   } catch (error) {
     if (attempt === LIMIT_ATTEMPTS - 1 || !retryable(error)) throw error;
     return false;
@@ -238,6 +273,9 @@ async function writeBook(ctx: PluginContext, key: string, revision: string | nul
 /**
  * Reserves this cart's one slot of a limited coupon. False when the paid uses and live reservations already
  * fill `limit`. The same cart refreshes its reservation in place and does not take a second slot.
+ * An initialized book is not filled back in from the hold snapshot: that snapshot can be older than a
+ * release that already removed the cart. A missing or legacy key is filled from hold rows re-read just
+ * before the write, which is the upgrade from a store that only had hold rows.
  */
 export async function claimLimit(ctx: PluginContext, coupon: string, cart: string, limit: number, desired: LimitReservation, now: number): Promise<LimitClaim> {
   const key = limitKey(coupon);
@@ -246,19 +284,19 @@ export async function claimLimit(ctx: PluginContext, coupon: string, cart: strin
     if (!holds) return { ok: false };
     const used = await db(ctx).uses.count({ coupon, test: false });
     const current = await ctx.kv.getVersioned<unknown>(key);
-    const parsed = current ? readCarts(current.value) : {};
-    const legacy = Boolean(current) && parsed === null;
-    const stored = parsed ?? {};
-    const carts = assemble(stored, holds, now);
-    const dirty = !current || legacy || !booksEqual(stored, carts);
-    const own = carts[cart];
+    const parsed = current ? readBook(current.value) : null;
+    const base = parsed
+      ? withoutLapsed(parsed.carts, holds, now)
+      : fromLiveHolds(await confirmLive(ctx, coupon, holds, now));
+    const dirty = !parsed || parsed.version !== BOOK_VERSION || !booksEqual(parsed.carts, base);
+    const own = base[cart];
     const room = limit - used;
-    if (!own && (room <= 0 || Object.keys(carts).length >= room)) {
-      if (dirty && !await writeBook(ctx, key, current?.revision ?? null, carts, attempt)) continue;
+    if (!own && (room <= 0 || Object.keys(base).length >= room)) {
+      if (dirty && !await writeBook(ctx, key, current?.revision ?? null, base, attempt)) continue;
       return { ok: false };
     }
-    const next = own && equalReservation(own, desired) ? carts : { ...carts, [cart]: copyReservation(desired) };
-    const changed = next !== carts;
+    const next = own && equalReservation(own, desired) ? base : { ...base, [cart]: copyReservation(desired) };
+    const changed = next !== base;
     if (!changed && !dirty) return { ok: true, changed: false };
     if (!await writeBook(ctx, key, current?.revision ?? null, next, attempt)) continue;
     return changed ? { ok: true, changed: true, previous: own ? copyReservation(own) : null } : { ok: true, changed: false };
@@ -266,72 +304,84 @@ export async function claimLimit(ctx: PluginContext, coupon: string, cart: strin
   return { ok: false };
 }
 
+/** True when this cart still has a live hold row for `ref`. An uncommitted claim has none. */
+async function persistedHold(ctx: PluginContext, coupon: string, cart: string, ref: string, now: number): Promise<boolean> {
+  const page = await db(ctx).holds.query({ where: { coupon, cart }, limit: 5 });
+  return page.items.some(item => item.data.ref === ref && Date.parse(item.data.until) > now);
+}
+
 /**
  * Puts this cart's reservation back when a later step in the same checkout did not finish.
- * A reservation another checkout has already replaced is left alone.
+ * A reservation another checkout has already replaced is left alone. The remembered previous reservation
+ * is restored only when a live hold row still names that same `ref`. Two overlapping attempts can each
+ * remember the other's uncommitted claim; putting that claim back would leave a slot with no hold row.
  */
 export async function restoreLimit(ctx: PluginContext, coupon: string, cart: string, desired: LimitReservation, previous: LimitReservation | null): Promise<void> {
   const key = limitKey(coupon);
   const now = Date.now();
   for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
     const current = await ctx.kv.getVersioned<unknown>(key);
-    const stored = current ? readCarts(current.value) : null;
-    const entry = stored?.[cart];
+    const stored = current ? readBook(current.value) : null;
+    const entry = stored?.carts[cart];
     if (!current || !stored || !entry || !equalReservation(entry, desired)) return;
     const carts: Record<string, LimitReservation> = {};
-    for (const [id, row] of Object.entries(stored)) {
+    for (const [id, row] of Object.entries(stored.carts)) {
       if (id === cart || row.expiresAt <= now) continue;
       carts[id] = copyReservation(row);
     }
-    if (previous && previous.expiresAt > now) carts[cart] = copyReservation(previous);
+    if (previous && previous.expiresAt > now && await persistedHold(ctx, coupon, cart, previous.ref, now)) {
+      carts[cart] = copyReservation(previous);
+    }
     if (await writeBook(ctx, key, current.revision, carts, attempt)) return;
   }
 }
 
 /**
- * Drops this cart from the coupon's reservation book. Throws when compare-and-set keeps losing, so the
- * caller can leave the hold row in place and try again. A cart that is already absent is success.
+ * Drops the reservation named by `expectedRef` from the coupon's book. A newer reservation for the same
+ * cart, written while this hold was being released, stays. Throws when compare-and-set keeps losing, so
+ * the caller can leave the hold row in place and try again. A matching entry that is already absent is success.
  */
-async function releaseLimit(ctx: PluginContext, hold: Hold): Promise<void> {
+async function releaseLimit(ctx: PluginContext, hold: Hold, expectedRef: string): Promise<void> {
   const key = limitKey(hold.coupon);
   const now = Date.now();
   for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
     const current = await ctx.kv.getVersioned<unknown>(key);
     if (!current) return;
-    const parsed = readCarts(current.value);
-    const holds = await holdsOf(ctx, hold.coupon);
-    const expired = new Set((holds ?? []).filter(row => row.until <= now).map(row => row.cart));
-    const carts: Record<string, LimitReservation> = {};
+    const parsed = readBook(current.value);
     if (parsed) {
-      for (const [id, entry] of Object.entries(parsed)) {
-        if (id === hold.cart || entry.expiresAt <= now || expired.has(id)) continue;
+      const holds = await holdsOf(ctx, hold.coupon);
+      const carts: Record<string, LimitReservation> = {};
+      for (const [id, entry] of Object.entries(parsed.carts)) {
+        if (entry.expiresAt <= now) continue;
+        if (id === hold.cart && entry.ref === expectedRef) continue;
+        if (holds && lapsedByHold(entry, holds, id, now)) continue;
         carts[id] = copyReservation(entry);
       }
-    } else if (holds) {
-      for (const row of holds) {
-        if (row.cart === hold.cart || row.until <= now) continue;
-        carts[row.cart] = { expiresAt: row.until, ref: row.ref, ...(row.email ? { email: row.email } : {}) };
-      }
-    } else throw new Error("The coupon reservation could not be released and must be retried.");
-    // Already gone, and nothing else expired, so the hold row can be deleted without another write.
-    if (parsed && !parsed[hold.cart] && booksEqual(parsed, carts)) return;
+      if (parsed.version === BOOK_VERSION && booksEqual(parsed.carts, carts)) return;
+      if (await writeBook(ctx, key, current.revision, carts, attempt)) return;
+      continue;
+    }
+    const holds = await holdsOf(ctx, hold.coupon);
+    if (!holds) throw new Error(RETRY_ERROR);
+    const confirmed = await confirmLive(ctx, hold.coupon, holds, now);
+    const carts = fromLiveHolds(confirmed.filter(row => !(row.cart === hold.cart && row.ref === expectedRef)));
     if (await writeBook(ctx, key, current.revision, carts, attempt)) return;
   }
-  throw new Error("The coupon reservation could not be released and must be retried.");
+  throw new Error(RETRY_ERROR);
 }
 
 /**
- * Gives back the reservation, then deletes the hold row, then the shopper slot. The reservation is updated
- * first so a compare-and-set that cannot land leaves the row for a later release or the sweep. A row that
- * changed since `revision` is left untouched, including its reservation.
+ * Gives back this hold's coupon reservation and, when the hold names a shopper, that shopper's slot.
+ * Both are released before the hold row is deleted. A compare-and-set that cannot land throws while the
+ * row is still there, so a later release or the sweep can try again. A row that changed since `revision`
+ * is left untouched, including a replacement reservation.
  */
 export async function releaseHoldRow(ctx: PluginContext, id: string, revision: string, hold: Hold): Promise<boolean> {
   const current = await db(ctx).holds.getVersioned(id);
   if (!current || current.revision !== revision || current.value.ref !== hold.ref) return false;
-  await releaseLimit(ctx, current.value);
-  if (!(await db(ctx).holds.compareAndDelete(id, current.revision)).applied) return false;
+  await releaseLimit(ctx, current.value, current.value.ref);
   if (current.value.email) await releaseShopper(ctx, current.value.coupon, current.value.email, current.value);
-  return true;
+  return (await db(ctx).holds.compareAndDelete(id, current.revision)).applied;
 }
 
 export interface ShopperSlot { cart: string; ref: string; until: string }
@@ -387,12 +437,21 @@ export async function restoreShopper(ctx: PluginContext, coupon: string, email: 
   }
 }
 
-/** Drops the shopper slot when this hold is the one it names. A newer hold for the same shopper stays. */
+/**
+ * Drops the shopper slot when this hold is the one it names. A newer hold for the same shopper stays.
+ * When the matching slot is still there and the delete cannot land, throws so the caller can keep the
+ * hold row and retry. A slot that is already gone is success.
+ */
 export async function releaseShopper(ctx: PluginContext, coupon: string, email: string, hold: { cart: string; ref: string }): Promise<void> {
   const key = shopperId(coupon, email);
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
     const current = await ctx.kv.getVersioned<unknown>(key);
     if (!current || !isSlot(current.value) || current.value.cart !== hold.cart || current.value.ref !== hold.ref) return;
-    if ((await ctx.kv.compareAndDelete(key, current.revision)).applied) return;
+    try {
+      if ((await ctx.kv.compareAndDelete(key, current.revision)).applied) return;
+    } catch (error) {
+      if (attempt === LIMIT_ATTEMPTS - 1 || !retryable(error)) throw error;
+    }
   }
+  throw new Error("The shopper reservation could not be released and must be retried.");
 }

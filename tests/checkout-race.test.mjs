@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import plugin from "../dist/plugin.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
+
+const digest = async text => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+const cartKey = cart => digest(`cart:${cart}`);
+const bookRefs = book => book && book.carts && typeof book.carts === "object" ? Object.values(book.carts).map(entry => entry.ref) : [];
 
 const routes = plugin.routes;
 const save = async (ctx, fields) => {
@@ -347,4 +352,254 @@ test("a contended release leaves the hold, and a later sweep frees the slot", as
   assert.equal(ctx.storage.holds.rows.size, 0);
   assert.deepEqual(await reserved(ctx, coupon.id), []);
   assert.equal((await ask(ctx, { cart: "cart-3", codes: ["ONCE"], hold: true })).codes[0].ok, true);
+});
+
+test("a renewed reservation survives an older expired hold read by the next cart", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "1" });
+  const first = await ask(ctx, { cart: "cart-a", codes: ["ONCE"], hold: true });
+  const oldRef = first.answer.ref;
+  for (const row of ctx.storage.holds.rows.values()) row.data.until = new Date(Date.now() - 1000).toISOString();
+  const hash = await cartKey("cart-a");
+  let releasePut = () => {};
+  const holdPut = new Promise(resolve => { releasePut = resolve; });
+  let bookWritten = () => {};
+  const bookReady = new Promise(resolve => { bookWritten = resolve; });
+  let noted = false;
+  const compareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
+  ctx.kv.compareAndSet = async (key, expected, value) => {
+    const result = await compareAndSet(key, expected, value);
+    if (!noted && result.applied && key === `limit:${coupon.id}` && bookRefs(value).some(ref => ref !== oldRef)) {
+      noted = true;
+      bookWritten();
+    }
+    return result;
+  };
+  const put = ctx.storage.holds.put.bind(ctx.storage.holds);
+  ctx.storage.holds.put = async (id, data) => {
+    if (data.cart === hash && data.ref !== oldRef) await holdPut;
+    return put(id, data);
+  };
+  const renewal = ask(ctx, { cart: "cart-a", codes: ["ONCE"], hold: true });
+  await bookReady;
+  const other = await ask(ctx, { cart: "cart-b", codes: ["ONCE"], hold: true });
+  assert.equal(other.answer, null);
+  assert.equal(other.codes[0].reason, "used_up");
+  releasePut();
+  const renewed = await renewal;
+  assert.equal(renewed.codes[0].ok, true, JSON.stringify(renewed.codes));
+  assert.notEqual(renewed.answer.ref, oldRef);
+  assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${coupon.id}`)), [renewed.answer.ref]);
+});
+
+test("a sweep releases only the reservation its expired hold names", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "1" });
+  const first = await ask(ctx, { cart: "cart-a", codes: ["ONCE"], hold: true });
+  const oldRef = first.answer.ref;
+  for (const row of ctx.storage.holds.rows.values()) row.data.until = new Date(Date.now() - 1000).toISOString();
+  const hash = await cartKey("cart-a");
+  let trap = true;
+  let opened = () => {};
+  const openedGate = new Promise(resolve => { opened = resolve; });
+  let go = () => {};
+  const resume = new Promise(resolve => { go = resolve; });
+  let noted = false;
+  let bookWritten = () => {};
+  const bookReady = new Promise(resolve => { bookWritten = resolve; });
+  let releasePut = () => {};
+  const holdPut = new Promise(resolve => { releasePut = resolve; });
+  const getVersioned = ctx.kv.getVersioned.bind(ctx.kv);
+  ctx.kv.getVersioned = async key => {
+    if (trap && key === `limit:${coupon.id}`) {
+      trap = false;
+      opened();
+      await resume;
+    }
+    return getVersioned(key);
+  };
+  const compareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
+  ctx.kv.compareAndSet = async (key, expected, value) => {
+    const result = await compareAndSet(key, expected, value);
+    if (!noted && result.applied && key === `limit:${coupon.id}` && bookRefs(value).some(ref => ref !== oldRef)) {
+      noted = true;
+      bookWritten();
+    }
+    return result;
+  };
+  const put = ctx.storage.holds.put.bind(ctx.storage.holds);
+  ctx.storage.holds.put = async (id, data) => {
+    if (data.cart === hash && data.ref !== oldRef) await holdPut;
+    return put(id, data);
+  };
+  const sweep = plugin.hooks.cron({ name: "sweep" }, ctx);
+  await openedGate;
+  const renewal = ask(ctx, { cart: "cart-a", codes: ["ONCE"], hold: true });
+  await bookReady;
+  go();
+  await sweep;
+  releasePut();
+  const renewed = await renewal;
+  assert.equal(renewed.codes[0].ok, true, JSON.stringify(renewed.codes));
+  assert.notEqual(renewed.answer.ref, oldRef);
+  assert.equal(active(ctx.storage.holds, coupon.id).length, 1);
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${coupon.id}`)), [renewed.answer.ref]);
+  assert.equal((await ask(ctx, { cart: "cart-b", codes: ["ONCE"], hold: true })).codes[0].reason, "used_up");
+});
+
+test("a stale hold snapshot cannot put a released cart back into an initialized book", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "TWICE", limit: "2" });
+  assert.equal((await ask(ctx, { cart: "cart-a", codes: ["TWICE"], hold: true })).codes[0].ok, true);
+  const seen = await ctx.kv.get(`limit:${coupon.id}`);
+  assert.equal(seen.version, 2);
+  let arm = true;
+  const query = ctx.storage.holds.query.bind(ctx.storage.holds);
+  ctx.storage.holds.query = async options => {
+    const result = await query(options);
+    if (arm && options?.where?.coupon === coupon.id && Object.keys(options.where).length === 1) {
+      arm = false;
+      await routes["checkout/release"].handler(storeCode({ cart: "cart-a" }), ctx);
+    }
+    return result;
+  };
+  const next = await ask(ctx, { cart: "cart-b", codes: ["TWICE"], hold: true });
+  assert.equal(next.codes[0].ok, true, JSON.stringify(next.codes));
+  assert.equal(ctx.storage.holds.rows.has(`${await cartKey("cart-a")}:${coupon.id}`), false);
+  assert.equal((await reserved(ctx, coupon.id)).length, 1);
+  assert.equal((await ask(ctx, { cart: "cart-c", codes: ["TWICE"], hold: true })).codes[0].ok, true);
+  assert.equal((await reserved(ctx, coupon.id)).length, 2);
+  assert.equal((await ask(ctx, { cart: "cart-d", codes: ["TWICE"], hold: true })).codes[0].reason, "used_up");
+});
+
+test("overlapping rollbacks do not restore a claim that never wrote a hold", { timeout: 10_000 }, async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 2,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const lanes = new AsyncLocalStorage();
+  let claims = 0;
+  let survivor = null;
+  let claimsReady = () => {};
+  const bothClaims = new Promise(resolve => { claimsReady = resolve; });
+  let firstRolledBack = () => {};
+  const loserDone = new Promise(resolve => { firstRolledBack = resolve; });
+  const compareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
+  ctx.kv.compareAndSet = async (key, expected, value) => {
+    const result = await compareAndSet(key, expected, value);
+    if (result.applied && key === `limit:${aaa.id}` && claims < 2) {
+      claims += 1;
+      survivor = lanes.getStore();
+      if (claims === 2) claimsReady();
+    }
+    return result;
+  };
+  const getVersioned = ctx.kv.getVersioned.bind(ctx.kv);
+  ctx.kv.getVersioned = async key => {
+    const lane = lanes.getStore();
+    if (lane && key === `limit:${bbb.id}`) {
+      await bothClaims;
+      if (lane === survivor) await loserDone;
+    }
+    return getVersioned(key);
+  };
+  const run = lane => lanes.run(lane, () => ask(ctx, { cart: "cart-same", codes: ["AAA", "BBB"], hold: true }).finally(() => {
+    if (lane !== survivor) firstRolledBack();
+  }));
+  const [left, right] = await Promise.all([run("lane-a"), run("lane-b")]);
+  assert.equal(claims, 2);
+  for (const result of [left, right]) {
+    assert.equal(result.answer, null);
+    assert.equal(result.codes.find(code => code.code === "BBB").reason, "used_up");
+  }
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.deepEqual(await reserved(ctx, aaa.id), []);
+  assert.equal((await ask(ctx, { cart: "cart-fresh", codes: ["AAA"], hold: true })).codes[0].ok, true);
+});
+
+test("a failed replacement restores the reservation a live hold still names", async () => {
+  const ctx = store();
+  const aaa = await save(ctx, { code: "AAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "BBB", limit: "1", combinesWithOrder: true });
+  const first = await ask(ctx, { cart: "cart-same", codes: ["AAA"], hold: true });
+  assert.equal(first.codes[0].ok, true, JSON.stringify(first.codes));
+  await ctx.kv.set(`limit:${bbb.id}`, {
+    version: 2,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const failed = await ask(ctx, { cart: "cart-same", codes: ["AAA", "BBB"], hold: true });
+  assert.equal(failed.answer, null);
+  assert.equal(failed.codes.find(code => code.code === "BBB").reason, "used_up");
+  assert.deepEqual(bookRefs(await ctx.kv.get(`limit:${aaa.id}`)), [first.answer.ref]);
+  assert.equal(ctx.storage.holds.rows.get(`${await cartKey("cart-same")}:${aaa.id}`).data.ref, first.answer.ref);
+  assert.equal((await ask(ctx, { cart: "cart-other", codes: ["AAA"], hold: true })).codes[0].reason, "used_up");
+  const again = await ask(ctx, { cart: "cart-same", codes: ["AAA"], hold: true });
+  assert.equal(again.answer.ref, first.answer.ref);
+});
+
+test("a shopper-slot failure leaves the hold so a delivery retry can clean it up", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "2", oncePerShopper: true });
+  const email = "sam@example.test";
+  const held = await ask(ctx, { cart: "cart-1", email, codes: ["ONCE"], hold: true });
+  assert.equal(held.codes[0].ok, true, JSON.stringify(held.codes));
+  const shopperKey = `shopper:${coupon.id}:${await digest(`email:${email}`)}`;
+  assert.equal((await ctx.kv.get(shopperKey)).ref, held.answer.ref);
+  const getVersioned = ctx.kv.getVersioned.bind(ctx.kv);
+  let faults = 1;
+  ctx.kv.getVersioned = async key => {
+    if (faults > 0 && typeof key === "string" && key.startsWith("shopper:")) {
+      faults -= 1;
+      throw new Error("storage down");
+    }
+    return getVersioned(key);
+  };
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: [
+    { id: "order-1:paid", at: "2026-11-24T15:00:00.000Z", data: { orderId: "order-1", number: 1001, test: true, email, lines: [], total: { currency: "USD", minor: "12600" }, addons: [{ from: "dinkus-coupons", ref: held.answer.ref, codes: held.answer.codes }] } },
+  ] };
+  await assert.rejects(routes["courier/inbox"].handler(courier(delivery), ctx), /storage down/);
+  assert.equal(ctx.storage.holds.rows.size, 1);
+  assert.equal((await ctx.kv.get(shopperKey)).ref, held.answer.ref);
+  assert.equal((await reserved(ctx, coupon.id)).includes(await cartKey("cart-1")), false);
+  assert.equal((await ask(ctx, { cart: "cart-2", email, codes: ["ONCE"], hold: true })).codes[0].reason, "used_by_you");
+  ctx.kv.getVersioned = getVersioned;
+  assert.equal((await routes["courier/inbox"].handler(courier(delivery), ctx)).saved, 0);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(await ctx.kv.get(shopperKey), null);
+  assert.equal((await routes["tools/get"].handler(owner({ id: coupon.id }), ctx)).coupon.used, 0);
+  assert.equal((await ask(ctx, { cart: "cart-3", email, codes: ["ONCE"], hold: true })).codes[0].ok, true);
+});
+
+test("exhausted shopper-slot cleanup leaves the hold for the sweep", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "ONCE", limit: "1", oncePerShopper: true });
+  const email = "sam@example.test";
+  const held = await ask(ctx, { cart: "cart-1", email, codes: ["ONCE"], hold: true });
+  const shopperKey = `shopper:${coupon.id}:${await digest(`email:${email}`)}`;
+  let blocks = 8;
+  const compareAndDelete = ctx.kv.compareAndDelete.bind(ctx.kv);
+  ctx.kv.compareAndDelete = async (key, expected) => {
+    if (typeof key === "string" && key.startsWith("shopper:") && blocks > 0) {
+      blocks -= 1;
+      return { applied: false };
+    }
+    return compareAndDelete(key, expected);
+  };
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: [
+    { id: "order-1:paid", at: "2026-11-24T15:00:00.000Z", data: { orderId: "order-1", number: 1001, test: true, email, lines: [], total: { currency: "USD", minor: "12600" }, addons: [{ from: "dinkus-coupons", ref: held.answer.ref, codes: held.answer.codes }] } },
+  ] };
+  await assert.rejects(routes["courier/inbox"].handler(courier(delivery), ctx), /must be retried/);
+  assert.equal(blocks, 0);
+  assert.equal(ctx.storage.holds.rows.size, 1);
+  assert.equal((await ctx.kv.get(shopperKey)).ref, held.answer.ref);
+  ctx.kv.compareAndDelete = compareAndDelete;
+  for (const row of ctx.storage.holds.rows.values()) row.data.until = new Date(Date.now() - 1000).toISOString();
+  await plugin.hooks.cron({ name: "sweep" }, ctx);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(await ctx.kv.get(shopperKey), null);
+  assert.equal((await ask(ctx, { cart: "cart-2", email, codes: ["ONCE"], hold: true })).codes[0].ok, true);
 });

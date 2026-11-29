@@ -281,9 +281,16 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     throw error;
   }
   // The new row is in place. The shopper this cart used to name is no longer holding it.
+  // That cleanup is best-effort: the replacement hold is already stored, so a storage error must not
+  // make this checkout look failed. A release of a hold that still names the old slot can try again.
   for (const id of coupons) {
     const previous = prior.get(id);
-    if (previous?.email && previous.email !== email) await releaseShopper(ctx, id, previous.email, previous);
+    if (!previous?.email || previous.email === email) continue;
+    try {
+      await releaseShopper(ctx, id, previous.email, previous);
+    } catch {
+      // The previous shopper slot stays until its time passes.
+    }
   }
   return { ref };
 }
