@@ -1221,3 +1221,90 @@ test("a replaced reservation never commits without its slot", { timeout: 10_000 
   assert.equal(active(ctx.storage.holds, aaa.id).length, 1);
   assert.equal(ctx.storage.holds.rows.has(`${cartY}:${aaa.id}`), false);
 });
+
+const payFor = (ctx, answer, order) => routes["courier/inbox"].handler(courier({
+  op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: order,
+  items: [{
+    id: `${order}:paid`, at: "2026-11-24T15:00:00.000Z",
+    data: {
+      orderId: order, number: 1100, test: false, email: "sam@example.test", lines: [],
+      total: { currency: "USD", minor: "12600" },
+      addons: [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }],
+    },
+  }],
+}), ctx);
+
+/** Writes a newer generation over `key` and returns that record. */
+const replaceGen = async (ctx, key, cart) => {
+  const current = await ctx.kv.getVersioned(key);
+  const newer = { ref: `h_newer_${cart}`, until: new Date(Date.now() + 60 * 60_000).toISOString() };
+  assert.equal((await ctx.kv.compareAndSet(key, current.revision, newer)).applied, true);
+  return newer;
+};
+
+test("a generation record is stored with the hold's expiration", async () => {
+  const ctx = store();
+  const writes = [];
+  const compareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
+  ctx.kv.compareAndSet = async (key, expected, value, options) => {
+    if (typeof key === "string" && key.startsWith("holdgen:")) writes.push({ value, options });
+    return compareAndSet(key, expected, value, options);
+  };
+  const coupon = await save(ctx, { code: "LIFE", limit: "1" });
+  const held = await ask(ctx, { cart: "cart-life", codes: ["LIFE"], hold: true });
+  const hash = await cartKey("cart-life");
+  const until = ctx.storage.holds.rows.get(`${hash}:${coupon.id}`).data.until;
+  assert.equal(writes.length, 1);
+  const write = writes[0];
+  assert.deepEqual(write.value, { ref: held.answer.ref, until });
+  const at = Date.parse(until);
+  assert.equal(write.options.expiration, Math.ceil(at / 1000));
+  const remain = Math.max(1, Math.ceil((at - Date.now()) / 1000));
+  assert.ok(write.options.ttl === remain || write.options.ttl === remain + 1 || write.options.ttl === remain + 2);
+  assert.ok(write.options.ttl <= 60 * 60);
+  assert.ok(write.options.expiration > Math.floor(Date.now() / 1000));
+});
+
+test("settlement, release and sweep remove a finished generation record", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "DONE", limit: "3" });
+  const finish = async (cart, order, how) => {
+    const held = await ask(ctx, { cart, codes: ["DONE"], hold: true });
+    const hash = await cartKey(cart);
+    const key = `holdgen:${hash}`;
+    assert.equal((await ctx.kv.get(key)).ref, held.answer.ref);
+    if (how === "settle") assert.equal((await payFor(ctx, held.answer, order)).saved, 1);
+    else if (how === "release") assert.equal((await routes["checkout/release"].handler(storeCode({ cart }), ctx)).released, 1);
+    else {
+      ctx.storage.holds.rows.get(`${hash}:${coupon.id}`).data.until = new Date(Date.now() - 1000).toISOString();
+      await plugin.hooks.cron({ name: "sweep" }, ctx);
+    }
+    assert.equal(ctx.storage.holds.rows.has(`${hash}:${coupon.id}`), false);
+    assert.equal(await ctx.kv.get(key), null);
+  };
+  await finish("cart-pay", "order-pay", "settle");
+  await finish("cart-let", "order-let", "release");
+  await finish("cart-old", "order-old", "sweep");
+});
+
+test("an older generation finish leaves the replacement record", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "FENCE", limit: "3" });
+  const finish = async (cart, order, how) => {
+    const held = await ask(ctx, { cart, codes: ["FENCE"], hold: true });
+    const hash = await cartKey(cart);
+    const key = `holdgen:${hash}`;
+    const newer = await replaceGen(ctx, key, cart);
+    if (how === "settle") assert.equal((await payFor(ctx, held.answer, order)).saved, 1);
+    else if (how === "release") assert.equal((await routes["checkout/release"].handler(storeCode({ cart }), ctx)).released, 1);
+    else {
+      ctx.storage.holds.rows.get(`${hash}:${coupon.id}`).data.until = new Date(Date.now() - 1000).toISOString();
+      await plugin.hooks.cron({ name: "sweep" }, ctx);
+    }
+    assert.equal(ctx.storage.holds.rows.has(`${hash}:${coupon.id}`), false);
+    assert.deepEqual(await ctx.kv.get(key), newer);
+  };
+  await finish("cart-pay", "order-fence-pay", "settle");
+  await finish("cart-let", "order-fence-let", "release");
+  await finish("cart-old", "order-fence-old", "sweep");
+});

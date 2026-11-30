@@ -103,7 +103,10 @@ export async function countsOf(ctx: PluginContext, id: string, now = new Date().
   return { used, held };
 }
 
-/** Deletes up to `rounds` pages of rows whose time has passed: ended holds and finished guess counts. */
+/**
+ * Deletes up to `rounds` pages of rows whose time has passed: ended holds and finished guess counts.
+ * An ended hold also drops its generation record when that record still names the hold.
+ */
 export async function sweep(ctx: PluginContext, rounds = 10): Promise<number> {
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
@@ -477,14 +480,18 @@ async function releaseLimit(ctx: PluginContext, hold: Hold, expectedRef: string)
  * Gives back this hold's coupon reservation and, when the hold names a shopper, that shopper's slot.
  * Both are released before the hold row is deleted. A compare-and-set that cannot land throws while the
  * row is still there, so a later release or the sweep can try again. A row that changed since `revision`
- * is left untouched, including a replacement reservation.
+ * is left untouched, including a replacement reservation. Settlement, explicit release and the sweep all
+ * come through here; once the row is gone, the cart's generation record goes with it when that record
+ * still names this hold.
  */
 export async function releaseHoldRow(ctx: PluginContext, id: string, revision: string, hold: Hold): Promise<boolean> {
   const current = await db(ctx).holds.getVersioned(id);
   if (!current || current.revision !== revision || current.value.ref !== hold.ref) return false;
   await releaseLimit(ctx, current.value, current.value.ref);
   if (current.value.email) await releaseShopper(ctx, current.value.coupon, current.value.email, current.value);
-  return (await db(ctx).holds.compareAndDelete(id, current.revision)).applied;
+  const removed = (await db(ctx).holds.compareAndDelete(id, current.revision)).applied;
+  if (removed) await releaseGen(ctx, current.value.cart, current.value.ref);
+  return removed;
 }
 
 export interface ShopperSlot { cart: string; ref: string; until: string }
@@ -603,7 +610,20 @@ export async function releaseShopper(ctx: PluginContext, coupon: string, email: 
 
 /** One cart's committed generation: the single decision that makes its hold rows adoptable. */
 export interface GenCommit { ref: string; until: string }
+/** Unix second the record expires, and the seconds of life left until the hold's `until`. */
+interface GenExpiry { expiration: number; ttl: number }
+interface GenWriter {
+  compareAndSet(key: string, expectedRevision: string | null, value: GenCommit, options: GenExpiry): Promise<{ applied: boolean }>;
+}
 const genKey = (cart: string) => `holdgen:${cart}`;
+
+/** The same instant a hold stops counting. `expiration` is that unix second; `ttl` is the seconds left. */
+const genExpiry = (until: string, now = Date.now()): GenExpiry => {
+  const at = Date.parse(until);
+  return { expiration: Math.ceil(at / 1000), ttl: Math.max(1, Math.ceil((at - now) / 1000)) };
+};
+
+const genWriter = (ctx: PluginContext): GenWriter => ctx.kv;
 
 const isGenCommit = (value: unknown): value is GenCommit => {
   if (typeof value !== "object" || value === null) return false;
@@ -623,15 +643,34 @@ export async function genStands(ctx: PluginContext, cart: string, ref: string, n
   return gen !== null && gen.ref === ref && Date.parse(gen.until) > now;
 }
 
-/** Records `ref` as this cart's committed generation. The single coherent commit for stacked rows. */
+/** Records `ref` as this cart's committed generation. The single coherent commit for stacked rows.
+ * The write carries the hold's expiry, so the key ends with the hold when nothing releases it first.
+ */
 export async function commitGen(ctx: PluginContext, cart: string, ref: string, until: string): Promise<boolean> {
   const key = genKey(cart);
+  const expiry = genExpiry(until);
   for (let attempt = 0; attempt < 4; attempt++) {
     const current = await ctx.kv.getVersioned<unknown>(key);
     if (current && isGenCommit(current.value) && current.value.ref === ref) return true;
-    if ((await ctx.kv.compareAndSet(key, current?.revision ?? null, { ref, until } satisfies GenCommit)).applied) return true;
+    if ((await genWriter(ctx).compareAndSet(key, current?.revision ?? null, { ref, until }, expiry)).applied) return true;
   }
   return (await readGenCommit(ctx, cart))?.ref === ref;
+}
+
+/**
+ * Drops this cart's generation record after its hold is gone. The record is removed only when its ref is
+ * still `ref` and the revision just read still matches, and only when no hold row of that generation remains.
+ * A newer generation for the same cart has another ref, or a newer revision, and stays.
+ */
+async function releaseGen(ctx: PluginContext, cart: string, ref: string): Promise<void> {
+  const key = genKey(cart);
+  for (let attempt = 0; attempt < LIMIT_ATTEMPTS; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (!current || !isGenCommit(current.value) || current.value.ref !== ref) return;
+    const page = await db(ctx).holds.query({ where: { cart, ref }, limit: 1 });
+    if (page.items.length > 0) return;
+    if ((await ctx.kv.compareAndDelete(key, current.revision)).applied) return;
+  }
 }
 
 /**
