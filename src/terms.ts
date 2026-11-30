@@ -16,7 +16,7 @@ export type Amount =
 export type Kind = "product" | "order" | "shipping";
 
 export interface Coupon {
-  /** As the owner typed it; shoppers may type it in any case. */
+  /** As the owner typed it; shoppers may type it in every case. */
   code: string;
   /** The code in capitals, which is how it is looked up. */
   key: string;

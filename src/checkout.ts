@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { claimLimit, claimShopper, db, emailKey, findCode, isCommittedHold, newRef, releaseHoldRow, releaseShopper, reservationStands, restoreLimit, restoreShopper, sha256, shopperStands, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
+import { claimLimit, claimShopper, commitGen, db, emailKey, findCode, isAdoptableHold, newRef, readGenCommit, releaseHoldRow, releaseShopper, reservationStands, restoreLimit, restoreShopper, sha256, shopperStands, type Guess, type Hold, type LimitReservation, type ShopperUndo } from "./store.js";
 import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -240,9 +240,10 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
   for (let tries = 0; tries < 4; tries++) {
     const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
     const live = page.items.filter(item => Date.parse(item.data.until) > now);
+    const gen = await readGenCommit(ctx, cart);
     const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
       new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email) &&
-      live.every(item => isCommittedHold(item.data));
+      live.every(item => isAdoptableHold(item.data, gen));
     if (same) return { ref: live[0]!.data.ref };
     // The ref names the coupons too, so the paid order is counted against them even after a rename.
     const ref = [newRef(), ...coupons].join("."), untilMs = now + HOLD_MS, until = new Date(untilMs).toISOString();
@@ -261,16 +262,40 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     // returns. A row whose generation no longer stands is deleted before this attempt can return a hold.
     const priorRows = new Map<string, { revision: string; value: Hold } | null>();
     for (const id of coupons) priorRows.set(id, await db(ctx).holds.getVersioned(`${cart}:${id}`));
+    // Re-asserts this generation's reservation when a same-cart attempt replaced it. Only one
+    // generation can hold the book slot at a time; a reclaim that finds no room fails instead of
+    // taking another cart's slot.
+    const ensureGeneration = async (id: string, coupon: Coupon): Promise<boolean> => {
+      if (await generationStands(id, coupon, ref)) return true;
+      if (coupon.oncePerShopper) {
+        if (!email) return false;
+        const claimed = await claimShopper(ctx, id, email, { cart, ref, until }, now);
+        if (!claimed.ok) return false;
+        if (claimed.changed) {
+          const previous: ShopperUndo | null = claimed.previous;
+          undo.push(() => restoreShopper(ctx, id, email, { cart, ref, until }, previous));
+        }
+      }
+      if (coupon.limit !== undefined) {
+        const taken = await takeLimit(ctx, id, cart, coupon.limit, desired, now);
+        if (!taken.ok) return false;
+        if (taken.undo) undo.push(taken.undo);
+      }
+      return await generationStands(id, coupon, ref);
+    };
     // Rows this attempt published go back with its reservations: a prior row is restored as it was, a
     // brand-new row is deleted, and a row a concurrent attempt has since replaced is left alone. Rows go
     // back before reservations, so restoring the prior reservation can still find its live hold row.
+    // A committed generation counts as adopted and stays; a row marked true without its generation
+    // record is not adopted yet and goes back with the rest, so a partial commit leaves no orphan.
     const rollbackRows = async () => {
+      const genNow = await readGenCommit(ctx, cart);
+      if (genNow !== null && genNow.ref === ref) return;
       for (const id of [...published].reverse()) {
         const rowId = `${cart}:${id}`;
         for (let attempt = 0; attempt < 4; attempt++) {
           const current = await db(ctx).holds.getVersioned(rowId);
           if (!current || current.value.ref !== ref) break;
-          if (current.value.committed === true) break;
           const priorRow = priorRows.get(id);
           const wrote = priorRow
             ? await db(ctx).holds.compareAndSet(rowId, current.revision, priorRow.value)
@@ -280,15 +305,25 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
       }
     };
     const commitRows = async (): Promise<boolean> => {
+      // The commit transition is fenced on the live reservation generation: each row is marked true
+      // only while its reservation still names this attempt's ref, and the generation record is
+      // written last as the single coherent decision. A reservation replaced or released after the
+      // final check therefore fails here instead of returning a hold with no reservation held.
+      for (const entry of accepted) {
+        if (!await ensureGeneration(entry.id, entry.coupon)) return false;
+      }
       for (const id of published) {
+        const entry = accepted.find(item => item.id === id);
         const rowId = `${cart}:${id}`;
         let ok = false;
         for (let attempt = 0; attempt < 4; attempt++) {
+          if (entry && !await generationStands(id, entry.coupon, ref)) return false;
           const current = await db(ctx).holds.getVersioned(rowId);
           if (!current || current.value.ref !== ref || current.value.committed === true) {
             ok = Boolean(current && current.value.ref === ref && current.value.committed === true);
             break;
           }
+          if (entry && !await generationStands(id, entry.coupon, ref)) return false;
           const wrote = await db(ctx).holds.compareAndSet(rowId, current.revision, { ...current.value, committed: true });
           if (wrote.applied) {
             ok = true;
@@ -297,9 +332,14 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
         }
         if (!ok) return false;
       }
-      return true;
+      for (const entry of accepted) {
+        if (!await ensureGeneration(entry.id, entry.coupon)) return false;
+      }
+      return await commitGen(ctx, cart, ref, until);
     };
     const revert = async () => {
+      const genNow = await readGenCommit(ctx, cart);
+      if (genNow !== null && genNow.ref === ref) return;
       await rollbackRows();
       for (const step of [...undo].reverse()) await step();
     };
@@ -339,7 +379,7 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
       }
       for (const { id, coupon } of accepted) {
         const row: Hold = { coupon: id, cart, ref, ...(email ? { email } : {}), until, committed: false };
-        if (!await generationStands(id, coupon, ref)) {
+        if (!await ensureGeneration(id, coupon)) {
           conflict = true;
           break;
         }
@@ -348,7 +388,7 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
           break;
         }
         published.push(id);
-        if (!await generationStands(id, coupon, ref)) {
+        if (!await ensureGeneration(id, coupon)) {
           conflict = true;
           break;
         }
@@ -379,7 +419,7 @@ async function hold(ctx: PluginContext, cart: string, accepted: { id: string; co
     // the published row and the reservation instead of leaving a hold the checkout never received.
     try {
       for (const { id, coupon } of accepted) {
-        if (await generationStands(id, coupon, ref)) continue;
+        if (await ensureGeneration(id, coupon)) continue;
         conflict = true;
         break;
       }

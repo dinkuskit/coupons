@@ -1,5 +1,5 @@
 // What the accepted codes take off each checkout line, worked out the way Shopify does for stores without
-// Shopify Plus (coupons-combining-20261124): product discounts first, and only the best one on any one line; then
+// Shopify Plus (coupons-combining-20261124): product discounts first, and only the best one on one line; then
 // order discounts, each on the subtotal left after product discounts; then free shipping. Whole cents only, and
 // no line ever goes below $0 (coupons-audit-requirements-20261124). Plain data: no storage.
 import { kindOf, type Coupon } from "./terms.js";

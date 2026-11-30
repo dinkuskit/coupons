@@ -291,3 +291,56 @@ test("the built bundle keeps pre-upgrade holds, paid uses and settings through o
   assert.equal(await ctx.kv.get("settings:timeZone"), zone);
   assert.equal((await routes["tools/get"].handler(owner({ id: keep.id }), ctx)).coupon.timeZone, zone);
 });
+test("rows stored before the generation record settle, load and fence cleanly on the built bundle", { timeout: 15_000 }, async () => {
+  const ctx = store();
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const keep = await save(ctx, { code: "LEGACY", limit: "2", combinesWithOrder: true });
+  const side = await save(ctx, { code: "SIDE", limit: "1", combinesWithOrder: true });
+  const legacy = await plant(ctx, keep.id, "cart-legacy", future);
+  await ctx.kv.set("settings:timeZone", "America/Denver");
+  await ctx.kv.set(`limit:${side.id}`, {
+    version: 3, paid: 0,
+    carts: { "cart-holder": { expiresAt: Date.now() + 60_000, ref: "h_holder" } },
+  });
+  const legacyHash = legacy.id;
+  assert.equal(await ctx.kv.get(`holdgen:${legacyHash}`), null);
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.committed, undefined);
+  const adopted = await ask(ctx, { cart: "cart-legacy", codes: ["LEGACY"], hold: true });
+  assert.equal(adopted.answer.ref, legacy.ref);
+  assert.equal(await ctx.kv.get(`holdgen:${legacyHash}`), null);
+  const fresh = await ask(ctx, { cart: "cart-new", codes: ["LEGACY", "SIDE"], hold: true });
+  assert.equal(fresh.answer, null);
+  assert.equal(fresh.codes.find(code => code.code === "SIDE").reason, "used_up");
+  assert.equal(ctx.storage.holds.rows.size, 1);
+  assert.equal(await ctx.kv.get(`holdgen:${await cartKey("cart-new")}`), null);
+  const aaa = await save(ctx, { code: "UPAAA", limit: "1", combinesWithOrder: true });
+  const bbb = await save(ctx, { code: "UPBBB", limit: "1", combinesWithOrder: true });
+  const commit = ctx.storage.holds.compareAndSet.bind(ctx.storage.holds);
+  ctx.storage.holds.compareAndSet = async (id, expected, data) => {
+    if (data.coupon === bbb.id && data.committed === true) throw new Error("storage down");
+    return commit(id, expected, data);
+  };
+  await assert.rejects(() => ask(ctx, { cart: "cart-new", codes: ["UPAAA", "UPBBB"], hold: true }), /storage down/);
+  assert.equal(await ctx.kv.get(`holdgen:${await cartKey("cart-new")}`), null);
+  assert.equal(ctx.storage.holds.rows.has(`${await cartKey("cart-new")}:${aaa.id}`), false);
+  assert.equal(ctx.storage.holds.rows.has(`${await cartKey("cart-new")}:${bbb.id}`), false);
+  ctx.storage.holds.compareAndSet = commit;
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.ref, legacy.ref);
+  const replacement = await ask(ctx, { cart: "cart-replace", codes: ["LEGACY"], hold: true });
+  assert.equal(replacement.codes[0].ok, true, JSON.stringify(replacement.codes));
+  assert.equal(ctx.storage.holds.rows.get(`${legacy.id}:${keep.id}`).data.ref, legacy.ref);
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-legacy" }), ctx), { released: 1 });
+  assert.equal(ctx.storage.holds.rows.has(`${legacy.id}:${keep.id}`), false);
+  assert.equal((await routes["tools/get"].handler(owner({ id: keep.id }), ctx)).coupon.timeZone, "America/Denver");
+  const record = await save(ctx, { code: "RECORD", limit: "1" });
+  const held = await ask(ctx, { cart: "cart-paid", codes: ["RECORD"], hold: true });
+  assert.equal(held.codes[0].ok, true, JSON.stringify(held.codes));
+  const newHash = await cartKey("cart-paid");
+  assert.deepEqual(await ctx.kv.get(`holdgen:${newHash}`), { ref: held.answer.ref, until: ctx.storage.holds.rows.get(`${newHash}:${record.id}`).data.until });
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: [
+    { id: "order-9:paid", at: "2026-11-24T15:00:00.000Z", data: { orderId: "order-9", number: 1009, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "12600" }, addons: [{ from: "dinkus-coupons", ref: held.answer.ref, codes: held.answer.codes }] } },
+  ] };
+  assert.equal((await routes["courier/inbox"].handler(courier(delivery), ctx)).saved, 1);
+  assert.equal((await routes["tools/get"].handler(owner({ id: record.id }), ctx)).coupon.used, 1);
+  assert.equal(ctx.storage.holds.rows.has(`${newHash}:${record.id}`), false);
+});

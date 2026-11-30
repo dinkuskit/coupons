@@ -26,7 +26,7 @@ const plugin = {
   },
   routes: {
     admin: { public: false, permission: "plugins:manage", methods: ["POST"], handler: couponsAdmin },
-    // The store's own code only (commerce-addons-door-20261124): private, and each refuses any signed-in caller.
+    // The store's own code only (commerce-addons-door-20261124): private, and each refuses a signed-in caller.
     "checkout/answer": { public: false, permission: "plugins:manage", methods: ["POST"], handler: answerCheckout },
     "checkout/release": { public: false, permission: "plugins:manage", methods: ["POST"], handler: releaseCheckout },
     "courier/inbox": { public: false, permission: "plugins:manage", methods: ["POST"], handler: courierInbox },

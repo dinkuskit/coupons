@@ -371,10 +371,10 @@ export async function settleLimitPaid(ctx: PluginContext, coupon: string): Promi
   throw new Error(RETRY_ERROR);
 }
 
-/** True when this cart still has a live hold row for `ref`. An uncommitted claim has none. */
+/** True when this cart still has a live hold row for `ref`, pending or committed. */
 async function persistedHold(ctx: PluginContext, coupon: string, cart: string, ref: string, now: number): Promise<boolean> {
   const page = await db(ctx).holds.query({ where: { coupon, cart }, limit: 5 });
-  return page.items.some(item => item.data.ref === ref && item.data.committed !== false && Date.parse(item.data.until) > now);
+  return page.items.some(item => item.data.ref === ref && Date.parse(item.data.until) > now);
 }
 
 /**
@@ -540,10 +540,10 @@ export async function claimShopper(ctx: PluginContext, coupon: string, email: st
   return { ok: false };
 }
 
-/** True when a live hold row still names this shopper slot's cart, ref and email. An uncommitted claim has none. */
+/** True when a live hold row still names this shopper slot's cart, ref and email, pending or committed. */
 async function persistedShopperHold(ctx: PluginContext, coupon: string, email: string, slot: ShopperSlot, now: number): Promise<boolean> {
   const page = await db(ctx).holds.query({ where: { coupon, cart: slot.cart }, limit: 5 });
-  return page.items.some(item => item.data.ref === slot.ref && item.data.email === email && item.data.committed !== false && Date.parse(item.data.until) > now);
+  return page.items.some(item => item.data.ref === slot.ref && item.data.email === email && Date.parse(item.data.until) > now);
 }
 
 const sameSlot = (left: ShopperSlot, right: ShopperSlot) => left.cart === right.cart && left.ref === right.ref && left.until === right.until;
@@ -600,3 +600,49 @@ export async function releaseShopper(ctx: PluginContext, coupon: string, email: 
   }
   throw new Error("The shopper reservation could not be released and must be retried.");
 }
+
+/** One cart's committed generation: the single decision that makes its hold rows adoptable. */
+export interface GenCommit { ref: string; until: string }
+const genKey = (cart: string) => `holdgen:${cart}`;
+
+const isGenCommit = (value: unknown): value is GenCommit => {
+  if (typeof value !== "object" || value === null) return false;
+  const body = value as { ref?: unknown; until?: unknown };
+  return typeof body.ref === "string" && typeof body.until === "string";
+};
+
+/** The committed generation record for one cart, if present. */
+export async function readGenCommit(ctx: PluginContext, cart: string): Promise<GenCommit | null> {
+  const current = await ctx.kv.getVersioned<unknown>(genKey(cart));
+  return current && isGenCommit(current.value) ? { ref: current.value.ref, until: current.value.until } : null;
+}
+
+/** True when the committed generation record still names this cart's `ref`. */
+export async function genStands(ctx: PluginContext, cart: string, ref: string, now: number): Promise<boolean> {
+  const gen = await readGenCommit(ctx, cart);
+  return gen !== null && gen.ref === ref && Date.parse(gen.until) > now;
+}
+
+/** Records `ref` as this cart's committed generation. The single coherent commit for stacked rows. */
+export async function commitGen(ctx: PluginContext, cart: string, ref: string, until: string): Promise<boolean> {
+  const key = genKey(cart);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    if (current && isGenCommit(current.value) && current.value.ref === ref) return true;
+    if ((await ctx.kv.compareAndSet(key, current?.revision ?? null, { ref, until } satisfies GenCommit)).applied) return true;
+  }
+  return (await readGenCommit(ctx, cart))?.ref === ref;
+}
+
+/**
+ * Whether a live hold row can be adopted as this cart's committed hold. Pending rows never can.
+ * A row marked true needs its generation record to name the same ref, so a partial commit that
+ * marked one row and then failed on a later row is not adoptable. Rows from a store before the
+ * generation record existed carry no marker field and count as committed when no record names
+ * a different generation.
+ */
+export const isAdoptableHold = (hold: Hold, gen: GenCommit | null): boolean => {
+  if (hold.committed === false) return false;
+  if (hold.committed === true) return gen !== null && gen.ref === hold.ref;
+  return gen === null || gen.ref === hold.ref;
+};
