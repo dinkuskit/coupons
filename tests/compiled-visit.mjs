@@ -90,6 +90,11 @@ const kvRaw = {
     state.kv[key] = { value: structuredClone(value), revision: String(++state.clock) };
     return { applied: true };
   },
+  async compareAndDelete(key, expected) {
+    if (state.kv[key]?.revision !== expected) return { applied: false };
+    delete state.kv[key];
+    return { applied: true };
+  },
 };
 const kv = {};
 for (const [key, fn] of Object.entries(kvRaw)) kv[key] = counted(fn);

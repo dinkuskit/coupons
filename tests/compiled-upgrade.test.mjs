@@ -26,13 +26,8 @@ const CAP = 50;
 
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const hexId = (prefix, n) => `${prefix}_${n.toString(16).padStart(20, "0")}`;
-/** The page fingerprint stored by the inbox, recomputed here from the page alone. */
-const pageTag = (items) => {
-  let hash = 2166136261;
-  const page = JSON.stringify(items);
-  for (let index = 0; index < page.length; index++) { hash ^= page.charCodeAt(index); hash = Math.imul(hash, 16777619); }
-  return (hash >>> 0).toString(36);
-};
+/** The page fingerprint stored by the inbox, recomputed here from the page alone (SHA-256 hex). */
+const pageTag = (items) => sha256(JSON.stringify(items));
 const paid = (orderId, addons, over = {}) => ({ id: `${orderId}:paid`, at: "2026-11-24T15:00:00.000Z",
   data: { orderId, number: 1001, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "12600" }, addons, ...over } });
 const checkoutLines = () => [

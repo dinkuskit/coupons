@@ -1,7 +1,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, PluginRouteError } from "./checkout.js";
-import { db, emailKey, findCode, readCoupon } from "./store.js";
-import { keyOf, type Coupon } from "./terms.js";
+import { db, emailKey, findCode, readCoupon, sha256 } from "./store.js";
+import { keyOf } from "./terms.js";
 
 /**
  * Coupons' courier inbox (dinkuskit/courier docs/doors.md). Commerce's `order.paid` news, carried by the store's
@@ -99,7 +99,7 @@ function metered(ctx: PluginContext, gate: Gate): PluginContext {
 /** What one batch learned about its coupons, so the ninth order does not re-read what the first read. */
 interface Seen {
   coupon: Map<string, boolean>;
-  code: Map<string, { id: string; coupon: Coupon } | null>;
+  code: Map<string, string | null>;
 }
 
 /** Uses persisted so far in this delivery, counted as each write lands so a budget pause mid-order still reports them. */
@@ -115,9 +115,14 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   else {
     ids = [];
     for (const code of use.codes) {
-      let hit = seen.code.get(keyOf(code));
-      if (hit === undefined) { hit = await findCode(ctx, code); seen.code.set(keyOf(code), hit); }
-      if (hit) ids.push(hit.id);
+      const key = keyOf(code);
+      let id = seen.code.get(key);
+      if (id === undefined) {
+        const hit = await findCode(ctx, code);
+        id = hit && hit.id.length <= 64 ? hit.id : null;
+        seen.code.set(key, id);
+      }
+      if (id) { seen.coupon.set(id, true); ids.push(id); }
     }
   }
   for (const id of new Set(ids)) {
@@ -139,26 +144,28 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
 }
 
 /** A fingerprint of a finished prefix. Orders appended after it do not change it; an edit inside it does. */
-const tagOf = (items: unknown[]): string => {
-  let hash = 2166136261;
-  const page = JSON.stringify(items);
-  for (let index = 0; index < page.length; index++) { hash ^= page.charCodeAt(index); hash = Math.imul(hash, 16777619); }
-  return (hash >>> 0).toString(36);
-};
+async function tagOf(items: unknown[]): Promise<string> {
+  return sha256(JSON.stringify(items));
+}
 
 /**
- * How many leading orders of this page the last tick finished, or 0 when there is nothing to resume.
+ * How many leading orders of this page the last tick finished, or 0 when there is nothing to resume,
+ * alongside the KV revision of the partial cursor for compare-and-set updates and deletes.
  * The cursor stores that prefix. A cursor written before then stores `tag` for the whole page and is
  * kept only when the page is still the same.
  */
-async function partialOf(ctx: PluginContext, after: string | null, items: unknown[]): Promise<number> {
-  const value = await ctx.kv.get<unknown>(PARTIAL);
-  if (!record(value) || value.after !== after) return 0;
+async function partialOf(ctx: PluginContext, after: string | null, items: unknown[]): Promise<{ done: number; revision: string | null }> {
+  const found = await ctx.kv.getVersioned<unknown>(PARTIAL);
+  const revision = found?.revision ?? null;
+  const value = found?.value;
+  if (!record(value) || value.after !== after) return { done: 0, revision };
   const done = value.done;
-  if (typeof done !== "number" || !Number.isSafeInteger(done) || done < 0 || done > items.length) return 0;
-  if (typeof value.prefixTag === "string") return value.prefixTag === tagOf(items.slice(0, done)) ? done : 0;
-  if (typeof value.tag === "string" && value.tag === tagOf(items)) return done;
-  return 0;
+  if (typeof done !== "number" || !Number.isSafeInteger(done) || done < 0 || done > items.length) return { done: 0, revision };
+  if (typeof value.prefixTag === "string") {
+    return { done: value.prefixTag === await tagOf(items.slice(0, done)) ? done : 0, revision };
+  }
+  if (typeof value.tag === "string" && value.tag === await tagOf(items)) return { done, revision };
+  return { done: 0, revision };
 }
 
 /** `POST courier/inbox`: says what Coupons listens to, then takes each batch of paid orders. */
@@ -180,7 +187,9 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   const before = await inner.kv.getVersioned<unknown>(BOOKMARK);
   const now = new Date().toISOString();
   const progress: Progress = { saved: 0 };
-  let done = await partialOf(inner, after, items);
+  const partial = await partialOf(inner, after, items);
+  let done = partial.done;
+  const partialRev = partial.revision;
   const seen: Seen = { coupon: new Map(), code: new Map() };
   let over = false;
   for (let index = done; index < items.length; index++) {
@@ -196,17 +205,18 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   }
   const saved = progress.saved;
   // The bookmark moves only after the uses are saved, and only from the bookmark this batch was asked from.
-  // The partial cursor belongs to that same page: a later or stale delivery must not write or clear it.
+  // The partial cursor belongs to that same page: a later, stale, or CAS-losing delivery must not write or clear it.
   const current = typeof before?.value === "string" ? before.value : null;
   const owns = current === after;
   gate.limit = OPS;
   if (over || done < items.length) {
-    if (owns) await inner.kv.set(PARTIAL, { after, done, prefixTag: tagOf(items.slice(0, done)) });
+    if (owns) await inner.kv.compareAndSet(PARTIAL, partialRev, { after, done, prefixTag: await tagOf(items.slice(0, done)) });
     return { courier: COURIER, saved, moved: false };
   }
+  const wantsMove = next !== null && next !== after;
   let moved = false;
-  if (owns && next !== null && next !== after) moved = (await inner.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
-  if (owns) await inner.kv.set(PARTIAL, null);
+  if (owns && wantsMove) moved = (await inner.kv.compareAndSet(BOOKMARK, before?.revision ?? null, next)).applied;
+  if (owns && partialRev !== null && (!wantsMove || moved)) await inner.kv.compareAndDelete(PARTIAL, partialRev);
   return { courier: COURIER, saved, moved };
 }
 

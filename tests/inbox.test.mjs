@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import plugin from "../dist/plugin.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
@@ -20,13 +21,8 @@ const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), { 
 const save = async (ctx, fields) => (await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx)).coupon;
 const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
 const PARTIAL_KEY = `${BOOKMARK_KEY}:partial`;
-/** The page fingerprint the inbox stored before it kept a completed prefix. */
-const pageTag = (items) => {
-  let hash = 2166136261;
-  const page = JSON.stringify(items);
-  for (let index = 0; index < page.length; index++) { hash ^= page.charCodeAt(index); hash = Math.imul(hash, 16777619); }
-  return (hash >>> 0).toString(36);
-};
+/** The SHA-256 hex fingerprint the inbox stores for a finished prefix (or full page for legacy cursors). */
+const pageTag = (items) => createHash("sha256").update(JSON.stringify(items)).digest("hex");
 /** Every storage and kv call counted one; the `cap + 1`th call fails the way an exhausted D1 budget would. */
 const meter = (ctx, cap, state = { calls: 0 }) => {
   const gate = obj => new Proxy(obj, {
@@ -462,3 +458,129 @@ for (const when of ["after the ref query", "after the revision read"]) {
     assert.equal(await used(ctx, coupon.id), 1);
   });
 }
+
+test("prefixTag uses 64-char SHA-256 hex and restarts safely on prefixTag mismatch", async () => {
+  const ctx = store();
+  const { items } = await tallBatch(ctx);
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  const first = await inbox(mctx, delivery);
+  assert.equal(first.moved, false);
+  assert.ok(state.calls < 50, `tick spent ${state.calls} D1 calls`);
+  const cursor = await ctx.kv.get(PARTIAL_KEY);
+  assert.match(cursor.prefixTag, /^[0-9a-f]{64}$/, "prefixTag must be 64-char lowercase SHA-256 hex");
+  assert.equal(cursor.prefixTag, pageTag(items.slice(0, cursor.done)));
+  // Corrupt one hex nibble of prefixTag (or a legacy short FNV-1a tag): inbox must restart from 0, not skip.
+  const flipped = `${cursor.prefixTag[0] === "0" ? "1" : "0"}${cursor.prefixTag.slice(1)}`;
+  await ctx.kv.set(PARTIAL_KEY, { ...cursor, prefixTag: flipped });
+  const touched = trackUses(ctx);
+  state.calls = 0;
+  const second = await inbox(mctx, delivery);
+  assert.equal(second.moved, false);
+  assert.ok(state.calls < 50, `mismatch recovery tick spent ${state.calls} D1 calls`);
+  assert.equal(touched.includes(items[0].data.orderId), true, "mismatched SHA-256 prefixTag restarts from index 0");
+  assert.equal((await ctx.kv.get(PARTIAL_KEY)).prefixTag, pageTag(items.slice(0, (await ctx.kv.get(PARTIAL_KEY)).done)));
+});
+
+test("concurrent delivery losing PARTIAL CAS on pause does not overwrite the winner's PARTIAL cursor", async () => {
+  const ctx = store();
+  const { items } = await tallBatch(ctx);
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
+  // Seed an initial PARTIAL cursor after tick 1.
+  const firstState = { calls: 0 };
+  assert.equal((await inbox(meter(ctx, 50, firstState), delivery)).moved, false);
+  assert.ok(firstState.calls < 50);
+  const initialCursor = structuredClone(await ctx.kv.get(PARTIAL_KEY));
+  // Intercept delivery B after it reads PARTIAL so winner A advances PARTIAL first.
+  let injected = false;
+  const winnerCursor = { after: null, done: initialCursor.done + 2, prefixTag: pageTag(items.slice(0, initialCursor.done + 2)) };
+  const baseGetVersioned = ctx.kv.getVersioned;
+  const racingKv = {
+    ...ctx.kv,
+    async getVersioned(key) {
+      const snap = await baseGetVersioned(key);
+      if (key === PARTIAL_KEY && !injected) {
+        injected = true;
+        // Winner advances PARTIAL to a newer revision before loser B finishes its tick.
+        const cas = await ctx.kv.compareAndSet(PARTIAL_KEY, snap?.revision ?? null, winnerCursor);
+        assert.equal(cas.applied, true);
+      }
+      return snap;
+    },
+  };
+  const loserState = { calls: 0 };
+  const loserResult = await inbox(meter({ ...ctx, kv: racingKv }, 50, loserState), delivery);
+  assert.equal(loserResult.moved, false);
+  assert.ok(loserState.calls < 50, `loser tick spent ${loserState.calls} D1 calls`);
+  assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), winnerCursor, "loser must not overwrite winner's newer PARTIAL cursor");
+});
+
+test("concurrent delivery losing BOOKMARK CAS on completion does not delete a successor's PARTIAL cursor", async () => {
+  const ctx = store();
+  const coupon = await save(ctx, { code: "RACE10", limit: "5" });
+  const { answer } = await routes["checkout/answer"].handler(storeCode({ cart: "race-1", codes: ["RACE10"], lines: lines(), hold: true }), ctx);
+  const page1 = [paid("race-order-1", [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }])];
+  // Seed an existing PARTIAL cursor on page 1 so loser starts with a non-null partialRev.
+  await ctx.kv.set(PARTIAL_KEY, { after: null, done: 0, prefixTag: pageTag([]) });
+  const successorCursor = { after: "k1", done: 3, prefixTag: pageTag([paid("next-1", []), paid("next-2", []), paid("next-3", [])]) };
+  let injected = false;
+  const baseGetVersioned = ctx.kv.getVersioned;
+  const racingKv = {
+    ...ctx.kv,
+    async getVersioned(key) {
+      const snap = await baseGetVersioned(key);
+      if (key === PARTIAL_KEY && !injected) {
+        injected = true;
+        // Winner advances BOOKMARK to "k1", deletes old PARTIAL, and successor writes PARTIAL for "k1".
+        const moved = await ctx.kv.compareAndSet(BOOKMARK_KEY, null, "k1");
+        assert.equal(moved.applied, true);
+        const cleared = await ctx.kv.compareAndDelete(PARTIAL_KEY, snap.revision);
+        assert.equal(cleared.applied, true);
+        const created = await ctx.kv.compareAndSet(PARTIAL_KEY, null, successorCursor);
+        assert.equal(created.applied, true);
+      }
+      return snap;
+    },
+  };
+  const loserState = { calls: 0 };
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: page1 };
+  const loser = await inbox(meter({ ...ctx, kv: racingKv }, 50, loserState), delivery);
+  assert.equal(loser.moved, false, "loser loses BOOKMARK CAS");
+  assert.ok(loserState.calls < 50, `loser tick spent ${loserState.calls} D1 calls`);
+  assert.equal(await ctx.kv.get(BOOKMARK_KEY), "k1", "winner's BOOKMARK stays intact");
+  assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), successorCursor, "loser must not delete successor's PARTIAL cursor");
+  assert.equal(await used(ctx, coupon.id), 1);
+});
+
+test("code-only orders stay idempotent on retry and stay strictly under the 50-call D1 budget", async () => {
+  const ctx = store();
+  const c1 = await save(ctx, { code: "CODE1", percent: "10", combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true });
+  const c2 = await save(ctx, { code: "CODE2", percent: "5", combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true });
+  const items = [];
+  for (let i = 1; i <= 25; i++) {
+    items.push(paid(`code-only-${i}`, [{ from: "dinkus-coupons", codes: ["CODE1", "CODE2"] }]));
+  }
+  const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k-codes", items };
+  const state = { calls: 0 };
+  const mctx = meter(ctx, 50, state);
+  let moved = false, ticks = 0, totalSaved = 0;
+  while (!moved && ticks < 10) {
+    state.calls = 0;
+    const res = await inbox(mctx, delivery);
+    assert.ok(state.calls < 50, `code-only tick ${ticks} spent ${state.calls} D1 calls`);
+    totalSaved += res.saved;
+    moved = res.moved;
+    ticks++;
+  }
+  assert.equal(moved, true);
+  assert.ok(ticks > 1, "50 uses across 25 code-only orders spans multiple ticks");
+  assert.equal(totalSaved, 50);
+  assert.equal(await used(ctx, c1.id), 25);
+  assert.equal(await used(ctx, c2.id), 25);
+  // Replay does not double-count.
+  const replay = await inbox(ctx, { ...delivery, after: "k-codes", next: "k-codes" });
+  assert.deepEqual(replay, { courier: 1, saved: 0, moved: false });
+  assert.equal(await used(ctx, c1.id), 25);
+  assert.equal(await used(ctx, c2.id), 25);
+});
