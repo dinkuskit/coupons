@@ -120,6 +120,10 @@ edits them, and turns them on and off; it warns when the courier has not come
 by, because uses are counted only then. EmDash's agent tools
 `list_coupons`, `get_coupon`, `save_coupon` and `turn_coupon` use private
 routes with the same permission and take the same field names as the form.
+Dollar amounts (`dollars` and `minimumDollars`) are US dollars such as
+`12.50` or `$1,200.50`: commas are allowed only as thousands separators, so a
+malformed amount such as `0,25` is refused and nothing is saved. Amounts
+already saved as whole cents are read back unchanged.
 
 A timer every 15 minutes deletes ended holds and finished guess counts, so a
 store's history stays bounded: one row per coupon, one per paid use, and short-

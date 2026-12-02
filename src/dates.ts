@@ -3,15 +3,20 @@
 /** Whole cents: at most 1,000,000,000 (ten million dollars), as the add-ons door takes them. */
 export const MAX_CENTS = 1_000_000_000n;
 
-const DOLLARS = /^\$?\s*(\d{1,8})(?:\.(\d{1,2}))?$/;
+const DOLLARS = /^\$?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/;
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ZONE = /^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)$/;
 
-/** Typed dollars, such as "12.50", "$1,200" or "5", as whole cents; null when it is not an amount. */
+/**
+ * Typed US dollars, such as "12.50", "$1,200.50" or "5", as whole cents; null when it is not an amount. Commas are
+ * allowed only as thousands separators and are checked before they are removed, so "0,25" is refused, not read as 25.
+ */
 export function cents(text: string): bigint | null {
-  const match = DOLLARS.exec(text.replaceAll(",", "").trim());
+  const match = DOLLARS.exec(text.trim());
   if (!match) return null;
-  const value = BigInt(match[1]!) * 100n + BigInt((match[2] ?? "").padEnd(2, "0"));
+  const dollars = match[1]!.replaceAll(",", "");
+  if (dollars.length > 8) return null;
+  const value = BigInt(dollars) * 100n + BigInt((match[2] ?? "").padEnd(2, "0"));
   return value <= MAX_CENTS ? value : null;
 }
 
