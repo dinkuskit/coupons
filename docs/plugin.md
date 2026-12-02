@@ -35,7 +35,7 @@ out of bounds are refused with `BAD_REQUEST`.
 | `cart` | the cart's key; kept only as a one-way hash | 1 to 200 characters |
 | `connection` | the shopper's connection, such as the IP address; kept only as a one-way hash for an hour | 1 to 200, optional |
 | `email` | the order email, for one use per shopper; kept only as a one-way hash | optional |
-| `codes` | what the shopper typed; not case-sensitive | at most 6, each 1 to 64 |
+| `codes` | what the shopper typed; not case-sensitive; English letters, numbers, dashes and underscores only | at most 6, each 1 to 64 |
 | `lines` | `[{ item, product?, price, quantity, sale?, categories? }]`, every checkout line in Commerce's order | 1 to 100 |
 | `hold` | `true` when checkout starts | optional |
 
@@ -65,8 +65,10 @@ store asks again.
 releases the cart's existing holds. Reasons: `not_found` (also a turned-off
 code, answered exactly the same way), `not_started`, `expired`, `minimum`,
 `no_items`, `used_up`, `used_by_you`, `not_combinable`, `needs_email`,
-`try_later` and `displaced`. `needs_email` comes only with `hold`: a one-use-per-shopper code is
-held only with the order's email. Without `hold`, it is shown as applying.
+`try_later`, `displaced` and `unsupported` (an older saved code whose letters are not
+English, so checkout cannot store it on the order). `needs_email` comes only
+with `hold`: a one-use-per-shopper code is held only with the order's email.
+Without `hold`, it is shown as applying.
 `displaced` is a product code that could take money off one or more lines, lost
 all of those lines to another product code, and does not waive shipping. The
 shopper sees that message. The code is left out of `answer.codes`, is not held

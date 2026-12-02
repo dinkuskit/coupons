@@ -5,7 +5,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
 import { db, emailKey, findCode, newRef, sha256, type Guess } from "./store.js";
-import { CODE_MAX, keyOf, kindOf, type Coupon } from "./terms.js";
+import { CODE_MAX, isCheckoutCode, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
 export const ADDON = "dinkus-coupons";
@@ -20,7 +20,7 @@ export const CART_TRIES = 10;
 export const CONNECTION_TRIES = 50;
 const WAIT_MS = 60 * 60_000;
 
-export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "displaced";
+export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "displaced" | "unsupported";
 
 /**
  * A refusal, in the shape of EmDash's own route error. EmDash's sandbox passes only the words of a thrown error back
@@ -91,6 +91,7 @@ const MESSAGES: Record<Reason, (coupon?: Coupon) => string> = {
   needs_email: () => "Enter your email to use this code.",
   try_later: () => "Too many codes were tried. Try again in an hour.",
   displaced: () => "Another code already covers these items.",
+  unsupported: () => "This code uses characters checkout can't use. Ask the store for a code that uses only English letters, numbers, dashes and underscores.",
 };
 
 export type CodeResult = { code: string; ok: true; off: string; freeShipping: boolean } | { code: string; ok: false; reason: Reason; message: string };
@@ -171,6 +172,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
       continue;
     }
     const { id, coupon } = found;
+    if (!isCheckoutCode(coupon.code)) { refuse("unsupported"); continue; }
     if (Date.parse(coupon.starts) > now) { refuse("not_started"); continue; }
     if (coupon.ends && Date.parse(coupon.ends) <= now) { refuse("expired"); continue; }
     const short = unmet(coupon, input.lines);
