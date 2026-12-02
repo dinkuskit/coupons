@@ -45,12 +45,14 @@ left out); `categories` are the product's category slugs; `sale` says whether
 the item is on sale now.
 
 The answer is `{ codes, answer }`. `codes` has one entry per different code,
-in the order typed: `{ code, ok: true, off, freeShipping }` or
-`{ code, ok: false, reason, message }`, where `message` is what to show the
-shopper. `answer` is what goes to Commerce unchanged, or `null` when no code
-applies. With `hold: true`, a refused code also makes `answer` null and leaves
-existing holds unchanged. The per-code results are still returned so the store
-can show what would apply and what needs correcting:
+in the order typed: `{ code, ok: true, off, freeShipping }` (with optional
+`reason: "displaced"` and `message` when a product code is wholly displaced by
+a better product code) or `{ code, ok: false, reason, message }`, where
+`message` is what to show the shopper. `answer` is what goes to Commerce
+unchanged, or `null` when no code applies. With `hold: true`, a refused
+(`ok: false`) code also makes `answer` null and leaves existing holds
+unchanged. The per-code results are still returned so the store can show what
+would apply and what needs correcting:
 
 ```json
 { "from": "dinkus-coupons", "ref": "h_….c_…", "codes": ["SPRING25"], "ship": "free",
@@ -62,21 +64,23 @@ refuses the answer with `CONTENTION` when the cart no longer matches, and the
 store asks again.
 
 `ref` is present on a held answer. An empty code list with `hold: true`
-releases the cart's existing holds. Reasons: `not_found` (also a turned-off
-code, answered exactly the same way), `not_started`, `expired`, `minimum`,
-`no_items`, `used_up`, `used_by_you`, `not_combinable`, `needs_email`,
-`try_later`, `displaced` and `unsupported` (an older saved code whose letters are not
-English, so checkout cannot store it on the order). `needs_email` comes only
-with `hold`: a one-use-per-shopper code is held only with the order's email.
-Without `hold`, it is shown as applying.
-`displaced` is a product code that could take money off one or more lines, lost
-all of those lines to another product code, and does not waive shipping. The
-shopper sees that message. The code is left out of `answer.codes`, is not held
-and is not counted when the order is paid, so a limited use stays available.
-It does not refuse checkout: the codes that still save money, or waive shipping,
-are priced and held. A code that waives shipping stays applied when its
-merchandise savings are $0. A product code that loses one line and saves money
-on another stays applied.
+releases the cart's existing holds. Refusal (`ok: false`) reasons: `not_found`
+(also a turned-off code, answered exactly the same way), `not_started`,
+`expired`, `minimum`, `no_items`, `used_up`, `used_by_you`, `not_combinable`,
+`needs_email`, `try_later` and `unsupported` (an older saved code whose letters
+are not English, so checkout cannot store it on the order). `needs_email` comes
+only with `hold`: a one-use-per-shopper code is held only with the order's
+email. Without `hold`, it is shown as applying.
+
+When a product code could take money off one or more lines, lost all of those
+lines to another product code, and does not waive shipping, its `codes` entry
+stays non-blocking (`{ code, ok: true, off: "0", freeShipping: false, reason:
+"displaced", message }`) so checkout proceeds and existing consumers accept it.
+The code is left out of `answer.codes`, is not held, and is not counted when
+the order is paid, so a limited use stays available while the winning codes are
+priced and held. A code that waives shipping stays applied when its merchandise
+savings are $0. A product code that loses one line and saves money on another
+stays applied.
 
 ## `POST checkout/release`
 
@@ -107,8 +111,8 @@ cart's held uses go back. Holds lapse on their own after 60 minutes.
   code. Product discounts apply first, and only the best one on one line;
   order discounts each apply to what product discounts left, and are added
   up; free shipping comes last. A product code that loses every line it could
-  discount, and does not waive shipping, is `displaced` (see above) and does
-  not use up a limited code.
+  discount, and does not waive shipping, returns `ok: true` with `off: "0"` and
+  `reason: "displaced"` (see above) and does not hold or use up a limited code.
 - **Guessing:** after 10 wrong codes on one cart, or 50 from one connection,
   that cart or connection waits an hour before another code is checked.
 - **Edits:** an edit keeps the coupon's id and bumps its version. Checkouts

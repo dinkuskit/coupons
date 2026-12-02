@@ -247,7 +247,7 @@ async function pay(ctx, orderId, answer, over = {}) {
   return first;
 }
 
-test("a product code wholly displaced by a better one is not held or counted", async () => {
+test("a product code wholly displaced by a better one stays non-blocking (ok: true) and is not held or counted", async () => {
   const ctx = store();
   const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
   const mug10 = await save(ctx, { code: "MUG10", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
@@ -255,7 +255,7 @@ test("a product code wholly displaced by a better one is not held or counted", a
   const preview = await ask(ctx, cart);
   assert.deepEqual(preview.codes, [
     { code: "MUG40", ok: true, off: "960", freeShipping: false },
-    { code: "MUG10", ok: false, reason: "displaced", message: "Another code already covers these items." },
+    { code: "MUG10", ok: true, off: "0", freeShipping: false, reason: "displaced", message: "Another code already covers these items." },
   ]);
   assert.equal(preview.answer.ship, undefined);
   assert.deepEqual(preview.answer.codes, ["MUG40"]);
@@ -264,13 +264,20 @@ test("a product code wholly displaced by a better one is not held or counted", a
 
   const held = await ask(ctx, { ...cart, hold: true });
   assert.deepEqual(held.codes, preview.codes);
+  // Existing checkout consumers (Template Store) require every requested code to return ok: true with whole-cent `off`, boolean `freeShipping`, and a non-null `answer`.
+  assert.equal(held.codes.length, cart.codes.length);
+  assert.equal(held.codes.every(code => code.ok === true && /^\d{1,10}$/.test(code.off) && typeof code.freeShipping === "boolean"), true);
+  assert.equal(held.codes.reduce((sum, code) => sum + BigInt(code.off), 0n), 960n);
+  assert.notEqual(held.answer, null);
   assert.deepEqual(held.answer.codes, ["MUG40"]);
   assert.match(held.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
   assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
+  assert.equal((await counts(ctx, mug40.id)).held, 1);
+  assert.equal((await counts(ctx, mug10.id)).held, 0);
   // A misspelled extra code still refuses Pay, and does not hold the displaced code or drop the hold already taken.
   const refused = await ask(ctx, { ...cart, codes: ["MUG40", "MUG10", "NOPE"], hold: true });
   assert.equal(refused.answer, null);
-  assert.deepEqual(refused.codes.map(code => code.reason ?? "ok"), ["ok", "displaced", "not_found"]);
+  assert.deepEqual(refused.codes.map(code => [code.ok, code.reason ?? null]), [[true, null], [true, "displaced"], [false, "not_found"]]);
   assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
   // The displaced code's only use is still free, so another cart can apply it on its own.
   const alone = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2" });
@@ -291,7 +298,30 @@ test("a product code wholly displaced by a better one is not held or counted", a
   assert.equal((await counts(ctx, mug10.id)).used, 0);
   assert.equal(ctx.storage.holds.rows.size, 0);
   assert.equal((await ask(ctx, { codes: ["MUG40"], lines: mug(), cart: "cart-6" })).codes[0].reason, "used_up");
-  assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-6" })).codes[0].ok, true);
+  const mug10After = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-6", hold: true });
+  assert.deepEqual(mug10After.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+  assert.deepEqual(mug10After.answer.codes, ["MUG10"]);
+  assert.match(mug10After.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug10.id}$`));
+});
+
+test("adding a better product code releases a cart's prior hold on the displaced code regardless of entry order", async () => {
+  const ctx = store();
+  const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const mug10 = await save(ctx, { code: "MUG10", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const first = await ask(ctx, { codes: ["MUG10"], lines: mug(), hold: true });
+  assert.deepEqual(first.answer.codes, ["MUG10"]);
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug10.id]);
+  const upgraded = await ask(ctx, { codes: ["MUG10", "MUG40"], lines: mug(), hold: true });
+  assert.deepEqual(upgraded.codes, [
+    { code: "MUG10", ok: true, off: "0", freeShipping: false, reason: "displaced", message: "Another code already covers these items." },
+    { code: "MUG40", ok: true, off: "960", freeShipping: false },
+  ]);
+  assert.deepEqual(upgraded.answer.codes, ["MUG40"]);
+  assert.match(upgraded.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
+  const otherShopper = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2", hold: true });
+  assert.deepEqual(otherShopper.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+  assert.deepEqual(otherShopper.answer.codes, ["MUG10"]);
 });
 
 test("a code with no merchandise savings that waives shipping is still held and counted", async () => {
