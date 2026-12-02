@@ -139,7 +139,8 @@ export function draftFrom(values: Record<string, unknown>, base: Draft = blankDr
 }
 
 const PERCENT = /^(\d{1,3})(?:\.(\d{1,2}))?\s*%?$/;
-const CODE = /^[\p{L}\p{N}_-]+$/u;
+const CODE = /^[A-Za-z0-9_-]+$/;
+export const isCheckoutCode = (code: string): boolean => CODE.test(code);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt">;
@@ -153,7 +154,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   const code = draft.code.trim();
   if (!code) problems.push("Enter a code.");
   else if (code.length > CODE_MAX) problems.push(`Keep the code to ${CODE_MAX} characters or fewer.`);
-  else if (!CODE.test(code)) problems.push("A code is letters, numbers, dashes and underscores, with no spaces.");
+  else if (!CODE.test(code)) problems.push("A code is English letters, numbers, dashes and underscores, with no spaces. Use only ASCII letters (A-Z), numbers (0-9), dashes (-) and underscores (_).");
 
   let amount: Amount | null = null;
   if (draft.discount === "percent") {
@@ -167,7 +168,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   } else {
     const value = cents(draft.dollars);
     if (value && value > 0n) amount = { type: draft.discount, cents: String(value) };
-    else problems.push("Enter the dollars off, such as 5 or 12.50.");
+    else problems.push("Enter the dollars off in US dollars, such as 5 or 12.50.");
   }
 
   const ids = draft.appliesTo === "all" ? [] : [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
@@ -182,7 +183,7 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   if (draft.minimum === "amount") {
     const value = cents(draft.minimumDollars);
     minimum = value && value > 0n ? { type: "amount", cents: String(value) } : null;
-    if (!minimum) problems.push("Enter the minimum order amount in dollars, such as 50.");
+    if (!minimum) problems.push("Enter the minimum order amount in US dollars, such as 12.50 or 50.");
   } else if (draft.minimum === "items") {
     const count = /^\d{1,4}$/.test(draft.minimumItems) ? Number(draft.minimumItems) : 0;
     minimum = count >= 1 ? { type: "items", count } : null;
@@ -261,4 +262,3 @@ export function factsOf(coupon: Coupon, zone: string): Array<[string, string]> {
     ["Combines with", combines.length ? combines.join(", ") : "No other codes"],
   ];
 }
-

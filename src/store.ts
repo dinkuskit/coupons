@@ -102,15 +102,26 @@ export async function countsOf(ctx: PluginContext, id: string, now = new Date().
   return { used, held };
 }
 
-/** Deletes up to `rounds` pages of rows whose time has passed: ended holds and finished guess counts. */
-export async function sweep(ctx: PluginContext, rounds = 10): Promise<number> {
+const SWEEP_ROWS_PER_ROUND = 10;
+
+/**
+ * Deletes up to `rounds` bounded pages of rows whose time has passed from each table: ended holds and finished
+ * guess counts. Defaults to one 10-row page per table (at most 42 storage calls total) so a cron tick stays
+ * under Cloudflare Workers' 50-subrequest free-tier limit and neither table starves the other.
+ */
+export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
   const now = new Date().toISOString();
   let gone = 0;
   for (const name of ["holds", "guesses"] as const) {
+    const collection = db(ctx)[name];
     for (let round = 0; round < rounds; round++) {
-      const page = await db(ctx)[name].query({ where: { until: { lte: now } }, limit: 100 });
+      const page = await collection.query({ where: { until: { lte: now } }, limit: SWEEP_ROWS_PER_ROUND });
       if (!page.items.length) break;
-      gone += await db(ctx)[name].deleteMany(page.items.map(item => item.id));
+      for (const { id } of page.items) {
+        // A checkout can reuse an expired row before the sweep finishes.
+        const current = await collection.getVersioned(id);
+        if (current && current.value.until <= now && (await collection.compareAndDelete(id, current.revision)).applied) gone++;
+      }
       if (!page.hasMore) break;
     }
   }

@@ -35,7 +35,7 @@ out of bounds are refused with `BAD_REQUEST`.
 | `cart` | the cart's key; kept only as a one-way hash | 1 to 200 characters |
 | `connection` | the shopper's connection, such as the IP address; kept only as a one-way hash for an hour | 1 to 200, optional |
 | `email` | the order email, for one use per shopper; kept only as a one-way hash | optional |
-| `codes` | what the shopper typed; not case-sensitive | at most 6, each 1 to 64 |
+| `codes` | what the shopper typed; not case-sensitive; English letters, numbers, dashes and underscores only | at most 6, each 1 to 64 |
 | `lines` | `[{ item, product?, price, quantity, sale?, categories? }]`, every checkout line in Commerce's order | 1 to 100 |
 | `hold` | `true` when checkout starts | optional |
 
@@ -64,9 +64,11 @@ store asks again.
 `ref` is present on a held answer. An empty code list with `hold: true`
 releases the cart's existing holds. Reasons: `not_found` (also a turned-off
 code, answered exactly the same way), `not_started`, `expired`, `minimum`,
-`no_items`, `used_up`, `used_by_you`, `not_combinable`, `needs_email` and
-`try_later`. `needs_email` comes only with `hold`: a one-use-per-shopper code is
-held only with the order's email. Without `hold`, it is shown as applying.
+`no_items`, `used_up`, `used_by_you`, `not_combinable`, `needs_email`,
+`try_later` and `unsupported` (an older saved code whose letters are not
+English, so checkout cannot store it on the order). `needs_email` comes only
+with `hold`: a one-use-per-shopper code is held only with the order's email.
+Without `hold`, it is shown as applying.
 
 ## `POST checkout/release`
 
@@ -120,6 +122,10 @@ edits them, and turns them on and off; it warns when the courier has not come
 by, because uses are counted only then. EmDash's agent tools
 `list_coupons`, `get_coupon`, `save_coupon` and `turn_coupon` use private
 routes with the same permission and take the same field names as the form.
+Dollar amounts (`dollars` and `minimumDollars`) are US dollars such as
+`12.50` or `$1,200.50`: commas are allowed only as thousands separators, so a
+malformed amount such as `0,25` is refused and nothing is saved. Amounts
+already saved as whole cents are read back unchanged.
 
 A timer every 15 minutes deletes ended holds and finished guess counts, so a
 store's history stays bounded: one row per coupon, one per paid use, and short-
