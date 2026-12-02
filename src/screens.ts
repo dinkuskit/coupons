@@ -3,7 +3,7 @@ import type { Block, BlockResponse, ButtonElement, FormField } from "@emdash-cms
 import { TIME_ZONES, when } from "./dates.js";
 import type { CourierState } from "./inbox.js";
 import type { Counts } from "./store.js";
-import { discountText, factsOf, stateOf, type Coupon, type Draft } from "./terms.js";
+import { discountText, factsOf, isCheckoutCode, stateOf, type Coupon, type Draft } from "./terms.js";
 
 export type Toast = NonNullable<BlockResponse["toast"]>;
 
@@ -83,9 +83,11 @@ const STATE_NOTICE: Partial<Record<ReturnType<typeof stateOf>, [string, string]>
 
 export function couponScreen(id: string, coupon: Coupon, counts: Counts, zone: string, toast?: Toast, problem?: string): BlockResponse {
   const state = STATE_NOTICE[stateOf(coupon)];
+  const unsupported = !isCheckoutCode(coupon.code);
   return page([
     { type: "header", text: `Coupon ${coupon.code}` },
     ...(problem ? [banner("Not changed", problem)] : []),
+    ...(unsupported ? [banner("This code can't be used at checkout", "Checkout only accepts English letters, numbers, dashes and underscores. Edit the code to one that uses only ASCII letters (A-Z), numbers (0-9), dashes (-) and underscores (_), then shoppers can use it.")] : []),
     ...(state ? [banner(state[0], state[1], "default")] : []),
     { type: "stats", items: [
       { label: "Used", value: counts.used, description: "Paid orders; test orders aren't counted" },
