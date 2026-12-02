@@ -67,7 +67,7 @@ export async function turnTool(route: SandboxedRouteContext, ctx: PluginContext)
 }
 
 const FIELDS = {
-  code: { type: "string", description: "The code shoppers type, 1 to 64 letters, numbers, dashes or underscores. Not case-sensitive." },
+  code: { type: "string", description: "The code shoppers type, 1 to 64 English letters, numbers, dashes or underscores. Use only ASCII letters (A-Z), numbers (0-9), dashes (-) and underscores (_). Not case-sensitive." },
   discount: { type: "string", enum: ["percent", "order", "each", "none"], description: "percent off; dollars off the order; dollars off each item; or none (free shipping only)." },
   percent: { type: "string", description: "Percent off, such as \"15\" or \"12.5\", when discount is percent." },
   dollars: { type: "string", description: "Dollars off, such as \"10\" or \"12.50\", when discount is order or each." },
