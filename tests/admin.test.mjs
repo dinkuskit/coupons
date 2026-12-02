@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import plugin from "../dist/plugin.mjs";
-import { owner, store } from "./store.mjs";
+import { lines, owner, storeCode, store } from "./store.mjs";
 
 const admin = plugin.routes.admin.handler;
 const text = response => JSON.stringify(response);
@@ -82,7 +82,7 @@ test("the agent tools: create, read, edit with the version read, and turn off, w
   const tools = plugin.routes;
   await assert.rejects(tools["tools/list"].handler(owner({}, 40), ctx), /ADMINISTRATORS_ONLY/);
   const bad = await tools["tools/save"].handler(owner({ code: "X", discount: "each" }), ctx);
-  assert.deepEqual(bad, { saved: false, problems: ["Enter the dollars off, such as 5 or 12.50."] });
+  assert.deepEqual(bad, { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] });
   const made = await tools["tools/save"].handler(owner({ code: "SHIPFREE", discount: "none", freeShipping: true, oncePerShopper: true }), ctx);
   assert.equal(made.saved, true);
   assert.equal(made.coupon.terms.Discount, "Free shipping");
@@ -96,6 +96,113 @@ test("the agent tools: create, read, edit with the version read, and turn off, w
   const manifest = JSON.parse(await readFile(new URL("../dist/manifest.json", import.meta.url), "utf8"));
   const names = (manifest.mcp?.tools ?? []).map(tool => `${tool.name}:${tool.route}:${tool.permission}`).sort();
   assert.deepEqual(names, ["get_coupon:tools/get:plugins:manage", "list_coupons:tools/list:plugins:manage", "save_coupon:tools/save:plugins:manage", "turn_coupon:tools/turn:plugins:manage"]);
+});
+
+test("valid US dollar amounts still save as the same cents, on the form and through the agent tools", async () => {
+  const ctx = store();
+  const cases = [
+    ["$0.25", "25"], ["0.25", "25"], ["12.50", "1250"], ["$12.50", "1250"], ["12", "1200"], ["$12", "1200"],
+    ["1,200.50", "120050"], ["$1,200.50", "120050"], ["1,000,000.00", "100000000"], ["1200", "120000"], ["12.5", "1250"],
+    ["$ 12.50", "1250"], ["1,200.5", "120050"], ["10,000,000", "1000000000"],
+  ];
+  for (const [index, [dollars, cents]] of cases.entries()) {
+    const made = await plugin.routes["tools/save"].handler(owner({ code: `VALID${index}`, discount: "order", dollars }), ctx);
+    assert.equal(made.saved, true, `${dollars}: ${JSON.stringify(made.problems)}`);
+    assert.equal(ctx.storage.coupons.rows.get(made.coupon.id).data.amount.cents, cents, dollars);
+  }
+  const minimum = await plugin.routes["tools/save"].handler(owner({ code: "VALIDMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "$1,200.50" }), ctx);
+  assert.equal(minimum.saved, true, JSON.stringify(minimum.problems));
+  assert.deepEqual(ctx.storage.coupons.rows.get(minimum.coupon.id).data.minimum, { type: "amount", cents: "120050" });
+  const made = valid(await submit(ctx, "create", { code: "FORMOK", discount: "order", dollars: "$0.25", on: true }));
+  assert.equal(made.toast.message, "Coupon FORMOK created.");
+  assert.match(text(made), /\$0\.25 off the order/);
+});
+
+test("malformed comma dollar amounts are refused on the form, keep what was typed, and save nothing", async () => {
+  const ctx = store();
+  for (const dollars of ["0,25", "1,50", "12.5,0", "1,23", "12,34,567", ",500", "1,,000", "1,000,", "$0,25", "1,0000", "1234,567"]) {
+    const refused = valid(await submit(ctx, "create", { code: "NOPE", discount: "order", dollars, on: true }));
+    assert.match(text(refused), /Enter the dollars off in US dollars, such as 5 or 12\.50\./, dollars);
+    assert.equal(form(refused).fields.find(field => field.action_id === "dollars").initial_value, dollars, dollars);
+    assert.equal(ctx.storage.coupons.rows.size, 0, dollars);
+  }
+  const refusedMinimum = valid(await submit(ctx, "create", { code: "NOPE", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50", on: true }));
+  assert.match(text(refusedMinimum), /Enter the minimum order amount in US dollars, such as 12\.50 or 50\./);
+  assert.equal(form(refusedMinimum).fields.find(field => field.action_id === "minimumDollars").initial_value, "1,50");
+  assert.equal(ctx.storage.coupons.rows.size, 0);
+});
+
+test("the agent tools refuse malformed comma dollar and minimum amounts before saving", async () => {
+  const ctx = store();
+  const tools = plugin.routes;
+  assert.deepEqual(
+    await tools["tools/save"].handler(owner({ code: "AGENTBAD", discount: "order", dollars: "0,25" }), ctx),
+    { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] },
+  );
+  assert.deepEqual(
+    await tools["tools/save"].handler(owner({ code: "AGENTMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50" }), ctx),
+    { saved: false, problems: ["Enter the minimum order amount in US dollars, such as 12.50 or 50."] },
+  );
+  for (const dollars of ["12.5,0", "1,23", "12,34,567", ",500", "1,,000", "1,000,", "-5", "+5", "12.", ".50", "12.345", "10,000,000.01", "123456789", "0"]) {
+    assert.equal((await tools["tools/save"].handler(owner({ code: "AGENTBAD", discount: "each", dollars }), ctx)).saved, false, dollars);
+  }
+  assert.equal(ctx.storage.coupons.rows.size, 0);
+});
+
+test("editing with a malformed dollar amount keeps the original terms and version; correcting it saves the same coupon", async () => {
+  const ctx = store();
+  valid(await submit(ctx, "create", { code: "KEEPME", discount: "order", dollars: "12.50", on: true }));
+  const [id] = ctx.storage.coupons.rows.keys();
+  const before = structuredClone(ctx.storage.coupons.rows.get(id).data);
+  const refused = valid(await submit(ctx, "save:1:" + id, { code: "KEEPME", discount: "order", dollars: "12.5,0" }));
+  assert.match(text(refused), /Enter the dollars off in US dollars, such as 5 or 12\.50\./);
+  assert.equal(form(refused).fields.find(field => field.action_id === "dollars").initial_value, "12.5,0");
+  assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
+  // The agent tool refuses the same edit without bumping the version either.
+  assert.deepEqual(
+    await plugin.routes["tools/save"].handler(owner({ id, version: 1, discount: "order", dollars: "12.5,0" }), ctx),
+    { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] },
+  );
+  assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
+  const saved = valid(await submit(ctx, "save:1:" + id, { code: "KEEPME", discount: "order", dollars: "$0.50" }));
+  assert.match(saved.toast.message, /Checkouts already started keep the terms/);
+  const after = ctx.storage.coupons.rows.get(id).data;
+  assert.deepEqual([after.version, after.amount], [2, { type: "order", cents: "50" }]);
+  assert.deepEqual([...ctx.storage.coupons.rows.keys()], [id]);
+});
+
+test("coupons, uses and holds saved before the stricter dollar check still load, count and price unchanged", async () => {
+  const ctx = store();
+  // A coupon exactly as the previous code saved it: cents are already whole cents as a string.
+  const saved = {
+    code: "LEGACY", key: "LEGACY", on: true, version: 7,
+    amount: { type: "order", cents: "120050" }, freeShipping: false, appliesTo: "all", ids: [], excludeSale: false,
+    minimum: { type: "amount", cents: "5000" }, starts: "2020-01-01T05:00:00.000Z",
+    oncePerShopper: false, combines: { product: false, order: false, shipping: false },
+    createdAt: "2020-01-01T05:00:00.000Z", updatedAt: "2020-01-02T05:00:00.000Z",
+  };
+  await ctx.storage.coupons.put("c_legacy", saved);
+  await ctx.storage.uses.put("order-1:c_legacy", { coupon: "c_legacy", order: "order-1", test: false, at: "2020-01-03T05:00:00.000Z" });
+  await ctx.storage.holds.put("held", { coupon: "c_legacy", cart: "other", ref: "h_legacy.c_legacy", until: new Date(Date.now() + 60_000).toISOString() });
+  const before = structuredClone(ctx.storage.coupons.rows.get("c_legacy").data);
+  const view = (await plugin.routes["tools/get"].handler(owner({ id: "c_legacy" }), ctx)).coupon;
+  assert.deepEqual([view.version, view.used, view.held, view.fields.dollars, view.fields.minimumDollars], [7, 1, 1, "1200.50", "50.00"]);
+  assert.equal(view.terms.Discount, "$1,200.50 off the order");
+  assert.equal(view.terms.Minimum, "$50.00 order");
+  const asked = await plugin.routes["checkout/answer"].handler(storeCode({ cart: "cart-legacy", codes: ["legacy"], lines: lines() }), ctx);
+  assert.equal(asked.codes[0].ok, true);
+  // $1,200.50 off a $140 order is capped at the order total, as before.
+  assert.equal(asked.codes[0].off, "14000");
+  // Reading and pricing never rewrote the stored cents or version.
+  assert.deepEqual(ctx.storage.coupons.rows.get("c_legacy").data, before);
+  // Opening it for editing shows the same dollars, and saving it back unchanged keeps the same cents.
+  const editing = valid(await press(ctx, "edit", "c_legacy"));
+  assert.equal(form(editing).fields.find(field => field.action_id === "dollars").initial_value, "1200.50");
+  assert.equal(form(editing).fields.find(field => field.action_id === "minimumDollars").initial_value, "50.00");
+  const resaved = await plugin.routes["tools/save"].handler(owner({ id: "c_legacy", version: 7 }), ctx);
+  assert.equal(resaved.saved, true, JSON.stringify(resaved.problems));
+  const after = ctx.storage.coupons.rows.get("c_legacy").data;
+  assert.deepEqual([after.version, after.amount, after.minimum], [8, before.amount, before.minimum]);
 });
 
 test("activating schedules the 15-minute sweep that deletes ended holds", async () => {
