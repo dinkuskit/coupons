@@ -70,6 +70,8 @@ export interface Priced {
   lines: bigint[];
   /** The amount each coupon took off, in the order given. */
   byCoupon: bigint[];
+  /** Product coupons that could discount a line, won none, and do not waive shipping. */
+  displaced: boolean[];
   freeShipping: boolean;
 }
 
@@ -96,5 +98,11 @@ export function price(coupons: readonly Coupon[], lines: readonly Line[]): Price
       byCoupon[index]! += taken;
     });
   });
-  return { lines: off, byCoupon, freeShipping: coupons.some(coupon => coupon.freeShipping) };
+  // A product coupon that could take money off a line, but won none, saved nothing. Free shipping still counts, so that coupon stays.
+  const displaced = coupons.map((coupon, index) => {
+    if (coupon.freeShipping || kindOf(coupon) !== "product" || byCoupon[index] !== 0n) return false;
+    const which = product.findIndex(entry => entry.index === index);
+    return which >= 0 && (productOffs[which]?.some(amount => amount > 0n) ?? false);
+  });
+  return { lines: off, byCoupon, displaced, freeShipping: coupons.some(coupon => coupon.freeShipping) };
 }

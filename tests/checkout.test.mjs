@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
-import { lines, owner, storeCode, store } from "./store.mjs";
+import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
 const save = async (ctx, fields) => {
@@ -225,4 +225,152 @@ test("10 wrong codes on one cart, or 50 from one connection, then an hour's wait
   await plugin.hooks.cron({ name: "sweep" }, ctx);
   assert.equal(ctx.storage.guesses.rows.size, 0);
   assert.equal((await ask(ctx, { codes: ["REAL"] })).codes[0].ok, true);
+});
+
+const mug = () => [{ item: "mug", product: "mug", price: "2400", quantity: 1 }];
+const counts = async (ctx, id) => (await routes["tools/get"].handler(owner({ id }), ctx)).coupon;
+const paidItem = (orderId, answer, over = {}) => ({
+  id: `${orderId}:paid`, at: "2026-11-24T15:00:00.000Z",
+  data: { orderId, number: 1001, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "1440" },
+    addons: [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }], ...over },
+});
+
+/** Delivers one paid order, then the same event again. The replay must add no uses. */
+async function pay(ctx, orderId, answer, over = {}) {
+  const item = paidItem(orderId, answer, over);
+  const deliver = (after, next) => routes["courier/inbox"].handler(courier({
+    op: "deliver", from: "dinkus-commerce", topic: "order.paid", after, next, items: [item],
+  }), ctx);
+  const first = await deliver(null, `${orderId}-k`);
+  const replay = await deliver(`${orderId}-k`, `${orderId}-k`);
+  assert.equal(replay.saved, 0);
+  return first;
+}
+
+test("a product code wholly displaced by a better one stays non-blocking (ok: true) and is not held or counted", async () => {
+  const ctx = store();
+  const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const mug10 = await save(ctx, { code: "MUG10", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const cart = { codes: ["MUG40", "MUG10"], lines: mug() };
+  const preview = await ask(ctx, cart);
+  assert.deepEqual(preview.codes, [
+    { code: "MUG40", ok: true, off: "960", freeShipping: false },
+    { code: "MUG10", ok: true, off: "0", freeShipping: false, reason: "displaced", message: "Another code already covers these items." },
+  ]);
+  assert.equal(preview.answer.ship, undefined);
+  assert.deepEqual(preview.answer.codes, ["MUG40"]);
+  assert.deepEqual(offs(preview.answer), ["960"]);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+
+  const held = await ask(ctx, { ...cart, hold: true });
+  assert.deepEqual(held.codes, preview.codes);
+  // Existing checkout consumers (Template Store) require every requested code to return ok: true with whole-cent `off`, boolean `freeShipping`, and a non-null `answer`.
+  assert.equal(held.codes.length, cart.codes.length);
+  assert.equal(held.codes.every(code => code.ok === true && /^\d{1,10}$/.test(code.off) && typeof code.freeShipping === "boolean"), true);
+  assert.equal(held.codes.reduce((sum, code) => sum + BigInt(code.off), 0n), 960n);
+  assert.notEqual(held.answer, null);
+  assert.deepEqual(held.answer.codes, ["MUG40"]);
+  assert.match(held.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
+  assert.equal((await counts(ctx, mug40.id)).held, 1);
+  assert.equal((await counts(ctx, mug10.id)).held, 0);
+  // A misspelled extra code still refuses Pay, and does not hold the displaced code or drop the hold already taken.
+  const refused = await ask(ctx, { ...cart, codes: ["MUG40", "MUG10", "NOPE"], hold: true });
+  assert.equal(refused.answer, null);
+  assert.deepEqual(refused.codes.map(code => [code.ok, code.reason ?? null]), [[true, null], [true, "displaced"], [false, "not_found"]]);
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
+  // The displaced code's only use is still free, so another cart can apply it on its own.
+  const alone = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2" });
+  assert.deepEqual(alone.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+
+  // A test order clears the hold and does not count a merchant use.
+  assert.equal((await pay(ctx, "order-test", held.answer, { test: true })).saved, 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal((await counts(ctx, mug40.id)).used, 0);
+  assert.equal((await counts(ctx, mug10.id)).used, 0);
+  assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-3" })).codes[0].ok, true);
+
+  const again = await ask(ctx, { ...cart, cart: "cart-4", hold: true });
+  assert.deepEqual(again.answer.codes, ["MUG40"]);
+  assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-5" })).codes[0].ok, true);
+  assert.equal((await pay(ctx, "order-live", again.answer)).saved, 1);
+  assert.equal((await counts(ctx, mug40.id)).used, 1);
+  assert.equal((await counts(ctx, mug10.id)).used, 0);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal((await ask(ctx, { codes: ["MUG40"], lines: mug(), cart: "cart-6" })).codes[0].reason, "used_up");
+  const mug10After = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-6", hold: true });
+  assert.deepEqual(mug10After.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+  assert.deepEqual(mug10After.answer.codes, ["MUG10"]);
+  assert.match(mug10After.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug10.id}$`));
+});
+
+test("adding a better product code releases a cart's prior hold on the displaced code regardless of entry order", async () => {
+  const ctx = store();
+  const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const mug10 = await save(ctx, { code: "MUG10", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const first = await ask(ctx, { codes: ["MUG10"], lines: mug(), hold: true });
+  assert.deepEqual(first.answer.codes, ["MUG10"]);
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug10.id]);
+  const upgraded = await ask(ctx, { codes: ["MUG10", "MUG40"], lines: mug(), hold: true });
+  assert.deepEqual(upgraded.codes, [
+    { code: "MUG10", ok: true, off: "0", freeShipping: false, reason: "displaced", message: "Another code already covers these items." },
+    { code: "MUG40", ok: true, off: "960", freeShipping: false },
+  ]);
+  assert.deepEqual(upgraded.answer.codes, ["MUG40"]);
+  assert.match(upgraded.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
+  const otherShopper = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2", hold: true });
+  assert.deepEqual(otherShopper.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+  assert.deepEqual(otherShopper.answer.codes, ["MUG10"]);
+});
+
+test("a code with no merchandise savings that waives shipping is still held and counted", async () => {
+  const ctx = store();
+  const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const ship = await save(ctx, { code: "MUGSHIP", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, freeShipping: true, limit: "1" });
+  const held = await ask(ctx, { codes: ["MUG40", "MUGSHIP"], lines: mug(), hold: true });
+  assert.deepEqual(held.codes, [
+    { code: "MUG40", ok: true, off: "960", freeShipping: false },
+    { code: "MUGSHIP", ok: true, off: "0", freeShipping: true },
+  ]);
+  assert.equal(held.answer.ship, "free");
+  assert.deepEqual(held.answer.codes, ["MUG40", "MUGSHIP"]);
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon).sort(), [mug40.id, ship.id].sort());
+  assert.equal((await ask(ctx, { codes: ["MUGSHIP"], lines: mug(), cart: "cart-2" })).codes[0].reason, "used_up");
+  assert.equal((await pay(ctx, "order-ship", held.answer)).saved, 2);
+  assert.equal((await counts(ctx, ship.id)).used, 1);
+  assert.equal((await counts(ctx, mug40.id)).used, 1);
+});
+
+test("a product code that loses one line and saves on another is still held and counted", async () => {
+  const ctx = store();
+  const cartLines = [
+    { item: "mug", product: "mug", price: "2400", quantity: 1 },
+    { item: "hat", product: "hat", price: "2800", quantity: 1 },
+  ];
+  const mug40 = await save(ctx, { code: "MUG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, limit: "1" });
+  const wide = await save(ctx, { code: "WIDE10", percent: "10", appliesTo: "products", ids: ["mug", "hat"], combinesWithProduct: true, limit: "1" });
+  const held = await ask(ctx, { codes: ["MUG40", "WIDE10"], lines: cartLines, hold: true });
+  assert.deepEqual(held.codes.map(code => code.off), ["960", "280"]);
+  assert.deepEqual(offs(held.answer), ["960", "280"]);
+  assert.deepEqual(held.answer.codes, ["MUG40", "WIDE10"]);
+  assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon).sort(), [mug40.id, wide.id].sort());
+  assert.equal((await ask(ctx, { codes: ["WIDE10"], lines: cartLines, cart: "cart-2" })).codes[0].reason, "used_up");
+  assert.equal((await pay(ctx, "order-wide", held.answer)).saved, 2);
+  assert.equal((await counts(ctx, wide.id)).used, 1);
+  assert.equal((await counts(ctx, mug40.id)).used, 1);
+});
+
+test("a product code used alone saves, holds and counts its discount", async () => {
+  const ctx = store();
+  const mug10 = await save(ctx, { code: "MUG10", percent: "10", appliesTo: "products", ids: ["mug"], limit: "1" });
+  const held = await ask(ctx, { codes: ["MUG10"], lines: mug(), hold: true });
+  assert.deepEqual(held.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
+  assert.deepEqual(held.answer.codes, ["MUG10"]);
+  assert.deepEqual(offs(held.answer), ["240"]);
+  assert.equal((await counts(ctx, mug10.id)).held, 1);
+  assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2" })).codes[0].reason, "used_up");
+  assert.equal((await pay(ctx, "order-alone", held.answer)).saved, 1);
+  assert.equal((await counts(ctx, mug10.id)).used, 1);
+  assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-3" })).codes[0].reason, "used_up");
 });
