@@ -71,6 +71,10 @@ export function store() {
         kv.set(key, { value, revision: String(++turn) });
         return { applied: true };
       },
+      async compareAndDelete(key, expected) {
+        if (kv.get(key)?.revision !== expected) return { applied: false };
+        return { applied: kv.delete(key) };
+      },
     },
   };
 }
