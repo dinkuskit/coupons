@@ -105,7 +105,7 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
     const id = idOf(input.value), on = action === "turn_on";
     const turned = await turnCoupon(ctx, id, on);
     if ("problem" in turned) return turned.problem === "gone" ? goneScreen() : open(ctx, id, undefined, PROBLEM[turned.problem]);
-    return open(ctx, id, { message: on ? "Turned on. Shoppers can use it." : "Turned off. Shoppers who type it are told it isn't valid.", type: "success" });
+    return open(ctx, id, { message: on ? "Turned on." : "Turned off. Shoppers who type it are told it isn't valid.", type: "success" });
   }
   return { blocks: [] };
 }
