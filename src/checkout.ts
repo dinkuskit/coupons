@@ -120,20 +120,31 @@ async function wrong(ctx: PluginContext, id: string, allowed: number, now: numbe
  * that is one use per shopper is held only with the order's email; without one, Apply may still show it.
  */
 async function taken(ctx: PluginContext, id: string, coupon: Coupon, cart: string, email: string | undefined, at: string, hold: boolean): Promise<Reason | null> {
+  const { holds, uses } = db(ctx);
+  const ownActive = { coupon: id, cart, until: { gt: at } };
+  // A cart normally has at most one active hold per coupon. Read it once when both limits need it so a
+  // six-code checkout stays within the storage budget. Keep the exact counts if there is more than one row.
+  const ownPage = coupon.limit !== undefined && coupon.oncePerShopper && email
+    ? holds.query({ where: ownActive, limit: 1 }) : undefined;
+  const ownCount = async (forEmail?: string) => {
+    const page = ownPage && await ownPage;
+    if (page && !page.hasMore) return forEmail ? page.items.filter(item => item.data.email === forEmail).length : page.items.length;
+    return holds.count(forEmail ? { ...ownActive, email: forEmail } : ownActive);
+  };
   if (coupon.limit !== undefined) {
     const [used, held, mine] = await Promise.all([
-      db(ctx).uses.count({ coupon: id, test: false }),
-      db(ctx).holds.count({ coupon: id, until: { gt: at } }),
-      db(ctx).holds.count({ coupon: id, cart, until: { gt: at } }),
+      uses.count({ coupon: id, test: false }),
+      holds.count({ coupon: id, until: { gt: at } }),
+      ownCount(),
     ]);
     if (used + held - mine >= coupon.limit) return "used_up";
   }
   if (coupon.oncePerShopper && hold && !email) return "needs_email";
   if (coupon.oncePerShopper && email) {
     const [used, held, mine] = await Promise.all([
-      db(ctx).uses.count({ coupon: id, email, test: false }),
-      db(ctx).holds.count({ coupon: id, email, until: { gt: at } }),
-      db(ctx).holds.count({ coupon: id, email, cart, until: { gt: at } }),
+      uses.count({ coupon: id, email, test: false }),
+      holds.count({ coupon: id, email, until: { gt: at } }),
+      ownCount(email),
     ]);
     if (used + held - mine > 0) return "used_by_you";
   }
