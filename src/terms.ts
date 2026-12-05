@@ -5,6 +5,7 @@ import { cents, dayEdge, dayIn, dollarsText, usd, when } from "./dates.js";
 export const CODE_MAX = 64;
 export const IDS_MAX = 100;
 export const ID_MAX = 200;
+const IDS_TEXT_MAX = IDS_MAX * ID_MAX + (IDS_MAX - 1) * 2;
 export const USES_MAX = 999_999_999;
 
 export type Amount =
@@ -105,8 +106,15 @@ export function draftOf(coupon: Coupon, zone: string): Draft {
   };
 }
 
-const text = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? String(value)
-  : typeof value === "string" ? value.trim().slice(0, 4000) : "";
+const plainText = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? String(value)
+  : typeof value === "string" ? value.trim() : "";
+const text = (value: unknown) => plainText(value).slice(0, 4000);
+
+function draftIds(value: unknown): string {
+  const ids = Array.isArray(value) ? value.map(text).join(", ") : plainText(value);
+  // Keep one character beyond the limit so an oversized paste is refused, not saved as a prefix.
+  return ids.slice(0, IDS_TEXT_MAX + 1);
+}
 const pick = <T extends string>(value: unknown, choices: readonly T[], fallback: T): T =>
   choices.includes(value as T) ? value as T : fallback;
 
@@ -122,7 +130,7 @@ export function draftFrom(values: Record<string, unknown>, base: Draft = blankDr
     dollars: field("dollars"),
     freeShipping: flag("freeShipping"),
     appliesTo: has("appliesTo") ? pick(values.appliesTo, ["all", "products", "categories"], "all") : base.appliesTo,
-    ids: Array.isArray(values.ids) ? values.ids.map(text).join(", ") : field("ids"),
+    ids: has("ids") ? draftIds(values.ids) : base.ids,
     excludeSale: flag("excludeSale"),
     minimum: has("minimum") ? pick(values.minimum, ["none", "amount", "items"], "none") : base.minimum,
     minimumDollars: field("minimumDollars"),
@@ -174,12 +182,17 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   // A shipping-only coupon reaches the whole cart. The form can still send the
   // old scope after switching from a product or category discount.
   const appliesTo = draft.discount === "none" ? "all" : draft.appliesTo;
-  const ids = appliesTo === "all" ? [] : [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
+  let ids: string[] = [];
   if (appliesTo !== "all") {
     const what = appliesTo === "products" ? "product" : "category";
-    if (!ids.length) problems.push(`List at least one ${what}, or pick every product.`);
-    if (ids.length > IDS_MAX) problems.push(`List at most ${IDS_MAX} ${what === "product" ? "products" : "categories"}.`);
-    if (ids.some(id => id.length > ID_MAX || CONTROL.test(id))) problems.push(`A ${what} id is too long; copy it from its page.`);
+    if (draft.ids.length > IDS_TEXT_MAX) {
+      problems.push(`Use at most ${IDS_MAX} IDs of up to ${ID_MAX} characters each, separated by commas.`);
+    } else {
+      ids = [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
+      if (!ids.length) problems.push(`List at least one ${what}, or pick every product.`);
+      if (ids.length > IDS_MAX) problems.push(`List at most ${IDS_MAX} ${what === "product" ? "products" : "categories"}.`);
+      if (ids.some(id => id.length > ID_MAX || CONTROL.test(id))) problems.push(`A ${what} id is too long; copy it from its page.`);
+    }
   }
 
   let minimum: Coupon["minimum"] | null = { type: "none" };
