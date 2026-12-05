@@ -67,6 +67,20 @@ test("create a coupon from the form, see it listed, edit it and turn it off", as
   assert.equal(ctx.storage.coupons.rows.get(id).data.version, 3);
 });
 
+test("switching a new coupon to shipping only ignores the previous money-off scope", async () => {
+  const ctx = store();
+  const values = { code: "TRAILSHIP", appliesTo: "categories", ids: "", excludeSale: true, freeShipping: true };
+  const missingScope = valid(await submit(ctx, "create", { ...values, discount: "percent", percent: "15" }));
+  assert.match(text(missingScope), /List at least one category/);
+  assert.equal(ctx.storage.coupons.rows.size, 0);
+
+  const created = valid(await submit(ctx, "create", { ...values, discount: "none" }));
+  assert.equal(created.toast.message, "Coupon TRAILSHIP created.");
+  const [{ data: { appliesTo, ids, excludeSale } }] = ctx.storage.coupons.rows.values();
+  assert.deepEqual({ appliesTo, ids, excludeSale }, { appliesTo: "all", ids: [], excludeSale: false });
+  assert.doesNotMatch(text(created), /Sale items/);
+});
+
 test("the store's time zone decides when a coupon's days start and end", async () => {
   const ctx = store();
   const saved = valid(await submit(ctx, "save_zone", { timeZone: "America/Los_Angeles" }));
