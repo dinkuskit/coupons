@@ -21,8 +21,8 @@ async function view(ctx: PluginContext, id: string, coupon: Coupon, timeZone?: s
     terms: Object.fromEntries(factsOf(coupon, zone)), fields: draftOf(coupon, zone), timeZone: zone };
 }
 
-/** `tools/list`: newest first. Two counts per coupon leave room under the 50-query limit. */
-const TOOL_PAGE_SIZE = 20;
+// One page read, one time-zone read and two counts per coupon: 26 of the default 30 bridge calls.
+const TOOL_PAGE_SIZE = 12;
 export async function listTool(route: SandboxedRouteContext, ctx: PluginContext) {
   const { cursor } = input(route);
   const [page, zone] = await Promise.all([listCoupons(ctx, typeof cursor === "string" ? cursor : undefined, TOOL_PAGE_SIZE), storeZone(ctx)]);
@@ -92,7 +92,7 @@ const FIELDS = {
 /** Build-only: the manifest's MCP tools. The Registry build strips this from the runtime. */
 export const mcp = {
   tools: {
-    list_coupons: { description: "List the store's coupons, newest first, with uses so far.", route: "tools/list",
+    list_coupons: { description: "List the store's coupons, newest first, with uses so far. Pass the returned cursor to get the next page.", route: "tools/list",
       input: { type: "object", properties: { cursor: { type: "string" } }, additionalProperties: false } },
     get_coupon: { description: "Read one coupon by id or by code.", route: "tools/get",
       input: { type: "object", properties: { id: { type: "string" }, code: { type: "string" } }, additionalProperties: false } },
