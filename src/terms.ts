@@ -171,9 +171,12 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
     else problems.push("Enter the dollars off in US dollars, such as 5 or 12.50.");
   }
 
-  const ids = draft.appliesTo === "all" ? [] : [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
-  if (draft.appliesTo !== "all") {
-    const what = draft.appliesTo === "products" ? "product" : "category";
+  // A shipping-only coupon reaches the whole cart. The form can still send the
+  // old scope after switching from a product or category discount.
+  const appliesTo = draft.discount === "none" ? "all" : draft.appliesTo;
+  const ids = appliesTo === "all" ? [] : [...new Set(draft.ids.split(",").map(id => id.trim()).filter(Boolean))];
+  if (appliesTo !== "all") {
+    const what = appliesTo === "products" ? "product" : "category";
     if (!ids.length) problems.push(`List at least one ${what}, or pick every product.`);
     if (ids.length > IDS_MAX) problems.push(`List at most ${IDS_MAX} ${what === "product" ? "products" : "categories"}.`);
     if (ids.some(id => id.length > ID_MAX || CONTROL.test(id))) problems.push(`A ${what} id is too long; copy it from its page.`);
@@ -213,8 +216,8 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   if (problems.length || !amount || !minimum || !starts || ends === null) return { problems };
   return { terms: {
     code, key: keyOf(code), on: draft.on, amount, freeShipping: draft.freeShipping || amount.type === "none",
-    appliesTo: amount.type === "none" ? "all" : draft.appliesTo, ids: amount.type === "none" ? [] : ids,
-    excludeSale: draft.excludeSale, minimum, starts, ...(ends ? { ends } : {}), ...(limit ? { limit } : {}),
+    appliesTo, ids, excludeSale: amount.type !== "none" && draft.excludeSale,
+    minimum, starts, ...(ends ? { ends } : {}), ...(limit ? { limit } : {}),
     oncePerShopper: draft.oncePerShopper,
     combines: { product: draft.combinesWithProduct, order: draft.combinesWithOrder, shipping: draft.combinesWithShipping },
   } };
@@ -253,7 +256,7 @@ export function factsOf(coupon: Coupon, zone: string): Array<[string, string]> {
     ["Code", coupon.code],
     ["Discount", discountText(coupon)],
     ["Applies to", coupon.appliesTo === "all" ? "Every product" : `${coupon.appliesTo === "products" ? "Products" : "Categories"}: ${coupon.ids.join(", ")}`],
-    ["Sale items", coupon.excludeSale ? "Not discounted" : "Discounted too"],
+    ...(coupon.amount.type === "none" ? [] : [["Sale items", coupon.excludeSale ? "Not discounted" : "Discounted too"]] as [string, string][]),
     ["Minimum", min.type === "amount" ? `${usd(min.cents)} order` : min.type === "items" ? `${min.count} ${min.count === 1 ? "item" : "items"}` : "None"],
     ["Starts", when(coupon.starts, zone)],
     ["Ends", coupon.ends ? when(coupon.ends, zone) : "Never"],
