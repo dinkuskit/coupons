@@ -3,7 +3,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { validZone } from "./dates.js";
 import { courierState } from "./inbox.js";
 import { couponScreen, formScreen, goneScreen, listScreen, type Toast } from "./screens.js";
-import { ZONE_KEY, countsOf, listCoupons, readCoupon, saveCoupon, storeZone, turnCoupon, type Saved } from "./store.js";
+import { ZONE_KEY, countsOf, listCoupons, paidUsesOf, readCoupon, saveCoupon, storeZone, turnCoupon, type Saved } from "./store.js";
 import { blankDraft, draftFrom, draftOf, termsFrom } from "./terms.js";
 
 /** EmDash's Administrator role. */
@@ -30,7 +30,7 @@ export const PROBLEM: Record<Exclude<Saved, { saved: unknown }>["problem"], stri
 
 export async function list(ctx: PluginContext, cursor?: string, toast?: Toast): Promise<BlockResponse> {
   const [page, zone, courier] = await Promise.all([listCoupons(ctx, cursor), storeZone(ctx), courierState(ctx)]);
-  const items = await Promise.all(page.items.map(async ({ id, data }) => ({ id, coupon: data, counts: await countsOf(ctx, id) })));
+  const items = await Promise.all(page.items.map(async ({ id, data }) => ({ id, coupon: data, used: await paidUsesOf(ctx, id) })));
   return listScreen({ items, ...(page.cursor ? { cursor: page.cursor } : {}), zone, courier }, toast);
 }
 
