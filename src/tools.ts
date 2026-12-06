@@ -92,7 +92,7 @@ const FIELDS = {
 /** Build-only: the manifest's MCP tools. The Registry build strips this from the runtime. */
 export const mcp = {
   tools: {
-    list_coupons: { description: "List the store's coupons, newest first, with uses so far. Pass the returned cursor to get the next page.", route: "tools/list",
+    list_coupons: { description: "List the store's coupons, newest first, with uses so far.", route: "tools/list",
       input: { type: "object", properties: { cursor: { type: "string" } }, additionalProperties: false } },
     get_coupon: { description: "Read one coupon by id or by code.", route: "tools/get",
       input: { type: "object", properties: { id: { type: "string" }, code: { type: "string" } }, additionalProperties: false } },
