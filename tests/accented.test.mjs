@@ -25,7 +25,9 @@ test("saving a new coupon with accented/non-ASCII characters is rejected", async
 
 test("the admin form refuses accented codes and keeps the typed value with an ASCII hint", async () => {
   const ctx = store();
-  const refused = await admin(owner({ type: "form_submit", action_id: "create", values: { code: "CAFÉ25", discount: "percent", percent: "10", on: true } }), ctx);
+  const draft = await admin(owner({ type: "block_action", action_id: "new" }), ctx);
+  const action_id = draft.blocks.find(block => block.type === "form").submit.action_id;
+  const refused = await admin(owner({ type: "form_submit", action_id, values: { code: "CAFÉ25", discount: "percent", percent: "10", on: true } }), ctx);
   assert.match(text(refused), /ASCII/);
   assert.match(text(refused), /English letters/);
   assert.equal(ctx.storage.coupons.rows.size, 0);
@@ -132,10 +134,12 @@ test("merchants can see and fix a legacy code: it lists, opens with a warning, a
   assert.match(text(opened), /can't be used at checkout/);
   assert.match(text(opened), /ASCII/);
   // An edit that keeps the accented code is refused until the merchant picks ASCII.
-  const kept = await admin(owner({ type: "form_submit", action_id: "save:1:c_legacy", values: { code: "CAFÉ25", discount: "percent", percent: "15" } }), ctx);
+  const draft = await admin(owner({ type: "block_action", action_id: "edit", value: "c_legacy" }), ctx);
+  const action_id = draft.blocks.find(block => block.type === "form").submit.action_id;
+  const kept = await admin(owner({ type: "form_submit", action_id, values: { code: "CAFÉ25", discount: "percent", percent: "15" } }), ctx);
   assert.match(text(kept), /ASCII/);
   assert.equal(ctx.storage.coupons.rows.get("c_legacy").data.amount.basisPoints, 1000, "refused edit did not change percent");
-  const fixed = await admin(owner({ type: "form_submit", action_id: "save:1:c_legacy", values: { code: "CAFE25", discount: "percent", percent: "15" } }), ctx);
+  const fixed = await admin(owner({ type: "form_submit", action_id, values: { code: "CAFE25", discount: "percent", percent: "15" } }), ctx);
   assert.equal(fixed.toast.type, "success");
   assert.equal(ctx.storage.coupons.rows.get("c_legacy").data.code, "CAFE25");
   const afterFix = await ask(ctx, { codes: ["CAFE25"] });
