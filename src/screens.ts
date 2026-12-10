@@ -15,12 +15,12 @@ const banner = (title: string, description: string, variant: "default" | "alert"
 
 const BADGE: Record<ReturnType<typeof stateOf>, string> = { On: "🟢 On", Off: "⚪ Off", Scheduled: "🟡 Scheduled", Ended: "⚪ Ended" };
 
-export function usedText(coupon: Coupon, counts: Counts): string {
-  return coupon.limit === undefined ? counts.used.toLocaleString("en-US") : `${counts.used.toLocaleString("en-US")} of ${coupon.limit.toLocaleString("en-US")}`;
+export function usedText(coupon: Coupon, used: number): string {
+  return coupon.limit === undefined ? used.toLocaleString("en-US") : `${used.toLocaleString("en-US")} of ${coupon.limit.toLocaleString("en-US")}`;
 }
 
 export interface ListView {
-  items: { id: string; coupon: Coupon; counts: Counts }[];
+  items: { id: string; coupon: Coupon; used: number }[];
   cursor?: string;
   zone: string;
   courier: CourierState;
@@ -52,11 +52,11 @@ export function listScreen(view: ListView, toast?: Toast): BlockResponse {
         { key: "ends", label: "Ends" },
         { key: "open", label: "", format: "element" },
       ],
-      rows: view.items.map(({ id, coupon, counts }) => ({
+      rows: view.items.map(({ id, coupon, used }) => ({
         code: coupon.code,
         status: BADGE[stateOf(coupon, now)],
         discount: discountText(coupon),
-        used: usedText(coupon, counts),
+        used: usedText(coupon, used),
         ends: coupon.ends ? when(coupon.ends, view.zone) : "Never",
         open: button("Open", "open", id),
       })),
