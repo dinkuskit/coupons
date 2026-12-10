@@ -15,17 +15,18 @@ function input(route: SandboxedRouteContext): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-async function view(ctx: PluginContext, id: string, coupon: Coupon) {
-  const [counts, zone] = await Promise.all([countsOf(ctx, id), storeZone(ctx)]);
+async function view(ctx: PluginContext, id: string, coupon: Coupon, timeZone?: string) {
+  const [counts, zone] = await Promise.all([countsOf(ctx, id), timeZone ?? storeZone(ctx)]);
   return { id, version: coupon.version, on: coupon.on, code: coupon.code, used: counts.used, held: counts.held,
     terms: Object.fromEntries(factsOf(coupon, zone)), fields: draftOf(coupon, zone), timeZone: zone };
 }
 
-/** `tools/list`: the coupons, newest first, 25 at a time. */
+// One page read, one time-zone read and two counts per coupon: 26 of the default 30 bridge calls.
+const TOOL_PAGE_SIZE = 12;
 export async function listTool(route: SandboxedRouteContext, ctx: PluginContext) {
   const { cursor } = input(route);
-  const page = await listCoupons(ctx, typeof cursor === "string" ? cursor : undefined);
-  return { coupons: await Promise.all(page.items.map(({ id, data }) => view(ctx, id, data))), ...(page.cursor ? { cursor: page.cursor } : {}) };
+  const [page, zone] = await Promise.all([listCoupons(ctx, typeof cursor === "string" ? cursor : undefined, TOOL_PAGE_SIZE), storeZone(ctx)]);
+  return { coupons: await Promise.all(page.items.map(({ id, data }) => view(ctx, id, data, zone))), ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
 /** `tools/get`: one coupon by its id or its code. */
