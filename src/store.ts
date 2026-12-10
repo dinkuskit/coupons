@@ -93,10 +93,13 @@ export async function turnCoupon(ctx: PluginContext, id: string, on: boolean): P
 
 export interface Counts { used: number; held: number }
 
-/** Paid uses (test orders left out) and uses held by checkouts still open. */
+/** Only paid uses are shown on the Coupons list, not test orders or open checkouts. */
+export const paidUsesOf = (ctx: PluginContext, id: string) => db(ctx).uses.count({ coupon: id, test: false });
+
+/** Paid uses and uses held by checkouts still open. */
 export async function countsOf(ctx: PluginContext, id: string, now = new Date().toISOString()): Promise<Counts> {
   const [used, held] = await Promise.all([
-    db(ctx).uses.count({ coupon: id, test: false }),
+    paidUsesOf(ctx, id),
     db(ctx).holds.count({ coupon: id, until: { gt: now } }),
   ]);
   return { used, held };

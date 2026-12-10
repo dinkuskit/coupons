@@ -93,8 +93,9 @@ cart's held uses go back. Holds lapse on their own after 60 minutes.
   reaches by price; dollars off each item; free shipping, alone or with money
   off. Whole cents; no line ever goes below $0.
 - **Applies to:** every product, chosen products or chosen categories, at most
-  100 ids of at most 200 characters. Sale items are discounted unless "Don't
-  discount items already on sale" is on.
+  100 ids of at most 200 characters. Enter a comma-separated list in the form.
+  A list that is too long is refused rather than saved with some ids missing.
+  Sale items are discounted unless "Don't discount items already on sale" is on.
 - **Minimum:** an order amount or a number of items, counted on the lines the
   coupon reaches.
 - **Dates:** a first and last day in the store's time zone, set on the
