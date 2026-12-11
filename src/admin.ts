@@ -6,6 +6,9 @@ import { couponScreen, formScreen, goneScreen, listScreen, type Toast } from "./
 import { ZONE_KEY, countsOf, listCoupons, paidUsesOf, readCoupon, saveCoupon, storeZone, turnCoupon, type Saved } from "./store.js";
 import { blankDraft, draftFrom, draftOf, termsFrom } from "./terms.js";
 
+const REVIEW_DAYS = "Review the first and last days in the current store time zone, then save again.";
+const ZONE_CHANGED = `The store time zone changed while this form was open. ${REVIEW_DAYS}`;
+
 /** EmDash's Administrator role. */
 const ADMINISTRATOR = 50;
 
@@ -65,24 +68,40 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
       const picked = input.values.timeZone;
       if (typeof picked !== "string" || !validZone(picked)) return list(ctx, undefined, { message: "Pick a time zone from the list.", type: "error" });
       await ctx.kv.set(ZONE_KEY, picked);
-      return list(ctx, undefined, { message: "Saved. Coupon days now follow this time zone.", type: "success" });
+      return list(ctx, undefined, { message: "Time zone saved. Already saved start and end times stay the same.", type: "success" });
     }
-    if (input.action_id === "create") {
+    const separator = input.action_id.indexOf("|");
+    const action = separator < 0 ? input.action_id : input.action_id.slice(0, separator);
+    const openedZone = separator < 0 ? undefined : input.action_id.slice(separator + 1);
+    const dateReview = openedZone === zone ? undefined : openedZone ? ZONE_CHANGED : REVIEW_DAYS;
+    if (action === "create") {
       const draft = draftFrom(input.values);
+      if (dateReview) return formScreen({ kind: "create" }, draft, zone, [dateReview], true);
       const checked = termsFrom(draft, zone);
       if ("problems" in checked) return formScreen({ kind: "create" }, draft, zone, checked.problems);
       const saved = await saveCoupon(ctx, checked.terms);
       if ("problem" in saved) return formScreen({ kind: "create" }, draft, zone, [PROBLEM[saved.problem]]);
       return open(ctx, saved.saved.id, { message: `Coupon ${saved.saved.coupon.code} created.`, type: "success" });
     }
-    const save = /^save:(\d{1,9}):(.+)$/.exec(input.action_id);
+    const save = /^save:(\d{1,9}):(.+)$/.exec(action);
     if (save) {
       const id = save[2]!, version = Number(save[1]);
       const current = await readCoupon(ctx, id);
       if (!current) return goneScreen();
       const mode = { kind: "edit" as const, id, coupon: { ...current, version } };
       // An edit keeps whether the coupon is on; Turn on and Turn off change that.
-      const draft = draftFrom({ ...input.values, on: current.on }, draftOf(current, zone));
+      const currentDraft = draftOf(current, zone);
+      const values = { ...input.values, on: current.on };
+      const draft = draftFrom(values, currentDraft);
+      if (dateReview) {
+        if (version !== current.version) return formScreen(mode, draft, zone, [PROBLEM.changed]);
+        if (openedZone && validZone(openedZone)) {
+          const earlier = draftOf(current, openedZone);
+          if (draft.startsOn === earlier.startsOn) draft.startsOn = currentDraft.startsOn;
+          if (draft.endsOn === earlier.endsOn) draft.endsOn = currentDraft.endsOn;
+        }
+        return formScreen(mode, draft, zone, [dateReview], true);
+      }
       const checked = termsFrom(draft, zone, current);
       if ("problems" in checked) return formScreen(mode, draft, zone, checked.problems);
       const saved = await saveCoupon(ctx, checked.terms, { id, version });
