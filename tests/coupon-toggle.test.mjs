@@ -12,7 +12,8 @@ for (const [name, now, title, reason] of [
   test(`turning on a coupon confirms the change while keeping its ${name} state`, async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2030-02-01T12:00:00Z") });
     const ctx = store();
-    await admin(owner({ type: "form_submit", action_id: "create", values: {
+    const draft = await admin(owner({ type: "block_action", action_id: "new" }), ctx);
+    await admin(owner({ type: "form_submit", action_id: draft.blocks.find(block => block.type === "form").submit.action_id, values: {
       code: "SPRING10", discount: "percent", percent: "10", startsOn: "2030-03-01", endsOn: "2030-03-31", on: false,
     } }), ctx);
     t.mock.timers.setTime(Date.parse(now));

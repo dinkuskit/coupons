@@ -252,7 +252,9 @@ test("an NFC coupon stored before the ASCII rule still loads, and its hold and u
   assert.equal(again.saved, 0);
   assert.equal((await ask(ctx, { cart: "cafe-cart", codes: [NFC] })).codes[0].reason, "unsupported");
 
-  const fixed = await admin(owner({ type: "form_submit", action_id: `save:1:${id}`, values: { code: "CAFE25" } }), ctx);
+  const draft = await admin(owner({ type: "block_action", action_id: "edit", value: id }), ctx);
+  const action_id = draft.blocks.find(block => block.type === "form").submit.action_id;
+  const fixed = await admin(owner({ type: "form_submit", action_id, values: { code: "CAFE25" } }), ctx);
   assert.equal(fixed.toast.type, "success");
   assert.equal(ctx.storage.coupons.rows.get(id).data.code, "CAFE25");
   assert.equal(ctx.storage.coupons.rows.get(id).data.key, "CAFE25");

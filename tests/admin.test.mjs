@@ -11,6 +11,8 @@ const valid = response => { const checked = validateBlockResponse(response); ass
 const press = (ctx, action_id, value) => admin(owner({ type: "block_action", action_id, value }), ctx);
 const submit = (ctx, action_id, values) => admin(owner({ type: "form_submit", action_id, values }), ctx);
 const form = response => response.blocks.find(block => block.type === "form");
+const create = async (ctx, values) => submit(ctx, form(await press(ctx, "new")).submit.action_id, values);
+const formValues = f => Object.fromEntries(f.fields.map(field => [field.action_id, field.initial_value]));
 
 test("the Coupons page is for Administrators", async () => {
   assert.equal(plugin.routes.admin.public, false);
@@ -30,19 +32,19 @@ test("an empty store lists no coupons, warns that the courier has not come by, a
 test("create a coupon from the form, see it listed, edit it and turn it off", async () => {
   const ctx = store();
   const blank = valid(await press(ctx, "new"));
-  assert.equal(form(blank).submit.action_id, "create");
-  const refused = valid(await submit(ctx, "create", { code: "spring sale", discount: "percent", percent: "150" }));
+  const createAction = form(blank).submit.action_id;
+  const refused = valid(await submit(ctx, createAction, { code: "spring sale", discount: "percent", percent: "150" }));
   assert.match(text(refused), /no spaces/);
   assert.match(text(refused), /from 0.01 to 100/);
   assert.equal(form(refused).fields.find(field => field.action_id === "code").initial_value, "spring sale", "a refused form keeps what was typed");
 
-  const made = valid(await submit(ctx, "create", { code: "Spring25", discount: "percent", percent: "25", endsOn: "2099-03-31", limit: "100", on: true }));
+  const made = valid(await submit(ctx, createAction, { code: "Spring25", discount: "percent", percent: "25", endsOn: "2099-03-31", limit: "100", on: true }));
   assert.equal(made.toast.message, "Coupon Spring25 created.");
   assert.match(text(made), /25% off the order/);
   assert.match(text(made), /Mar 31, 2099, 11:59 PM EDT/);
   const [id] = ctx.storage.coupons.rows.keys();
 
-  const dupe = valid(await submit(ctx, "create", { code: "SPRING25", discount: "order", dollars: "5", on: true }));
+  const dupe = valid(await submit(ctx, createAction, { code: "SPRING25", discount: "order", dollars: "5", on: true }));
   assert.match(text(dupe), /Another coupon already uses that code/);
 
   const list = valid(await admin(owner({ type: "page_load" }), ctx));
@@ -50,15 +52,15 @@ test("create a coupon from the form, see it listed, edit it and turn it off", as
   assert.deepEqual([row.code, row.status, row.used], ["Spring25", "🟢 On", "0 of 100"]);
 
   const editing = valid(await press(ctx, "edit", id));
-  assert.equal(form(editing).submit.action_id, `save:1:${id}`);
-  const saved = valid(await submit(ctx, "save:1:" + id, { code: "Spring25", discount: "order", dollars: "10", endsOn: "2099-03-31", limit: "100" }));
+  const saveAction = form(editing).submit.action_id;
+  const saved = valid(await submit(ctx, saveAction, { code: "Spring25", discount: "order", dollars: "10", endsOn: "2099-03-31", limit: "100" }));
   assert.match(saved.toast.message, /Checkouts already started keep the terms/);
   const after = ctx.storage.coupons.rows.get(id).data;
   assert.equal(after.version, 2);
   assert.deepEqual(after.amount, { type: "order", cents: "1000" });
   assert.equal(after.ends, "2099-04-01T03:59:59.000Z", "an unchanged last day keeps its exact time");
 
-  const stale = valid(await submit(ctx, "save:1:" + id, { code: "Spring25", discount: "order", dollars: "12" }));
+  const stale = valid(await submit(ctx, saveAction, { code: "Spring25", discount: "order", dollars: "12" }));
   assert.match(text(stale), /Someone changed this coupon/);
 
   const off = valid(await press(ctx, "turn_off", id));
@@ -70,11 +72,11 @@ test("create a coupon from the form, see it listed, edit it and turn it off", as
 test("switching a new coupon to shipping only ignores the previous money-off scope", async () => {
   const ctx = store();
   const values = { code: "TRAILSHIP", appliesTo: "categories", ids: "", excludeSale: true, freeShipping: true };
-  const missingScope = valid(await submit(ctx, "create", { ...values, discount: "percent", percent: "15" }));
+  const missingScope = valid(await create(ctx, { ...values, discount: "percent", percent: "15" }));
   assert.match(text(missingScope), /List at least one category/);
   assert.equal(ctx.storage.coupons.rows.size, 0);
 
-  const created = valid(await submit(ctx, "create", { ...values, discount: "none" }));
+  const created = valid(await create(ctx, { ...values, discount: "none" }));
   assert.equal(created.toast.message, "Coupon TRAILSHIP created.");
   const [{ data: { appliesTo, ids, excludeSale } }] = ctx.storage.coupons.rows.values();
   assert.deepEqual({ appliesTo, ids, excludeSale }, { appliesTo: "all", ids: [], excludeSale: false });
@@ -84,11 +86,51 @@ test("switching a new coupon to shipping only ignores the previous money-off sco
 test("the store's time zone decides when a coupon's days start and end", async () => {
   const ctx = store();
   const saved = valid(await submit(ctx, "save_zone", { timeZone: "America/Los_Angeles" }));
-  assert.match(saved.toast.message, /Saved/);
-  await submit(ctx, "create", { code: "WEST", discount: "percent", percent: "5", startsOn: "2099-06-01", on: true });
+  assert.match(saved.toast.message, /saved start and end times stay the same/i);
+  await create(ctx, { code: "WEST", discount: "percent", percent: "5", startsOn: "2099-06-01", on: true });
   const coupon = [...ctx.storage.coupons.rows.values()][0].data;
   assert.equal(coupon.starts, "2099-06-01T07:00:00.000Z");
   assert.match(text(await submit(ctx, "save_zone", { timeZone: "Mars/Olympus" })), /Pick a time zone from the list/);
+});
+
+test("a store time-zone change does not silently move saved coupon days on a stale edit", async () => {
+  const ctx = store();
+  await create(ctx, { code: "JAN15", discount: "percent", percent: "15", startsOn: "2099-01-05", endsOn: "2099-01-07" });
+  const [id] = ctx.storage.coupons.rows.keys();
+  const read = () => ctx.storage.coupons.rows.get(id).data;
+  const before = structuredClone(read());
+  const editing = form(await press(ctx, "edit", id));
+  await submit(ctx, "save_zone", { timeZone: "Pacific/Honolulu" });
+  const refused = valid(await submit(ctx, editing.submit.action_id, { ...formValues(editing), percent: "20" }));
+  assert.match(text(refused), /time zone changed/);
+  assert.deepEqual(read(), before);
+  const review = form(refused);
+  assert.notEqual(review.block_id, editing.block_id);
+  assert.equal(formValues(review).startsOn, "2099-01-04");
+  assert.equal(formValues(review).percent, "20");
+  const explicitDate = await submit(ctx, editing.submit.action_id, { ...formValues(editing), endsOn: "2099-01-10" });
+  assert.equal(formValues(form(explicitDate)).endsOn, "2099-01-10", "a deliberately edited day stays in the draft for review");
+  const saved = valid(await submit(ctx, review.submit.action_id, formValues(review)));
+  assert.equal(saved.toast.type, "success");
+  assert.deepEqual([read().starts, read().ends, read().amount, read().version],
+    [before.starts, before.ends, { type: "percent", basisPoints: 2000 }, 2]);
+});
+
+test("a dated draft from another zone or an older open form needs review before it is created", async () => {
+  const ctx = store();
+  const opening = form(await press(ctx, "new"));
+  await submit(ctx, "save_zone", { timeZone: "Pacific/Honolulu" });
+  const values = { code: "JAN15", discount: "percent", percent: "15", startsOn: "2099-01-05" };
+  for (const action of ["create", opening.submit.action_id]) {
+    const refused = valid(await submit(ctx, action, values));
+    assert.match(text(refused), /Review the first and last days/);
+    assert.equal(ctx.storage.coupons.rows.size, 0);
+    assert.equal(formValues(form(refused)).startsOn, values.startsOn);
+  }
+  const reviewed = form(await submit(ctx, opening.submit.action_id, values));
+  await submit(ctx, reviewed.submit.action_id, formValues(reviewed));
+  const [{ data }] = ctx.storage.coupons.rows.values();
+  assert.equal(data.starts, "2099-01-05T10:00:00.000Z");
 });
 
 test("the agent tools: create, read, edit with the version read, and turn off, with plain problems for bad input", async () => {
@@ -127,7 +169,7 @@ test("valid US dollar amounts still save as the same cents, on the form and thro
   const minimum = await plugin.routes["tools/save"].handler(owner({ code: "VALIDMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "$1,200.50" }), ctx);
   assert.equal(minimum.saved, true, JSON.stringify(minimum.problems));
   assert.deepEqual(ctx.storage.coupons.rows.get(minimum.coupon.id).data.minimum, { type: "amount", cents: "120050" });
-  const made = valid(await submit(ctx, "create", { code: "FORMOK", discount: "order", dollars: "$0.25", on: true }));
+  const made = valid(await create(ctx, { code: "FORMOK", discount: "order", dollars: "$0.25", on: true }));
   assert.equal(made.toast.message, "Coupon FORMOK created.");
   assert.match(text(made), /\$0\.25 off the order/);
 });
@@ -135,12 +177,12 @@ test("valid US dollar amounts still save as the same cents, on the form and thro
 test("malformed comma dollar amounts are refused on the form, keep what was typed, and save nothing", async () => {
   const ctx = store();
   for (const dollars of ["0,25", "1,50", "12.5,0", "1,23", "12,34,567", ",500", "1,,000", "1,000,", "$0,25", "1,0000", "1234,567"]) {
-    const refused = valid(await submit(ctx, "create", { code: "NOPE", discount: "order", dollars, on: true }));
+    const refused = valid(await create(ctx, { code: "NOPE", discount: "order", dollars, on: true }));
     assert.match(text(refused), /Enter the dollars off in US dollars, such as 5 or 12\.50\./, dollars);
     assert.equal(form(refused).fields.find(field => field.action_id === "dollars").initial_value, dollars, dollars);
     assert.equal(ctx.storage.coupons.rows.size, 0, dollars);
   }
-  const refusedMinimum = valid(await submit(ctx, "create", { code: "NOPE", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50", on: true }));
+  const refusedMinimum = valid(await create(ctx, { code: "NOPE", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50", on: true }));
   assert.match(text(refusedMinimum), /Enter the minimum order amount in US dollars, such as 12\.50 or 50\./);
   assert.equal(form(refusedMinimum).fields.find(field => field.action_id === "minimumDollars").initial_value, "1,50");
   assert.equal(ctx.storage.coupons.rows.size, 0);
@@ -165,10 +207,11 @@ test("the agent tools refuse malformed comma dollar and minimum amounts before s
 
 test("editing with a malformed dollar amount keeps the original terms and version; correcting it saves the same coupon", async () => {
   const ctx = store();
-  valid(await submit(ctx, "create", { code: "KEEPME", discount: "order", dollars: "12.50", on: true }));
+  valid(await create(ctx, { code: "KEEPME", discount: "order", dollars: "12.50", on: true }));
   const [id] = ctx.storage.coupons.rows.keys();
   const before = structuredClone(ctx.storage.coupons.rows.get(id).data);
-  const refused = valid(await submit(ctx, "save:1:" + id, { code: "KEEPME", discount: "order", dollars: "12.5,0" }));
+  const saveAction = form(await press(ctx, "edit", id)).submit.action_id;
+  const refused = valid(await submit(ctx, saveAction, { code: "KEEPME", discount: "order", dollars: "12.5,0" }));
   assert.match(text(refused), /Enter the dollars off in US dollars, such as 5 or 12\.50\./);
   assert.equal(form(refused).fields.find(field => field.action_id === "dollars").initial_value, "12.5,0");
   assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
@@ -178,7 +221,7 @@ test("editing with a malformed dollar amount keeps the original terms and versio
     { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] },
   );
   assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
-  const saved = valid(await submit(ctx, "save:1:" + id, { code: "KEEPME", discount: "order", dollars: "$0.50" }));
+  const saved = valid(await submit(ctx, saveAction, { code: "KEEPME", discount: "order", dollars: "$0.50" }));
   assert.match(saved.toast.message, /Checkouts already started keep the terms/);
   const after = ctx.storage.coupons.rows.get(id).data;
   assert.deepEqual([after.version, after.amount], [2, { type: "order", cents: "50" }]);

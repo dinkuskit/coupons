@@ -71,7 +71,7 @@ export function listScreen(view: ListView, toast?: Toast): BlockResponse {
       fields: [{ type: "select", action_id: "timeZone", label: "Store time zone", options: zone, initial_value: view.zone }],
       submit: { label: "Save time zone", action_id: "save_zone" },
     },
-    { type: "context", text: "Every coupon starts at 12:00 AM on its first day and ends at 11:59 PM on its last day, in this time zone." },
+    { type: "context", text: "New or changed days use this time zone. Changing the time zone does not reschedule saved coupons." },
   ], toast);
 }
 
@@ -106,7 +106,7 @@ export function couponScreen(id: string, coupon: Coupon, counts: Counts, zone: s
 
 export type FormMode = { kind: "create" } | { kind: "edit"; id: string; coupon: Coupon };
 
-export function formScreen(mode: FormMode, draft: Draft, zone: string, problems: string[] = []): BlockResponse {
+export function formScreen(mode: FormMode, draft: Draft, zone: string, problems: string[] = [], reviewDates = false): BlockResponse {
   const create = mode.kind === "create";
   const money = { field: "discount", neq: "none" };
   const fields: FormField[] = [
@@ -145,13 +145,14 @@ export function formScreen(mode: FormMode, draft: Draft, zone: string, problems:
   ];
   return page([
     { type: "header", text: create ? "New coupon" : `Edit coupon ${mode.coupon.code}` },
-    ...(problems.length ? [banner("Check these and save again", problems.join(" "))] : []),
+    ...(problems.length ? [banner(reviewDates ? "Review coupon dates" : "Check these and save again", problems.join(" "))] : []),
     { type: "context", text: `Days are in the store's time zone (${zone}). A shopper can use up to 5 codes and 1 free shipping code on one order, when each one combines with the others.` },
     {
       type: "form",
-      block_id: create ? "create" : `edit:${mode.id}`,
+      // A zone change must also reset the renderer's local date values to the reviewed draft.
+      block_id: create ? `create|${zone}` : `edit:${mode.id}|${zone}`,
       fields,
-      submit: { label: create ? "Create coupon" : "Save changes", action_id: create ? "create" : `save:${mode.coupon.version}:${mode.id}` },
+      submit: { label: reviewDates ? (create ? "Create with reviewed dates" : "Save reviewed dates") : (create ? "Create coupon" : "Save changes"), action_id: create ? `create|${zone}` : `save:${mode.coupon.version}:${mode.id}|${zone}` },
     },
     { type: "actions", elements: [create ? button("Cancel", "list") : button("Cancel", "open", mode.id)] },
   ]);

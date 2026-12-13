@@ -99,7 +99,9 @@ cart's held uses go back. Holds lapse on their own after 60 minutes.
 - **Minimum:** an order amount or a number of items, counted on the lines the
   coupon reaches.
 - **Dates:** a first and last day in the store's time zone, set on the
-  Coupons page (Eastern until changed): 12:00 AM to 11:59 PM.
+  Coupons page (Eastern until changed): 12:00 AM to 11:59 PM. Changing the
+  time zone does not reschedule saved coupons. If it changes while a coupon
+  form is open, review the dates in the new time zone before saving again.
 - **Uses:** a total limit across all shoppers, and one use per shopper by
   order email. A checkout holds a use while the shopper pays. A payment that
   arrives after its hold lapsed still counts, even over the limit. Test orders

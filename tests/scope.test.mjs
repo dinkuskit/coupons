@@ -31,7 +31,7 @@ test("the coupon form keeps every chosen category when editing a coupon saved by
   const result = await submit(ctx, editing.submit.action_id, { ...values, percent: "20" });
   assert.equal(result.toast.type, "success");
   const reopened = formOf(await act(ctx, "edit", coupon.id));
-  assert.equal(reopened.submit.action_id, `save:2:${coupon.id}`);
+  assert.equal(reopened.submit.action_id.split("|")[0], `save:2:${coupon.id}`);
   assert.equal(inputOf(reopened, "ids"), scope);
   assert.equal((await apply(ctx, "first-cart", categories[0])).codes[0].off, "400");
   assert.equal((await apply(ctx, "last-cart", categories.at(-1))).codes[0].off, "400");
@@ -42,7 +42,8 @@ test("the form accepts the maximum scope and refuses longer input instead of sav
   const ctx = store();
   const ids = Array.from({ length: 100 }, (_, index) => `product-id-${index}`.padEnd(200, "x"));
   const values = { code: "FULLSCOPE", discount: "percent", percent: "20", appliesTo: "products", ids: ids.join(", ") };
-  const refused = await submit(ctx, "create", { ...values, ids: `${values.ids}more` });
+  const create = formOf(await act(ctx, "new")).submit.action_id;
+  const refused = await submit(ctx, create, { ...values, ids: `${values.ids}more` });
   assert.equal(validateBlockResponse(refused).valid, true);
   assert.match(refused.blocks.find(block => block.type === "banner").description, /100.*200/);
   assert.equal(ctx.storage.coupons.rows.size, 0);
@@ -56,11 +57,12 @@ test("the form accepts the maximum scope and refuses longer input instead of sav
 test("the form still refuses a short list with too many distinct IDs or an overlong ID", async () => {
   const ctx = store();
   const values = { code: "FULLSCOPE", discount: "percent", percent: "20", appliesTo: "products" };
+  const create = formOf(await act(ctx, "new")).submit.action_id;
   for (const [ids, problem] of [
     [Array.from({ length: 101 }, (_, i) => `item-${i}`).join(", "), /at most 100 products/],
     [`product-${"x".repeat(201)}`, /product id is too long/],
   ]) {
-    const refused = await submit(ctx, "create", { ...values, ids });
+    const refused = await submit(ctx, create, { ...values, ids });
     assert.match(refused.blocks.find(block => block.type === "banner").description, problem);
     assert.equal(inputOf(formOf(refused), "ids"), ids);
   }
