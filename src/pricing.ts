@@ -70,8 +70,10 @@ export interface Priced {
   lines: bigint[];
   /** The amount each coupon took off, in the order given. */
   byCoupon: bigint[];
-  /** Product coupons that could discount a line, won none, and do not waive shipping. */
+  /** Money coupons that could take money off, but took none (a better product code won their lines, or earlier order codes left no room), and do not waive shipping. */
   displaced: boolean[];
+  /** Money coupons whose base rounds to $0 on every line they reach, and do not waive shipping. */
+  empty: boolean[];
   freeShipping: boolean;
 }
 
@@ -89,20 +91,29 @@ export function price(coupons: readonly Coupon[], lines: readonly Line[]): Price
     if (best >= 0) { off[at] = productOffs[best]![at]!; byCoupon[product[best]!.index]! += off[at]!; }
   });
   // Order discounts: each on what product discounts left, all added up, and never past a line's last cent.
+  // What each order coupon asked for before that last-cent cap is kept, so a coupon fully covered by the
+  // ones before it can be told apart from one whose base was $0 to begin with.
   const left = subtotals.map((subtotal, at) => subtotal - off[at]!);
+  const orderBase: bigint[][] = coupons.map(() => []);
   coupons.forEach((coupon, index) => {
     if (kindOf(coupon) !== "order") return;
-    offs(coupon, lines, left).forEach((amount, at) => {
+    const asked = offs(coupon, lines, left);
+    orderBase[index] = asked;
+    asked.forEach((amount, at) => {
       const room = subtotals[at]! - off[at]!, taken = amount > room ? room : amount;
       off[at]! += taken;
       byCoupon[index]! += taken;
     });
   });
-  // A product coupon that could take money off a line, but won none, saved nothing. Free shipping still counts, so that coupon stays.
-  const displaced = coupons.map((coupon, index) => {
-    if (coupon.freeShipping || kindOf(coupon) !== "product" || byCoupon[index] !== 0n) return false;
-    const which = product.findIndex(entry => entry.index === index);
-    return which >= 0 && (productOffs[which]?.some(amount => amount > 0n) ?? false);
-  });
-  return { lines: off, byCoupon, displaced, freeShipping: coupons.some(coupon => coupon.freeShipping) };
+  // A money coupon that could take money off, but ended at $0 and does not waive shipping, saved nothing:
+  // displaced when better or earlier codes left it nothing, empty when its own base rounds to $0. Free
+  // shipping still counts, so such a coupon stays.
+  const baseOf = (index: number) => kindOf(coupons[index]!) === "product"
+    ? productOffs[product.findIndex(entry => entry.index === index)] ?? []
+    : orderBase[index] ?? [];
+  const displaced = coupons.map((coupon, index) =>
+    !coupon.freeShipping && coupon.amount.type !== "none" && byCoupon[index] === 0n && baseOf(index).some(amount => amount > 0n));
+  const empty = coupons.map((coupon, index) =>
+    !coupon.freeShipping && coupon.amount.type !== "none" && byCoupon[index] === 0n && !displaced[index] && !baseOf(index).some(amount => amount > 0n));
+  return { lines: off, byCoupon, displaced, empty, freeShipping: coupons.some(coupon => coupon.freeShipping) };
 }
