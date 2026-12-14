@@ -236,12 +236,43 @@ export function termsFrom(draft: Draft, zone: string, current?: Coupon, now = Da
   } };
 }
 
-/** A saved coupon read back: anything that is not exactly what termsFrom writes is not a coupon. */
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isCentsText = (value: unknown): value is string =>
+  typeof value === "string" && /^\d{1,10}$/.test(value) && Number(value) >= 1 && Number(value) <= 1_000_000_000;
+const isInstant = (value: unknown): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value));
+
+/**
+ * A saved coupon read back: anything that is not exactly what termsFrom writes is not a coupon, so a damaged or
+ * older row answers as a code that does not exist instead of crashing checkout while pricing it. The code's
+ * letters are not checked here: a legacy non-ASCII code still loads so checkout can refuse it as unsupported.
+ */
 export function isCoupon(value: unknown): value is Coupon {
-  if (typeof value !== "object" || value === null) return false;
-  const c = value as Coupon;
-  return typeof c.code === "string" && c.key === keyOf(c.code) && typeof c.on === "boolean" && Number.isSafeInteger(c.version) &&
-    typeof c.amount === "object" && Array.isArray(c.ids) && typeof c.starts === "string" && typeof c.combines === "object";
+  if (!isRecord(value)) return false;
+  const c = value as Record<string, unknown>;
+  if (typeof c.code !== "string" || c.code.length < 1 || c.code.length > CODE_MAX || c.key !== keyOf(c.code)) return false;
+  if (typeof c.on !== "boolean" || typeof c.freeShipping !== "boolean" || typeof c.excludeSale !== "boolean" ||
+    typeof c.oncePerShopper !== "boolean") return false;
+  if (!Number.isSafeInteger(c.version) || (c.version as number) < 1) return false;
+  if (!isRecord(c.amount)) return false;
+  if (c.amount.type === "percent") {
+    if (!Number.isSafeInteger(c.amount.basisPoints) || (c.amount.basisPoints as number) < 1 || (c.amount.basisPoints as number) > 10_000) return false;
+  } else if (c.amount.type === "order" || c.amount.type === "each") {
+    if (!isCentsText(c.amount.cents)) return false;
+  } else if (c.amount.type !== "none") return false;
+  if (c.appliesTo !== "all" && c.appliesTo !== "products" && c.appliesTo !== "categories") return false;
+  if (!Array.isArray(c.ids) || c.ids.length > IDS_MAX ||
+    !c.ids.every(id => typeof id === "string" && id.length >= 1 && id.length <= ID_MAX && !CONTROL.test(id))) return false;
+  if (!isRecord(c.minimum)) return false;
+  if (c.minimum.type === "amount") { if (!isCentsText(c.minimum.cents)) return false; }
+  else if (c.minimum.type === "items") {
+    if (!Number.isSafeInteger(c.minimum.count) || (c.minimum.count as number) < 1 || (c.minimum.count as number) > 9999) return false;
+  } else if (c.minimum.type !== "none") return false;
+  if (!isInstant(c.starts) || (c.ends !== undefined && !isInstant(c.ends))) return false;
+  if (c.limit !== undefined && (!Number.isSafeInteger(c.limit) || (c.limit as number) < 1 || (c.limit as number) > USES_MAX)) return false;
+  if (!isRecord(c.combines) || typeof c.combines.product !== "boolean" || typeof c.combines.order !== "boolean" ||
+    typeof c.combines.shipping !== "boolean") return false;
+  return typeof c.createdAt === "string" && typeof c.updatedAt === "string";
 }
 
 const PLAIN: Record<Kind, string> = { product: "product discounts", order: "order discounts", shipping: "shipping discounts" };

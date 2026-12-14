@@ -106,8 +106,9 @@ test("codes combine only when each one's box allows the other's class, Shopify's
   assert.deepEqual(offs(mixed.answer), ["3250", "150", "150"]);
 
   const best = await ask(ctx, { codes: ["BOOTS2", "BOOTS"] });
-  // BOOTS does not combine with product discounts, so it is refused next to BOOTS2.
-  assert.deepEqual(best.codes.map(code => code.reason ?? "ok"), ["ok", "not_combinable"]);
+  // BOOTS2's $40 wins the boots line and BOOTS is wholly displaced, so it stays non-blocking even
+  // though the two do not combine: combining is settled on the codes that actually price something.
+  assert.deepEqual(best.codes.map(code => code.reason ?? "ok"), ["ok", "displaced"]);
 
   // Free shipping rides along; a second shipping code is refused.
   const ship = await ask(ctx, { codes: ["ORDER5", "SHIP", "SHIP2"] });
