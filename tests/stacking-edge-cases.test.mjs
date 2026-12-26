@@ -148,3 +148,19 @@ test("bulk pricing: large quantities price in whole cents and per-item discounts
   assert.deepEqual(offs(each.answer), ["1000000"]);
   assert.equal(each.codes[0].off, "1000000");
 });
+
+test("a combining refusal is reconsidered when its provisional blocker is later removed", async () => {
+  const ctx = store();
+  await save(ctx, { code: "WEAK10", percent: "10", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, combinesWithOrder: false });
+  await save(ctx, { code: "ORDER5", percent: "5", combinesWithProduct: true, combinesWithOrder: true });
+  await save(ctx, { code: "STRONG40", percent: "40", appliesTo: "products", ids: ["mug"], combinesWithProduct: true, combinesWithOrder: false });
+  const hundred = [{ item: "mug", product: "mug", price: "10000", quantity: 1 }];
+  const preview = await ask(ctx, { codes: ["WEAK10", "ORDER5", "STRONG40"], lines: hundred });
+  assert.deepEqual(preview.codes, [
+    { code: "WEAK10", ok: true, off: "0", freeShipping: false, reason: "displaced", message: "Another code already covers these items." },
+    { code: "ORDER5", ok: false, reason: "not_combinable", message: "This code can't be used with your other codes." },
+    { code: "STRONG40", ok: true, off: "4000", freeShipping: false },
+  ]);
+  assert.deepEqual(preview.answer.codes, ["STRONG40"]);
+  assert.deepEqual(offs(preview.answer), ["4000"]);
+});

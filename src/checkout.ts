@@ -199,9 +199,17 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   // Limits and combining are settled on the coupons that actually price something (or waive shipping):
   // a code wholly displaced by a better product code, fully covered by earlier order codes, or rounding
   // to $0 neither blocks checkout with its own limit nor takes a combining slot from a later code.
-  // Removing a refused code can revive a displaced one, so price and re-check until the set is stable.
+  // Removing a refused code can revive a displaced one, and when a provisional blocker is later removed,
+  // earlier combining refusals that fit the settled effective set are reconsidered until stable.
   // Taken is asked once per coupon: holds and uses do not change while one answer is worked out.
   const takenOnce = new Map<number, Reason | null>();
+  const fitsWith = (accepted: typeof pool, entry: (typeof pool)[number]) => {
+    const kind = kindOf(entry.coupon);
+    const sameKind = accepted.filter(other => (kindOf(other.coupon) === "shipping") === (kind === "shipping")).length;
+    return sameKind < (kind === "shipping" ? 1 : MONEY_CODES) &&
+      accepted.every(other => other.coupon.combines[kind] && entry.coupon.combines[kindOf(other.coupon)]);
+  };
+  let available = pool;
   let priced = price(pool.map(entry => entry.coupon), input.lines);
   for (;;) {
     const effective = pool.filter((_entry, index) => !priced.displaced[index] && !priced.empty[index]);
@@ -215,6 +223,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
       }
     }
     if (takenRefused.size) {
+      available = available.filter(entry => !takenRefused.has(entry.at));
       pool = pool.filter(entry => !takenRefused.has(entry.at));
       priced = price(pool.map(entry => entry.coupon), input.lines);
       continue;
@@ -222,20 +231,26 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     const acceptedHere: typeof pool = [];
     const fitsRefused = new Set<number>();
     for (const entry of effective) {
-      const kind = kindOf(entry.coupon);
-      const sameKind = acceptedHere.filter(other => (kindOf(other.coupon) === "shipping") === (kind === "shipping")).length;
-      const fits = sameKind < (kind === "shipping" ? 1 : MONEY_CODES) &&
-        acceptedHere.every(other => other.coupon.combines[kind] && entry.coupon.combines[kindOf(other.coupon)]);
-      if (fits) acceptedHere.push(entry);
-      else {
-        fitsRefused.add(entry.at);
-        results[entry.at] = { code: entry.coupon.code, ok: false, reason: "not_combinable", message: MESSAGES.not_combinable() };
-      }
+      if (fitsWith(acceptedHere, entry)) acceptedHere.push(entry);
+      else fitsRefused.add(entry.at);
     }
     if (fitsRefused.size) {
       pool = pool.filter(entry => !fitsRefused.has(entry.at));
       priced = price(pool.map(entry => entry.coupon), input.lines);
       continue;
+    }
+    const inPool = new Set(pool.map(entry => entry.at));
+    const revived = available.find(entry => !inPool.has(entry.at) && fitsWith(acceptedHere, entry));
+    if (revived) {
+      inPool.add(revived.at);
+      pool = available.filter(entry => inPool.has(entry.at));
+      priced = price(pool.map(entry => entry.coupon), input.lines);
+      continue;
+    }
+    for (const entry of available) {
+      if (!inPool.has(entry.at)) {
+        results[entry.at] = { code: entry.coupon.code, ok: false, reason: "not_combinable", message: MESSAGES.not_combinable() };
+      }
     }
     break;
   }
