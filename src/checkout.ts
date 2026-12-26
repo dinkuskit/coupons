@@ -209,6 +209,14 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     return sameKind < (kind === "shipping" ? 1 : MONEY_CODES) &&
       accepted.every(other => other.coupon.combines[kind] && entry.coupon.combines[kindOf(other.coupon)]);
   };
+  const allFit = (entries: typeof pool) => {
+    const accepted: typeof pool = [];
+    for (const entry of entries) {
+      if (!fitsWith(accepted, entry)) return false;
+      accepted.push(entry);
+    }
+    return true;
+  };
   let available = pool;
   let priced = price(pool.map(entry => entry.coupon), input.lines);
   for (;;) {
@@ -240,11 +248,22 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
       continue;
     }
     const inPool = new Set(pool.map(entry => entry.at));
-    const revived = available.find(entry => !inPool.has(entry.at) && fitsWith(acceptedHere, entry));
-    if (revived) {
-      inPool.add(revived.at);
-      pool = available.filter(entry => inPool.has(entry.at));
-      priced = price(pool.map(entry => entry.coupon), input.lines);
+    let revivedPool: typeof pool | null = null;
+    let revivedPriced: ReturnType<typeof price> | null = null;
+    for (const candidate of available) {
+      if (inPool.has(candidate.at)) continue;
+      const trialPool = available.filter(entry => inPool.has(entry.at) || entry.at === candidate.at);
+      const trialPriced = price(trialPool.map(entry => entry.coupon), input.lines);
+      const trialEffective = trialPool.filter((_entry, index) => !trialPriced.displaced[index] && !trialPriced.empty[index]);
+      if (allFit(trialEffective)) {
+        revivedPool = trialPool;
+        revivedPriced = trialPriced;
+        break;
+      }
+    }
+    if (revivedPool && revivedPriced) {
+      pool = revivedPool;
+      priced = revivedPriced;
       continue;
     }
     for (const entry of available) {
