@@ -72,15 +72,20 @@ are not English, so checkout cannot store it on the order). `needs_email` comes
 only with `hold`: a one-use-per-shopper code is held only with the order's
 email. Without `hold`, it is shown as applying.
 
-When a product code could take money off one or more lines, lost all of those
-lines to another product code, and does not waive shipping, its `codes` entry
-stays non-blocking (`{ code, ok: true, off: "0", freeShipping: false, reason:
-"displaced", message }`) so checkout proceeds and existing consumers accept it.
-The code is left out of `answer.codes`, is not held, and is not counted when
-the order is paid, so a limited use stays available while the winning codes are
-priced and held. A code that waives shipping stays applied when its merchandise
-savings are $0. A product code that loses one line and saves money on another
-stays applied.
+When a money code ends up taking $0 — a product code that lost every line it
+could discount to another product code, an order code fully covered by the
+order codes before it, or a code whose lines are so small that its percent
+rounds to $0 — and does not waive shipping, its `codes` entry stays
+non-blocking (`{ code, ok: true, off: "0", freeShipping: false }`, with
+`reason: "displaced"` and a `message` when better or earlier codes left it
+nothing) so checkout proceeds and existing consumers accept it. The code is
+left out of `answer.codes`, is not held, and is not counted when the order is
+paid, so a limited use stays available while the winning codes are priced and
+held; limits and combining slots are settled only on the codes that actually
+price something, so a $0 code neither blocks checkout with its own limit nor
+takes a slot from a later code. A code that waives shipping stays applied when
+its merchandise savings are $0. A product code that loses one line and saves
+money on another stays applied.
 
 ## `POST checkout/release`
 
@@ -111,9 +116,10 @@ cart's held uses go back. Holds lapse on their own after 60 minutes.
   allows the other's class. At most 5 product or order codes and 1 shipping
   code. Product discounts apply first, and only the best one on one line;
   order discounts each apply to what product discounts left, and are added
-  up; free shipping comes last. A product code that loses every line it could
-  discount, and does not waive shipping, returns `ok: true` with `off: "0"` and
-  `reason: "displaced"` (see above) and does not hold or use up a limited code.
+  up; free shipping comes last. A money code that ends up taking $0 and does
+  not waive shipping returns `ok: true` with `off: "0"` (and `reason:
+  "displaced"` when other codes left it nothing; see above), does not hold or
+  use up a limited code, and does not take a combining slot.
 - **Guessing:** after 10 wrong codes on one cart, or 50 from one connection,
   that cart or connection waits an hour before another code is checked.
 - **Edits:** an edit keeps the coupon's id and bumps its version. Checkouts

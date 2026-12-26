@@ -153,10 +153,12 @@ async function taken(ctx: PluginContext, id: string, coupon: Coupon, cart: strin
 
 /**
  * `POST checkout/answer`: checks the typed codes against the cart's lines and prices them. With `hold`, which the
- * store sends as checkout starts, it holds a use of each code that applies and names the hold in `ref`. A product
- * code that lost every line it could discount, and does not waive shipping, stays non-blocking (`ok: true`, `off: "0"`,
- * `reason: "displaced"`) so checkout proceeds, and is left out of `answer.codes` and holds so it is not held or
- * counted. A refused checkout still gets the per-code results, but no answer for Commerce.
+ * store sends as checkout starts, it holds a use of each code that applies and names the hold in `ref`. A money
+ * code that takes $0 — wholly displaced by a better product code, fully covered by earlier order codes, or
+ * rounding to $0 on lines that small — and does not waive shipping, stays non-blocking (`ok: true`, `off: "0"`) so
+ * checkout proceeds, and is left out of `answer.codes` and holds so it is not held or counted; its own limit and
+ * combining slot are settled only on the codes that actually price. The displaced ones also carry
+ * `reason: "displaced"` and a message. A refused checkout still gets the per-code results, but no answer.
  */
 export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null }> {
   const input = ask(storeOnly(route));
@@ -167,7 +169,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   let waiting = blocked(await db(ctx).guesses.get(cartGuess), now) || (connectionGuess ? blocked(await db(ctx).guesses.get(connectionGuess), now) : false);
 
   const results: (CodeResult | null)[] = [];
-  const accepted: { id: string; coupon: Coupon; at: number }[] = [];
+  let pool: { id: string; coupon: Coupon; at: number }[] = [];
   const typed = new Set<string>();
   for (const code of input.codes) {
     // The same code typed twice is one code.
@@ -190,22 +192,95 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     if (coupon.ends && Date.parse(coupon.ends) <= now) { refuse("expired"); continue; }
     const short = unmet(coupon, input.lines);
     if (short) { refuse(short, coupon); continue; }
-    const gone = await taken(ctx, id, coupon, cart, email, at, input.hold);
-    if (gone) { refuse(gone); continue; }
-    const kind = kindOf(coupon);
-    const sameKind = accepted.filter(other => (kindOf(other.coupon) === "shipping") === (kind === "shipping")).length;
-    const fits = sameKind < (kind === "shipping" ? 1 : MONEY_CODES) &&
-      accepted.every(other => other.coupon.combines[kind] && coupon.combines[kindOf(other.coupon)]);
-    if (!fits) { refuse("not_combinable"); continue; }
-    accepted.push({ id, coupon, at: results.length });
+    pool.push({ id, coupon, at: results.length });
     results.push(null);
   }
 
-  const priced = price(accepted.map(entry => entry.coupon), input.lines);
-  const kept: typeof accepted = [];
-  accepted.forEach((entry, index) => {
+  // Limits and combining are settled on the coupons that actually price something (or waive shipping):
+  // a code wholly displaced by a better product code, fully covered by earlier order codes, or rounding
+  // to $0 neither blocks checkout with its own limit nor takes a combining slot from a later code.
+  // Removing a refused code can revive a displaced one, and when a provisional blocker is later removed,
+  // earlier combining refusals that fit the settled effective set are reconsidered until stable.
+  // Taken is asked once per coupon: holds and uses do not change while one answer is worked out.
+  const takenOnce = new Map<number, Reason | null>();
+  const fitsWith = (accepted: typeof pool, entry: (typeof pool)[number]) => {
+    const kind = kindOf(entry.coupon);
+    const sameKind = accepted.filter(other => (kindOf(other.coupon) === "shipping") === (kind === "shipping")).length;
+    return sameKind < (kind === "shipping" ? 1 : MONEY_CODES) &&
+      accepted.every(other => other.coupon.combines[kind] && entry.coupon.combines[kindOf(other.coupon)]);
+  };
+  const allFit = (entries: typeof pool) => {
+    const accepted: typeof pool = [];
+    for (const entry of entries) {
+      if (!fitsWith(accepted, entry)) return false;
+      accepted.push(entry);
+    }
+    return true;
+  };
+  let available = pool;
+  let priced = price(pool.map(entry => entry.coupon), input.lines);
+  for (;;) {
+    const effective = pool.filter((_entry, index) => !priced.displaced[index] && !priced.empty[index]);
+    const takenRefused = new Set<number>();
+    for (const entry of effective) {
+      if (!takenOnce.has(entry.at)) takenOnce.set(entry.at, await taken(ctx, entry.id, entry.coupon, cart, email, at, input.hold));
+      const gone = takenOnce.get(entry.at) ?? null;
+      if (gone) {
+        takenRefused.add(entry.at);
+        results[entry.at] = { code: entry.coupon.code, ok: false, reason: gone, message: MESSAGES[gone]() };
+      }
+    }
+    if (takenRefused.size) {
+      available = available.filter(entry => !takenRefused.has(entry.at));
+      pool = pool.filter(entry => !takenRefused.has(entry.at));
+      priced = price(pool.map(entry => entry.coupon), input.lines);
+      continue;
+    }
+    const acceptedHere: typeof pool = [];
+    const fitsRefused = new Set<number>();
+    for (const entry of effective) {
+      if (fitsWith(acceptedHere, entry)) acceptedHere.push(entry);
+      else fitsRefused.add(entry.at);
+    }
+    if (fitsRefused.size) {
+      pool = pool.filter(entry => !fitsRefused.has(entry.at));
+      priced = price(pool.map(entry => entry.coupon), input.lines);
+      continue;
+    }
+    const inPool = new Set(pool.map(entry => entry.at));
+    let revivedPool: typeof pool | null = null;
+    let revivedPriced: ReturnType<typeof price> | null = null;
+    for (const candidate of available) {
+      if (inPool.has(candidate.at)) continue;
+      const trialPool = available.filter(entry => inPool.has(entry.at) || entry.at === candidate.at);
+      const trialPriced = price(trialPool.map(entry => entry.coupon), input.lines);
+      const trialEffective = trialPool.filter((_entry, index) => !trialPriced.displaced[index] && !trialPriced.empty[index]);
+      if (allFit(trialEffective)) {
+        revivedPool = trialPool;
+        revivedPriced = trialPriced;
+        break;
+      }
+    }
+    if (revivedPool && revivedPriced) {
+      pool = revivedPool;
+      priced = revivedPriced;
+      continue;
+    }
+    for (const entry of available) {
+      if (!inPool.has(entry.at)) {
+        results[entry.at] = { code: entry.coupon.code, ok: false, reason: "not_combinable", message: MESSAGES.not_combinable() };
+      }
+    }
+    break;
+  }
+  const kept: typeof pool = [];
+  pool.forEach((entry, index) => {
     if (priced.displaced[index]) {
       results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false, reason: "displaced", message: DISPLACED_MESSAGE };
+      return;
+    }
+    if (priced.empty[index]) {
+      results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false };
       return;
     }
     results[entry.at] = { code: entry.coupon.code, ok: true, off: String(priced.byCoupon[index]), freeShipping: entry.coupon.freeShipping };
