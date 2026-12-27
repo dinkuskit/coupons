@@ -65,7 +65,7 @@ function collection(name) {
     async compareAndSet(id, expected, data) {
       if ((rows[id]?.revision ?? null) !== expected) return { applied: false };
       rows[id] = { data: structuredClone(data), revision: String(++state.clock) };
-      return { applied: true };
+      return { applied: true, revision: String(state.clock) };
     },
     async compareAndDelete(id, expected) {
       if (rows[id]?.revision !== expected) return { applied: false };
