@@ -46,6 +46,42 @@ test("an order code fully covered by an earlier 100% code is displaced and does 
   assert.equal(alone.codes[0].ok, true, "the covered code's use is still free");
 });
 
+test("a fixed order discount still gives its full amount when an earlier code covered one line", async () => {
+  const ctx = store();
+  const cart = [{ item: "boots", price: "8000", quantity: 1 }, { item: "mug", price: "1200", quantity: 2, sale: true }];
+  await save(ctx, { code: "REGULAR", discount: "order", dollars: "80", excludeSale: true, combinesWithOrder: true });
+  await save(ctx, { code: "TEN", discount: "order", dollars: "10", limit: "1", combinesWithOrder: true });
+  const input = { codes: ["REGULAR", "TEN"], lines: cart };
+  const preview = await ask(ctx, input);
+  const held = await ask(ctx, { ...input, hold: true });
+  assert.deepEqual(preview.codes.map(code => code.off), ["8000", "1000"]);
+  assert.deepEqual(held.codes, preview.codes);
+  assert.deepEqual(offs(held.answer), ["8000", "1000"]);
+  assert.equal(ctx.storage.holds.rows.size, 2);
+  // A percentage is still line-specific: only 10% of the mugs, not 10% of the original cart.
+  await save(ctx, { code: "PERCENT", percent: "10", combinesWithOrder: true });
+  const percent = await ask(ctx, { codes: ["REGULAR", "PERCENT"], lines: cart });
+  assert.deepEqual(offs(percent.answer), ["8000", "240"]);
+});
+
+test("two equal order discounts do not leave a cent behind when both round up on the same line", async () => {
+  const ctx = store();
+  const cart = [{ item: "cup", price: "499", quantity: 1 }, { item: "plate", price: "501", quantity: 1 }];
+  for (const code of ["FIRST", "SECOND"]) await save(ctx, { code, discount: "order", dollars: "5", combinesWithOrder: true });
+  const result = await ask(ctx, { codes: ["FIRST", "SECOND"], lines: cart });
+  assert.deepEqual(result.codes.map(code => code.off), ["500", "500"]);
+  assert.deepEqual(offs(result.answer), ["499", "501"]);
+});
+
+test("a fixed order discount stops at the eligible balance, even with room on sale items", async () => {
+  const ctx = store();
+  await save(ctx, { code: "HALF", percent: "50", combinesWithOrder: true });
+  await save(ctx, { code: "REGULAR", discount: "order", dollars: "80", excludeSale: true, combinesWithOrder: true });
+  const result = await ask(ctx, { codes: ["HALF", "REGULAR"] });
+  assert.deepEqual(result.codes.map(code => code.off), ["7000", "5500"]);
+  assert.deepEqual(offs(result.answer), ["8000", "3000", "1500"]);
+});
+
 test("an order code on a $0 cart rounds to $0 and does not burn its only use", async () => {
   const ctx = store();
   await save(ctx, { code: "FIVEOFF", discount: "order", dollars: "5", limit: "1" });
