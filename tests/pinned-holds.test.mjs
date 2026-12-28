@@ -253,10 +253,18 @@ test("holds/release resumes deleting leftover pinned rows after a failure follow
   await assert.rejects(pin(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_pin", holdRef }), /HOLD_PIN_FAILED/);
 
   // Retry (with either the same or a new operationKey) finishes row cleanup and frees capacity.
+  // While cleanup was incomplete, the released marker stays unswept so sweep cannot drop the fence early.
+  await plugin.hooks.cron({ name: "sweep" }, ctx);
+  const incompleteMarker = [...ctx.storage.guesses.rows.values()].find(row => row.data.marker?.state === "released");
+  assert.ok(incompleteMarker, "released marker must stay alive until pinned row cleanup succeeds");
+  assert.equal(incompleteMarker.data.until, "9999-12-31T23:59:59.999Z");
+
   ctx.storage.holds.compareAndDelete = realDelete;
   const resumed = await releaseHold(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_rel_2", holdRef });
   assert.deepEqual(resumed, { ok: true, holdRef, released: 1, alreadyReleased: false });
   assert.equal(ctx.storage.holds.rows.size, 0);
+  const finishedMarker = [...ctx.storage.guesses.rows.values()].find(row => row.data.marker?.state === "released");
+  assert.ok(finishedMarker && finishedMarker.data.until < "9999", "finished marker starts its bounded expiry TTL");
   assert.equal((await counts(ctx, one.id)).held, 0);
   assert.deepEqual(
     await releaseHold(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_rel_2", holdRef }),
@@ -451,6 +459,23 @@ test("replacing or releasing a pre-upgrade hold persists its outgoing deadline b
     assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 1 });
     setNow(Date.parse("2026-12-28T12:55:00.000Z"));
     const back = await ask(ctx, { codes: ["RELA"], hold: true });
+    assert.equal(back.couponDeadlineAt, expectedDeadline);
+  });
+
+  // Direct holds/release path: A (legacy, expires 13:00) -> holds/release at 12:50 -> reclaim A at 12:55 keeps 13:00.
+  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
+    const ctx = store();
+    const a = await save(ctx, { code: "EXACTA", limit: "1" });
+    const holdRef = `h_eeeeeeeeeeeeeeeeeeee.${a.id}`;
+    await ctx.storage.holds.put(`${cartHash}:${a.id}`, {
+      coupon: a.id, cart: cartHash, ref: holdRef, until: legacyUntil,
+    });
+    assert.deepEqual(
+      await releaseHold(ctx, { orderId: "order:exact", attemptId: "att_exact", operationKey: "op_exact", holdRef }),
+      { ok: true, holdRef, released: 1, alreadyReleased: false },
+    );
+    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
+    const back = await ask(ctx, { codes: ["EXACTA"], hold: true });
     assert.equal(back.couponDeadlineAt, expectedDeadline);
   });
 });

@@ -500,17 +500,26 @@ async function hold(
   return { ref, couponDeadlineAt };
 }
 
+async function seedLiveHoldLineage(ctx: PluginContext, items: { id: string; data: Hold }[], now: number): Promise<void> {
+  const live = items.filter(item => !item.data.pinned && Date.parse(item.data.until) > now);
+  if (!live.length) return;
+  const byCart = new Map<string, { ids: Set<string>; seeds: Map<string, number> }>();
+  for (const item of live) {
+    let bucket = byCart.get(item.data.cart);
+    if (!bucket) { bucket = { ids: new Set(), seeds: new Map() }; byCart.set(item.data.cart, bucket); }
+    bucket.ids.add(item.data.coupon);
+    bucket.seeds.set(item.data.coupon, Math.floor(Date.parse(item.data.until) / 1000));
+  }
+  for (const [cart, { ids, seeds }] of byCart) {
+    await ensureLineage(ctx, cart, [...ids], now, seeds);
+  }
+}
+
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
   const holds = db(ctx).holds;
   const page = await holds.query({ where: { cart }, limit: 20 });
-  const now = Date.now();
-  const unpinnedLive = page.items.filter(item => !item.data.pinned && Date.parse(item.data.until) > now);
-  if (unpinnedLive.length) {
-    // Persist outgoing legacy deadlines before deleting their rows so a later reclaim cannot extend the epoch.
-    const seedDeadlines = new Map<string, number>();
-    for (const item of unpinnedLive) seedDeadlines.set(item.data.coupon, Math.floor(Date.parse(item.data.until) / 1000));
-    await ensureLineage(ctx, cart, [...new Set(unpinnedLive.map(item => item.data.coupon))], now, seedDeadlines);
-  }
+  // Persist outgoing legacy deadlines before deleting their rows so a later reclaim cannot extend the epoch.
+  await seedLiveHoldLineage(ctx, page.items, Date.now());
   let released = 0;
   for (const { id, data } of page.items) {
     if (data.pinned) continue;
@@ -555,9 +564,11 @@ function expectedRefCoupons(holdRef: string): string[] {
   return [...new Set(coupons)];
 }
 
-async function deleteHoldRows(ctx: PluginContext, holdRef: string, orderId: string, attemptId: string): Promise<number> {
+async function deleteHoldRows(ctx: PluginContext, holdRef: string, orderId: string, attemptId: string, now = Date.now()): Promise<number> {
   const holds = db(ctx).holds;
   const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+  // Persist outgoing legacy deadlines before exact-ref release removes their last copy.
+  await seedLiveHoldLineage(ctx, page.items, now);
   let released = 0;
   for (const { id } of page.items) {
     let settled = false;
@@ -746,6 +757,14 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
 
   const refRecord = await guesses.getVersioned(refKey);
   const refMarker = markerOf(refRecord?.value);
+  const expireMarker = async (expectedRev: string, marker: HoldMarker) => {
+    if ((await guesses.compareAndSet(refKey, expectedRev, markerRow(marker, markerUntil))).applied) return;
+    const latest = await guesses.getVersioned(refKey);
+    const latestMarker = markerOf(latest?.value);
+    if (latest && latestMarker?.state === "released" && latest.value.until === PINNED_UNTIL) {
+      await guesses.compareAndSet(refKey, latest.revision, markerRow(latestMarker, markerUntil));
+    }
+  };
   if (refMarker?.state === "settled") {
     return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
   }
@@ -754,7 +773,8 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
       throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
     }
     // Resume deleting any hold rows left behind if an earlier release/replace failed after persisting the marker.
-    const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
+    const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
+    if (refRecord && refRecord.value.until === PINNED_UNTIL) await expireMarker(refRecord.revision, refMarker);
     return { ok: true, holdRef, released, alreadyReleased: released === 0 };
   }
 
@@ -769,11 +789,12 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
   }
 
-  // Persist the completion marker before deleting rows so a concurrent delayed pin cannot resurrect this hold.
+  // Keep the release fence pinned (unswept) until matching hold rows are gone, then start the bounded retention TTL.
   const marker: HoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
-  const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, markerRow(marker, markerUntil));
+  const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, markerRow(marker, PINNED_UNTIL));
   if (!marked.applied) {
-    const latestMarker = markerOf(await guesses.get(refKey));
+    const latest = await guesses.getVersioned(refKey);
+    const latestMarker = markerOf(latest?.value);
     if (latestMarker?.state === "settled") {
       return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
     }
@@ -781,13 +802,15 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
       if (latestMarker.state === "released" && (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId))) {
         throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
       }
-      const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
+      const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
+      if (latest && latest.value.until === PINNED_UNTIL) await expireMarker(latest.revision, latestMarker);
       return { ok: true, holdRef, released, alreadyReleased: released === 0 };
     }
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409);
   }
 
-  const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
+  const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
+  await expireMarker(marked.revision, marker);
   return { ok: true, holdRef, released, alreadyReleased: false };
 }
 
