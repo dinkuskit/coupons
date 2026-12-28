@@ -107,18 +107,19 @@ most 60 minutes. Pinned holds are kept until explicit `holds/release` or
 Private (`plugins:manage`, store code only). Both take
 `{ orderId, attemptId, operationKey, holdRef }` (each 1 to 200 characters):
 
-- `POST holds/pin` pins an exact live hold before payment issuance so limit
-  checks, counts, and the 15-minute sweep keep the liability counted even past
-  the normal 60-minute hold expiry. It is idempotent for the same
-  `(orderId, attemptId, operationKey)` and returns
+- `POST holds/pin` pins every coupon encoded in the exact live hold reference
+  before payment issuance so limit checks, counts, and the 15-minute sweep keep
+  the liability counted even past the normal 60-minute hold expiry. It is
+  idempotent for the same `(orderId, attemptId, operationKey)` and returns
   `{ ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned }`. A
-  missing, expired, mismatched, already-released, or already-settled hold is
-  refused with `HOLD_PIN_FAILED`.
+  missing, partial, expired, mismatched, already-released, or already-settled
+  hold is refused with `HOLD_PIN_FAILED`.
 - `POST holds/release` writes a completion marker before deleting the hold rows
   matching `holdRef` (verifying `orderId` and `attemptId` for pinned holds),
   and returns `{ ok: true, holdRef, released, alreadyReleased }`. Delayed
   `holds/pin` retries fail closed after release or `order.paid` settlement, and
-  repeated `holds/release` calls return cleanly without mutating state.
+  repeated `holds/release` calls finish deleting any leftover rows before
+  reporting no work remaining.
 
 ## Fixed 60-minute lineage deadline
 
