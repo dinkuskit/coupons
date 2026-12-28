@@ -67,6 +67,55 @@ test("create a coupon from the form, see it listed, edit it and turn it off", as
   assert.equal(ctx.storage.coupons.rows.get(id).data.version, 3);
 });
 
+// Model the unique key index rejecting a write after both saves found the code free.
+function loseCodeRace(ctx, winner) {
+  const coupons = ctx.storage.coupons;
+  const write = coupons.compareAndSet;
+  coupons.compareAndSet = async () => {
+    coupons.compareAndSet = write;
+    assert.equal((await submit(ctx, "create", winner)).toast.type, "success");
+    throw new Error("D1_ERROR: UNIQUE constraint failed: index 'coupon_key'");
+  };
+}
+
+test("a conflicting rename returns the edit form with the entered terms and lets the owner correct just the code", async () => {
+  const ctx = store();
+  await submit(ctx, "create", { code: "OLD", discount: "order", dollars: "5" });
+  const [id] = ctx.storage.coupons.rows.keys();
+  loseCodeRace(ctx, { code: "Week", discount: "order", dollars: "10" });
+  const failed = valid(await submit(ctx, `save:1:${id}`, { code: "WEEK", dollars: "7.50", limit: "8" }));
+  assert.match(text(failed), /Another coupon already uses that code/);
+  const { fields, submit: button } = form(failed);
+  assert.equal(button.action_id, `save:1:${id}`);
+  const draft = Object.fromEntries(fields.map(field => [field.action_id, field.initial_value]));
+  assert.deepEqual([draft.code, draft.dollars, draft.limit], ["WEEK", "7.50", "8"]);
+  assert.equal(ctx.storage.coupons.rows.get(id).data.code, "OLD");
+  const retry = valid(await submit(ctx, button.action_id, { ...draft, code: "MONTH" }));
+  assert.equal(retry.toast.type, "success");
+  const { data } = ctx.storage.coupons.rows.get(id);
+  assert.deepEqual([data.version, data.code, data.amount.cents, data.limit], [2, "MONTH", "750", 8]);
+});
+
+test("a competing create gives the agent the ordinary duplicate-code problem, not a storage error", async () => {
+  const ctx = store();
+  loseCodeRace(ctx, { code: "Spring", discount: "order", dollars: "5" });
+  const create = () => plugin.routes["tools/save"].handler(owner({ code: "SPRING", discount: "order", dollars: "10" }), ctx);
+  const lost = await create();
+  assert.equal(lost.saved, false);
+  assert.match(lost.problems[0], /Another coupon already uses that code/);
+  assert.deepEqual(lost, await create());
+  assert.equal(ctx.storage.coupons.rows.size, 1);
+});
+
+test("a failed write without a confirmed competing coupon still throws", async () => {
+  const ctx = store();
+  for (const message of ["UNIQUE constraint failed", "storage unavailable"]) {
+    const error = new Error(message);
+    ctx.storage.coupons.compareAndSet = async () => { throw error; };
+    await assert.rejects(submit(ctx, "create", { code: "SPRING", discount: "order", dollars: "5" }), caught => caught === error);
+  }
+});
+
 test("switching a new coupon to shipping only ignores the previous money-off scope", async () => {
   const ctx = store();
   const values = { code: "TRAILSHIP", appliesTo: "categories", ids: "", excludeSale: true, freeShipping: true };
