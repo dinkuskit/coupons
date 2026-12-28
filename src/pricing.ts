@@ -99,11 +99,22 @@ export function price(coupons: readonly Coupon[], lines: readonly Line[]): Price
     if (kindOf(coupon) !== "order") return;
     const asked = offs(coupon, lines, left);
     orderBase[index] = asked;
+    let clipped = 0n;
     asked.forEach((amount, at) => {
       const room = subtotals[at]! - off[at]!, taken = amount > room ? room : amount;
       off[at]! += taken;
       byCoupon[index]! += taken;
+      clipped += amount - taken;
     });
+    // Fixed dollars belong to the order, not to one line. If an earlier code used up a line's
+    // share, spread just the shortfall over the eligible balances. Percentages stay on their lines.
+    if (coupon.amount.type === "order" && clipped > 0n) {
+      const room = lines.map((line, at) => eligible(coupon, line) ? subtotals[at]! - off[at]! : 0n);
+      spread(clipped, room).forEach((extra, at) => {
+        off[at]! += extra;
+        byCoupon[index]! += extra;
+      });
+    }
   });
   // A money coupon that could take money off, but ended at $0 and does not waive shipping, saved nothing:
   // displaced when better or earlier codes left it nothing, empty when its own base rounds to $0. Free
