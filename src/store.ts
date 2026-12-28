@@ -3,8 +3,20 @@ import type { PluginContext } from "emdash/plugin";
 import { DEFAULT_ZONE, validZone } from "./dates.js";
 import { isCoupon, keyOf, type Coupon, type Terms } from "./terms.js";
 
+/** Sentinel `until` value for pinned holds so limit checks, counts, and sweeps keep them until explicit release or settlement. */
+export const PINNED_UNTIL = "9999-12-31T23:59:59.999Z";
+/** Pin metadata attached to a hold backing an unresolved checkout liability (D10). */
+export interface HoldPin {
+  orderId: string;
+  attemptId: string;
+  operationKey: string;
+  pinnedAt: string;
+  holdUntil: string;
+  /** Fixed 60-minute lineage deadline in Unix seconds for the first claim in this cart epoch. */
+  deadlineAt?: number;
+}
 /** A use held for one cart's checkout until it is paid, or at most 60 minutes (coupons-hold-20261124). */
-export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string }
+export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string; pinned?: HoldPin }
 /** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
 export interface Use { coupon: string; order: string; email?: string; test: boolean; at: string }
 /** Wrong codes from one cart or one connection, counted for an hour (coupons-guessing-20261124). */
@@ -136,9 +148,9 @@ export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
       const page = await collection.query({ where: { until: { lte: now } }, limit: SWEEP_ROWS_PER_ROUND });
       if (!page.items.length) break;
       for (const { id } of page.items) {
-        // A checkout can reuse an expired row before the sweep finishes.
+        // A checkout can reuse or pin an expired row before the sweep finishes.
         const current = await collection.getVersioned(id);
-        if (current && current.value.until <= now && (await collection.compareAndDelete(id, current.revision)).applied) gone++;
+        if (current && !("pinned" in current.value && current.value.pinned) && current.value.until <= now && (await collection.compareAndDelete(id, current.revision)).applied) gone++;
       }
       if (!page.hasMore) break;
     }

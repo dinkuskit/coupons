@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, newRef, sha256, type Guess } from "./store.js";
+import { db, emailKey, newRef, PINNED_UNTIL, sha256, type Guess, type HoldPin } from "./store.js";
 import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -187,7 +187,79 @@ async function checkLimits(ctx: PluginContext, entries: Entry[], cart: string, e
  * combining slot are settled only on the codes that actually price. The displaced ones also carry
  * `reason: "displaced"` and a message. A refused checkout still gets the per-code results, but no answer.
  */
-export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null }> {
+const lineageKey = (cart: string) => `lineage:${cart}`;
+const holdRefMarkerKey = async (holdRef: string) => `hold:ref:${await sha256(holdRef)}`;
+const holdOpMarkerKey = async (operationKey: string, holdRef: string) => `hold:op:${await sha256(`${operationKey}\0${holdRef}`)}`;
+
+export interface HoldMarker {
+  state: "pinned" | "released" | "settled";
+  orderId: string;
+  attemptId?: string;
+  operationKey?: string;
+  at: string;
+}
+
+/** Shared marker helper so `order.paid` settlement can fence delayed `holds/pin` retries without touching unpinned rows. */
+export async function markHoldSettled(ctx: PluginContext, holdRef: string, orderId: string, at: string): Promise<void> {
+  const marker: HoldMarker = { state: "settled", orderId, at };
+  await ctx.kv.set(await holdRefMarkerKey(holdRef), marker);
+}
+
+const isHoldMarker = (value: unknown): value is HoldMarker =>
+  record(value) && (value.state === "pinned" || value.state === "released" || value.state === "settled") && typeof value.orderId === "string";
+
+interface LineageRecord { coupons: Record<string, number> }
+
+function liveLineage(value: unknown, nowSec: number): Record<string, number> {
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  if (!record(value) || !record(value.coupons)) return out;
+  for (const [id, deadline] of Object.entries(value.coupons)) {
+    if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec) out[id] = deadline;
+  }
+  return out;
+}
+
+/**
+ * Ensures a fixed, non-sliding 60-minute lineage deadline (Unix seconds) for each coupon claimed on this cart.
+ * Releases and reclaims within the epoch reuse the original first-claim deadline; after expiry a fresh claim
+ * starts a new 60-minute epoch with zero priority or extra cooldown.
+ */
+async function ensureLineage(ctx: PluginContext, cart: string, coupons: string[], now: number): Promise<Map<string, number>> {
+  const key = lineageKey(cart);
+  const nowSec = Math.floor(now / 1000);
+  const fresh = Math.floor((now + HOLD_MS) / 1000);
+  for (let tries = 0; tries < 4; tries++) {
+    const current = await ctx.kv.getVersioned<unknown>(key);
+    const map = liveLineage(current?.value, nowSec);
+    let dirty = record(current?.value) && record(current.value.coupons)
+      ? Object.keys(current.value.coupons).length !== Object.keys(map).length
+      : false;
+    for (const id of coupons) {
+      if (map[id] === undefined) {
+        map[id] = fresh;
+        dirty = true;
+      }
+    }
+    if (!dirty) return new Map(coupons.map(id => [id, map[id]!]));
+    const next: LineageRecord = { coupons: { ...map } };
+    if ((await ctx.kv.compareAndSet(key, current?.revision ?? null, next)).applied) {
+      return new Map(coupons.map(id => [id, map[id]!]));
+    }
+  }
+  contention();
+}
+
+const earliestDeadline = (deadlines: Iterable<number>): number | undefined => {
+  let min: number | undefined;
+  for (const value of deadlines) if (min === undefined || value < min) min = value;
+  return min;
+};
+
+const holdPinnedError = (): never => {
+  throw new PluginRouteError("HOLD_PINNED", "This checkout's coupon hold is pinned until released.", 409);
+};
+
+export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null; couponDeadlineAt?: number }> {
   const claims: Claim[] = [];
   let result;
   try {
@@ -347,33 +419,266 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
   if (claims.length && Date.now() >= now + CLAIM_MS) contention();
-  if (input.hold) answer.ref = await hold(ctx, cart, kept.map(entry => entry.id), email, now);
-  return { codes, answer };
+  let couponDeadlineAt: number | undefined;
+  if (input.hold) {
+    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now);
+    answer.ref = held.ref;
+    couponDeadlineAt = held.couponDeadlineAt;
+  }
+  return { codes, answer, ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}) };
 }
 
 /** Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time. */
-async function hold(ctx: PluginContext, cart: string, coupons: string[], email: string | undefined, now: number): Promise<string> {
+async function hold(ctx: PluginContext, cart: string, coupons: string[], email: string | undefined, now: number): Promise<{ ref: string; couponDeadlineAt?: number }> {
   const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  const live = page.items.filter(item => Date.parse(item.data.until) > now);
+  const live = page.items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
+  const hasPinned = live.some(item => item.data.pinned);
   const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
     new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
-  if (same) return live[0]!.data.ref;
+  if (same && hasPinned) {
+    const pinnedDeadline = earliestDeadline(live.flatMap(item => item.data.pinned?.deadlineAt !== undefined ? [item.data.pinned.deadlineAt] : []));
+    return { ref: live[0]!.data.ref, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
+  }
+  if (hasPinned) holdPinnedError();
+  const deadlines = await ensureLineage(ctx, cart, coupons, now);
+  const couponDeadlineAt = earliestDeadline(deadlines.values());
+  if (same) return { ref: live[0]!.data.ref, couponDeadlineAt };
   if (page.items.length) await db(ctx).holds.deleteMany(page.items.map(item => item.id));
   // The ref names the coupons too, so the paid order is counted against them even after a rename.
-  const ref = [newRef(), ...coupons].join("."), until = new Date(now + HOLD_MS).toISOString();
-  for (const coupon of coupons) await db(ctx).holds.put(`${cart}:${coupon}`, { coupon, cart, ref, ...(email ? { email } : {}), until });
-  return ref;
+  const ref = [newRef(), ...coupons].join(".");
+  const defaultUntil = now + HOLD_MS;
+  for (const coupon of coupons) {
+    const deadlineAt = deadlines.get(coupon);
+    const capMs = deadlineAt !== undefined ? Math.min(defaultUntil, deadlineAt * 1000) : defaultUntil;
+    const until = new Date(capMs).toISOString();
+    await db(ctx).holds.put(`${cart}:${coupon}`, { coupon, cart, ref, ...(email ? { email } : {}), until });
+  }
+  return { ref, couponDeadlineAt };
 }
 
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
   const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  return page.items.length ? db(ctx).holds.deleteMany(page.items.map(item => item.id)) : 0;
+  const unpinned = page.items.filter(item => !item.data.pinned).map(item => item.id);
+  return unpinned.length ? db(ctx).holds.deleteMany(unpinned) : 0;
 }
 
-/** `POST checkout/release`: the payment page closed without a payment, so the cart's held uses go back. */
+/** `POST checkout/release`: the payment page closed without a payment, so the cart's unpinned held uses go back. */
 export async function releaseCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ released: number }> {
   const input = storeOnly(route);
   if (!keysAre(input, ["cart"], ["cart"]) || !text(input.cart, 200)) bad("Send { cart }.");
   return { released: await releaseCart(ctx, await sha256(`cart:${input.cart}`)) };
+}
+
+interface HoldControlInput { orderId: string; attemptId: string; operationKey: string; holdRef: string }
+
+function parseHoldControl(route: SandboxedRouteContext): HoldControlInput {
+  const input = storeOnly(route);
+  if (!keysAre(input, ["orderId", "attemptId", "operationKey", "holdRef"], ["orderId", "attemptId", "operationKey", "holdRef"])) {
+    bad("Send { orderId, attemptId, operationKey, holdRef }.");
+  }
+  const { orderId, attemptId, operationKey, holdRef } = input;
+  if (!text(orderId, 200) || !text(attemptId, 200) || !text(operationKey, 200) || !text(holdRef, 200)) {
+    bad("orderId, attemptId, operationKey, and holdRef are 1 to 200 characters.");
+  }
+  return { orderId, attemptId, operationKey, holdRef };
+}
+
+/**
+ * `POST holds/pin`: pins an exact coupon hold before payment issuance so TTL sweeps and limit checks retain
+ * the liability past the normal 60-minute hold expiry until explicit `holds/release` or `order.paid` settlement.
+ */
+export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
+  ok: true;
+  holdRef: string;
+  pinned: true;
+  couponDeadlineAt: number | null;
+  alreadyPinned: boolean;
+}> {
+  const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
+  const now = Date.now(), nowIso = new Date(now).toISOString(), nowSec = Math.floor(now / 1000);
+  const refKey = await holdRefMarkerKey(holdRef);
+  const markerRecord = await ctx.kv.getVersioned<unknown>(refKey);
+  const marker = isHoldMarker(markerRecord?.value) ? markerRecord.value : null;
+  if (marker?.state === "released" || marker?.state === "settled") {
+    throw new PluginRouteError("HOLD_PIN_FAILED", "This hold has already ended.", 409);
+  }
+  if (marker?.state === "pinned" && (marker.orderId !== orderId || marker.attemptId !== attemptId || marker.operationKey !== operationKey)) {
+    throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
+  }
+
+  const holds = db(ctx).holds;
+  const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+  if (!page.items.length) {
+    throw new PluginRouteError("HOLD_PIN_FAILED", "No matching hold found to pin.", 409);
+  }
+  for (const { data } of page.items) {
+    if (data.pinned) {
+      if (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId || data.pinned.operationKey !== operationKey) {
+        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
+      }
+    } else if (Date.parse(data.until) <= now) {
+      throw new PluginRouteError("HOLD_PIN_FAILED", "This hold expired before it could be pinned.", 409);
+    }
+  }
+
+  const cart = page.items[0]!.data.cart;
+  const lineage = liveLineage(await ctx.kv.get<unknown>(lineageKey(cart)), nowSec);
+  const deadlineFor = (couponId: string, existing?: HoldPin, fallbackUntil?: string): number | undefined => {
+    if (existing?.deadlineAt !== undefined) return existing.deadlineAt;
+    if (lineage[couponId] !== undefined) return lineage[couponId];
+    if (fallbackUntil && !Number.isNaN(Date.parse(fallbackUntil))) return Math.floor(Date.parse(fallbackUntil) / 1000);
+    return undefined;
+  };
+  const deadlines = page.items
+    .map(({ data }) => deadlineFor(data.coupon, data.pinned, data.until))
+    .filter((value): value is number => value !== undefined);
+  const couponDeadlineAt = earliestDeadline(deadlines) ?? null;
+
+  if (marker?.state === "pinned" && page.items.every(({ data }) => data.pinned !== undefined)) {
+    return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: true };
+  }
+
+  // Acquire the hold marker by CAS before pinning rows so concurrent release/settlement wins cleanly.
+  let markerRev = markerRecord?.revision ?? null;
+  if (marker?.state !== "pinned") {
+    const claimed = await ctx.kv.compareAndSet(refKey, markerRev, {
+      state: "pinned", orderId, attemptId, operationKey, at: nowIso,
+    } satisfies HoldMarker);
+    if (!claimed.applied) {
+      const latest = await ctx.kv.getVersioned<unknown>(refKey);
+      const latestMarker = isHoldMarker(latest?.value) ? latest.value : null;
+      if (latestMarker?.state === "pinned" && latestMarker.orderId === orderId && latestMarker.attemptId === attemptId && latestMarker.operationKey === operationKey) {
+        markerRev = latest?.revision ?? null;
+      } else {
+        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold changed while pinning.", 409);
+      }
+    }
+  }
+
+  const pinnedRows: { id: string; priorUntil: string }[] = [];
+  let alreadyPinned = marker?.state === "pinned";
+  try {
+    for (const { id } of page.items) {
+      const current = await holds.getVersioned(id);
+      if (!current || current.value.ref !== holdRef) {
+        throw new PluginRouteError("HOLD_PIN_FAILED", "Hold vanished before pinning completed.", 409);
+      }
+      if (current.value.pinned) {
+        if (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId || current.value.pinned.operationKey !== operationKey) {
+          throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
+        }
+        alreadyPinned = true;
+        continue;
+      }
+      if (Date.parse(current.value.until) <= now) {
+        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold expired before it could be pinned.", 409);
+      }
+      const deadlineAt = deadlineFor(current.value.coupon, undefined, current.value.until);
+      const pin: HoldPin = {
+        orderId, attemptId, operationKey, pinnedAt: nowIso, holdUntil: current.value.until,
+        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+      };
+      const updated = await holds.compareAndSet(id, current.revision, { ...current.value, until: PINNED_UNTIL, pinned: pin });
+      if (!updated.applied) {
+        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold changed before pinning completed.", 409);
+      }
+      pinnedRows.push({ id, priorUntil: pin.holdUntil });
+      alreadyPinned = false;
+    }
+  } catch (error) {
+    // Best-effort rollback of rows pinned by this failed call and release the marker if we created it.
+    for (const { id, priorUntil } of pinnedRows) {
+      const current = await holds.getVersioned(id);
+      if (current?.value.pinned?.operationKey === operationKey && current.value.ref === holdRef) {
+        const { pinned: _removed, ...rest } = current.value;
+        await holds.compareAndSet(id, current.revision, { ...rest, until: priorUntil });
+      }
+    }
+    if (marker?.state !== "pinned") {
+      const currentMarker = await ctx.kv.getVersioned<unknown>(refKey);
+      const value = isHoldMarker(currentMarker?.value) ? currentMarker.value : null;
+      if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
+        await ctx.kv.compareAndDelete(refKey, currentMarker.revision);
+      }
+    }
+    throw error;
+  }
+
+  return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned };
+}
+
+/**
+ * `POST holds/release`: idempotently releases a pinned (or unpinned) hold by exact `holdRef` and records
+ * a completion marker so delayed retries of `holds/pin` cannot resurrect it. Does not reset the 60-minute
+ * lineage deadline for the cart epoch.
+ */
+export async function releaseHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
+  ok: true;
+  holdRef: string;
+  released: number;
+  alreadyReleased: boolean;
+  settled?: boolean;
+}> {
+  const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
+  const nowIso = new Date().toISOString();
+  const opKey = await holdOpMarkerKey(operationKey, holdRef);
+  const refKey = await holdRefMarkerKey(holdRef);
+
+  const priorOp = await ctx.kv.get<unknown>(opKey);
+  if (isHoldMarker(priorOp) && (priorOp.state === "released" || priorOp.state === "settled")) {
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, ...(priorOp.state === "settled" ? { settled: true } : {}) };
+  }
+
+  const refRecord = await ctx.kv.getVersioned<unknown>(refKey);
+  const refMarker = isHoldMarker(refRecord?.value) ? refRecord.value : null;
+  if (refMarker?.state === "settled") {
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+  }
+  if (refMarker?.state === "released") {
+    if (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId)) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+    }
+    return { ok: true, holdRef, released: 0, alreadyReleased: true };
+  }
+
+  const holds = db(ctx).holds;
+  const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+  for (const { data } of page.items) {
+    if (data.pinned && (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId)) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+    }
+  }
+  if (refMarker?.state === "pinned" && (refMarker.orderId !== orderId || refMarker.attemptId !== attemptId)) {
+    throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+  }
+
+  // Persist the completion marker before deleting rows so a concurrent delayed pin cannot resurrect this hold.
+  const marker: HoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
+  const marked = await ctx.kv.compareAndSet(refKey, refRecord?.revision ?? null, marker);
+  if (!marked.applied) {
+    const latest = await ctx.kv.get<unknown>(refKey);
+    const latestMarker = isHoldMarker(latest) ? latest : null;
+    if (latestMarker?.state === "settled") {
+      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    }
+    if (latestMarker?.state === "released") {
+      if (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId)) {
+        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+      }
+      return { ok: true, holdRef, released: 0, alreadyReleased: true };
+    }
+    throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409);
+  }
+
+  let released = 0;
+  for (const { id } of page.items) {
+    const current = await holds.getVersioned(id);
+    if (current?.value.ref === holdRef) {
+      if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) continue;
+      if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+    }
+  }
+  await ctx.kv.set(opKey, marker);
+  return { ok: true, holdRef, released, alreadyReleased: false };
 }
 
