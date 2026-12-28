@@ -19,8 +19,24 @@ export interface HoldPin {
 export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string; pinned?: HoldPin }
 /** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
 export interface Use { coupon: string; order: string; email?: string; test: boolean; at: string }
+/** Hold lifecycle marker stored with `guesses` so the 15-minute sweep cleans finished markers while keeping pinned ones. */
+export interface HoldMarker {
+  state: "pinned" | "released" | "settled" | "replaced";
+  orderId: string;
+  attemptId?: string;
+  operationKey?: string;
+  at: string;
+}
 /** Wrong codes from one cart or one connection, counted for an hour (coupons-guessing-20261124). */
-export interface Guess { wrong: number; until: string; blocked: boolean }
+export interface Guess {
+  wrong: number;
+  until: string;
+  blocked: boolean;
+  /** Fixed 60-minute coupon lineage deadlines (Unix seconds) for a cart, swept once all epochs expire. */
+  lineage?: Record<string, number>;
+  /** Hold pin/completion marker, swept after its TTL once no longer pinned. */
+  marker?: HoldMarker;
+}
 
 interface Collection<T> {
   get(id: string): Promise<T | null>;
@@ -150,7 +166,10 @@ export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
       for (const { id } of page.items) {
         // A checkout can reuse or pin an expired row before the sweep finishes.
         const current = await collection.getVersioned(id);
-        if (current && !("pinned" in current.value && current.value.pinned) && current.value.until <= now && (await collection.compareAndDelete(id, current.revision)).applied) gone++;
+        if (!current || current.value.until > now) continue;
+        if ("pinned" in current.value && current.value.pinned) continue;
+        if ("marker" in current.value && current.value.marker?.state === "pinned") continue;
+        if ((await collection.compareAndDelete(id, current.revision)).applied) gone++;
       }
       if (!page.hasMore) break;
     }

@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, newRef, PINNED_UNTIL, sha256, type Guess, type HoldPin } from "./store.js";
+import { db, emailKey, newRef, PINNED_UNTIL, sha256, type Guess, type Hold, type HoldMarker, type HoldPin } from "./store.js";
 import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -144,38 +144,43 @@ async function claim(ctx: PluginContext, key: string, now: number): Promise<Clai
 /** Read active holds before paid uses: the courier saves a use before removing its hold. */
 async function checkLimits(ctx: PluginContext, entries: Entry[], cart: string, email: string | undefined, at: string, hold: boolean) {
   const { holds, uses } = db(ctx);
-  const counts = await Promise.all(entries.map(async entry => {
-    const { id, coupon } = entry;
-    const active = { coupon: id, until: { gt: at } };
-    const total = coupon.limit !== undefined ? await holds.count(active) : 0;
-    const shopper = coupon.oncePerShopper && email ? await holds.count({ ...active, email }) : 0;
-    return { entry, total, shopper };
-  }));
-  // Share one read of this cart across all six codes, retaining exact counts for older duplicate rows.
-  const own = counts.some(c => c.total || c.shopper) ? await holds.query({ where: { cart }, limit: 20 }) : null;
+  const totalCounts = await Promise.all(entries.map(async entry => ({
+    entry,
+    total: entry.coupon.limit !== undefined || (entry.coupon.oncePerShopper && email)
+      ? await holds.count({ coupon: entry.id, until: { gt: at } })
+      : 0,
+  })));
+  // Share one read of this cart across all six codes and reuse it for hold replacement to stay within the 50-call budget.
+  const own = totalCounts.some(c => c.total) ? await holds.query({ where: { cart }, limit: 20 }) : null;
   const mine = async (id: string, forEmail?: string) => {
     if (own?.hasMore) return holds.count({ coupon: id, cart, until: { gt: at }, ...(forEmail ? { email: forEmail } : {}) });
     return own?.items.filter(({ data }) => data.coupon === id && data.until > at && (!forEmail || data.email === forEmail)).length ?? 0;
   };
   const taken = new Map<number, Reason | null>();
-  for (const { entry: { id, coupon, at: index }, total, shopper } of counts) {
+  for (const { entry: { id, coupon, at: index }, total } of totalCounts) {
+    const mineTotal = total ? await mine(id) : 0;
+    const otherHeld = Math.max(0, total - mineTotal);
     if (coupon.limit !== undefined) {
-      const held = Math.max(0, total - await mine(id));
-      if (held + await uses.count({ coupon: id, test: false }) >= coupon.limit) {
+      if (otherHeld >= coupon.limit || otherHeld + await uses.count({ coupon: id, test: false }) >= coupon.limit) {
         taken.set(index, "used_up");
         continue;
       }
     }
     if (coupon.oncePerShopper && email) {
-      const held = Math.max(0, shopper - await mine(id, email));
-      if (held + await uses.count({ coupon: id, email, test: false }) > 0) {
+      // Skip the per-email hold query when no other cart holds this coupon.
+      let otherShopper = 0;
+      if (otherHeld > 0) {
+        const shopperTotal = await holds.count({ coupon: id, email, until: { gt: at } });
+        otherShopper = Math.max(0, shopperTotal - await mine(id, email));
+      }
+      if (otherShopper + await uses.count({ coupon: id, email, test: false }) > 0) {
         taken.set(index, "used_by_you");
         continue;
       }
     }
     taken.set(index, coupon.oncePerShopper && hold && !email ? "needs_email" : null);
   }
-  return taken;
+  return { taken, own: own && !own.hasMore ? own.items : null };
 }
 
 /**
@@ -187,33 +192,30 @@ async function checkLimits(ctx: PluginContext, entries: Entry[], cart: string, e
  * combining slot are settled only on the codes that actually price. The displaced ones also carry
  * `reason: "displaced"` and a message. A refused checkout still gets the per-code results, but no answer.
  */
+/** Completion markers outlive delayed retries of `holds/pin`, then age out via the 15-minute sweep. */
+const MARKER_TTL_MS = 2 * HOLD_MS;
+
 const lineageKey = (cart: string) => `lineage:${cart}`;
-const holdRefMarkerKey = async (holdRef: string) => `hold:ref:${await sha256(holdRef)}`;
-const holdOpMarkerKey = async (operationKey: string, holdRef: string) => `hold:op:${await sha256(`${operationKey}\0${holdRef}`)}`;
+const holdRefMarkerKey = async (holdRef: string) => `marker:${await sha256(holdRef)}`;
 
-export interface HoldMarker {
-  state: "pinned" | "released" | "settled" | "replaced";
-  orderId: string;
-  attemptId?: string;
-  operationKey?: string;
-  at: string;
-}
+const markerRow = (marker: HoldMarker, until: string): Guess => ({ wrong: 0, blocked: false, until, marker });
 
-/** Shared marker helper so `order.paid` settlement can fence delayed `holds/pin` retries without touching unpinned rows. */
+/** Shared marker helper so `order.paid` settlement fences delayed `holds/pin` retries without touching unpinned rows. */
 export async function markHoldSettled(ctx: PluginContext, holdRef: string, orderId: string, at: string): Promise<void> {
-  const marker: HoldMarker = { state: "settled", orderId, at };
-  await ctx.kv.set(await holdRefMarkerKey(holdRef), marker);
+  const base = Number.isNaN(Date.parse(at)) ? Date.now() : Date.parse(at);
+  const until = new Date(base + MARKER_TTL_MS).toISOString();
+  await db(ctx).guesses.put(await holdRefMarkerKey(holdRef), markerRow({ state: "settled", orderId, at }, until));
 }
 
 const isHoldMarker = (value: unknown): value is HoldMarker =>
   record(value) && (value.state === "pinned" || value.state === "released" || value.state === "settled" || value.state === "replaced") && typeof value.orderId === "string";
 
-interface LineageRecord { coupons: Record<string, number> }
+const markerOf = (row: Guess | null | undefined): HoldMarker | null => (row?.marker && isHoldMarker(row.marker) ? row.marker : null);
 
-function liveLineage(value: unknown, nowSec: number): Record<string, number> {
+function liveLineage(row: Guess | null | undefined, nowSec: number): Record<string, number> {
   const out: Record<string, number> = Object.create(null) as Record<string, number>;
-  if (!record(value) || !record(value.coupons)) return out;
-  for (const [id, deadline] of Object.entries(value.coupons)) {
+  if (!row || !record(row.lineage)) return out;
+  for (const [id, deadline] of Object.entries(row.lineage)) {
     if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec) out[id] = deadline;
   }
   return out;
@@ -221,8 +223,8 @@ function liveLineage(value: unknown, nowSec: number): Record<string, number> {
 
 /**
  * Ensures a fixed, non-sliding 60-minute lineage deadline (Unix seconds) for each coupon claimed on this cart.
- * Releases and reclaims within the epoch reuse the original first-claim deadline; after expiry a fresh claim
- * starts a new 60-minute epoch with zero priority or extra cooldown.
+ * Stored with `guesses` using the latest live deadline as `until` so the existing 15-minute sweep removes
+ * abandoned carts once every coupon epoch expires.
  */
 async function ensureLineage(
   ctx: PluginContext,
@@ -232,13 +234,14 @@ async function ensureLineage(
   seedDeadlines: ReadonlyMap<string, number> = new Map(),
 ): Promise<Map<string, number>> {
   const key = lineageKey(cart);
+  const guesses = db(ctx).guesses;
   const nowSec = Math.floor(now / 1000);
   const fresh = Math.floor((now + HOLD_MS) / 1000);
   for (let tries = 0; tries < 4; tries++) {
-    const current = await ctx.kv.getVersioned<unknown>(key);
+    const current = await guesses.getVersioned(key);
     const map = liveLineage(current?.value, nowSec);
-    let dirty = record(current?.value) && record(current.value.coupons)
-      ? Object.keys(current.value.coupons).length !== Object.keys(map).length
+    let dirty = record(current?.value?.lineage)
+      ? Object.keys(current.value.lineage).length !== Object.keys(map).length
       : false;
     for (const id of coupons) {
       if (map[id] === undefined) {
@@ -248,8 +251,10 @@ async function ensureLineage(
       }
     }
     if (!dirty) return new Map(coupons.map(id => [id, map[id]!]));
-    const next: LineageRecord = { coupons: { ...map } };
-    if ((await ctx.kv.compareAndSet(key, current?.revision ?? null, next)).applied) {
+    const values = Object.values(map);
+    const maxDeadline = values.length ? Math.max(...values) : fresh;
+    const next: Guess = { wrong: 0, blocked: false, until: new Date(maxDeadline * 1000).toISOString(), lineage: { ...map } };
+    if ((await guesses.compareAndSet(key, current?.revision ?? null, next)).applied) {
       return new Map(coupons.map(id => [id, map[id]!]));
     }
   }
@@ -334,6 +339,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
     }
     return true;
   };
+  let lastOwn: { id: string; data: Hold }[] | null = null;
   let available = pool;
   let priced = price(pool.map(entry => entry.coupon), input.lines);
   for (;;) {
@@ -346,7 +352,8 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
         else if (coupon.oncePerShopper && email) claims.push(await claim(ctx, `${id}:${email}`, now));
       }
     }
-    const checked = await checkLimits(ctx, fresh, cart, email, at, input.hold);
+    const { taken: checked, own } = await checkLimits(ctx, fresh, cart, email, at, input.hold);
+    if (own) lastOwn = own;
     for (const [index, reason] of checked) takenOnce.set(index, reason);
     const takenRefused = new Set<number>();
     for (const entry of effective) {
@@ -428,7 +435,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
   if (claims.length && Date.now() >= now + CLAIM_MS) contention();
   let couponDeadlineAt: number | undefined;
   if (input.hold) {
-    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now);
+    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now, lastOwn);
     answer.ref = held.ref;
     couponDeadlineAt = held.couponDeadlineAt;
   }
@@ -436,9 +443,16 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
 }
 
 /** Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time. */
-async function hold(ctx: PluginContext, cart: string, coupons: string[], email: string | undefined, now: number): Promise<{ ref: string; couponDeadlineAt?: number }> {
-  const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  const live = page.items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
+async function hold(
+  ctx: PluginContext,
+  cart: string,
+  coupons: string[],
+  email: string | undefined,
+  now: number,
+  prefetched: { id: string; data: Hold }[] | null = null,
+): Promise<{ ref: string; couponDeadlineAt?: number }> {
+  const items = prefetched ?? (await db(ctx).holds.query({ where: { cart }, limit: 20 })).items;
+  const live = items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
   const hasPinned = live.some(item => item.data.pinned);
   const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
     new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
@@ -447,37 +461,32 @@ async function hold(ctx: PluginContext, cart: string, coupons: string[], email: 
     return { ref: live[0]!.data.ref, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
   }
   if (hasPinned) holdPinnedError();
-  // Seed missing lineage entries from live pre-upgrade holds so retries never overstate their remaining window.
+  // Seed missing lineage entries for both incoming and outgoing live holds so legacy deadlines survive replacement.
   const seedDeadlines = new Map<string, number>();
   for (const item of live) {
     const untilMs = Date.parse(item.data.until);
     if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(item.data.coupon, Math.floor(untilMs / 1000));
   }
-  const deadlines = await ensureLineage(ctx, cart, coupons, now, seedDeadlines);
-  const couponDeadlineAt = earliestDeadline(deadlines.values());
+  const lineageCoupons = same ? coupons : [...new Set([...coupons, ...live.map(item => item.data.coupon)])];
+  const deadlines = await ensureLineage(ctx, cart, lineageCoupons, now, seedDeadlines);
+  const couponDeadlineAt = earliestDeadline(coupons.flatMap(id => deadlines.has(id) ? [deadlines.get(id)!] : []));
   if (same) return { ref: live[0]!.data.ref, couponDeadlineAt };
-  if (page.items.length) {
-    // Fence each outgoing ref via KV CAS before deleteMany so a concurrent holds/pin cannot pin a row we delete
-    // without adding per-row storage calls against the 6-code checkout budget.
+  if (items.length) {
+    // Fence each outgoing ref via one optimistic CAS on `guesses` before deleteMany so a concurrent holds/pin
+    // cannot pin a row we delete, and the marker ages out automatically via the 15-minute sweep.
+    const guesses = db(ctx).guesses;
     const nowIso = new Date(now).toISOString();
-    const oldRefs = [...new Set(page.items.map(item => item.data.ref))];
+    const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
+    const oldRefs = [...new Set(items.map(item => item.data.ref))];
     for (const oldRef of oldRefs) {
       const refKey = await holdRefMarkerKey(oldRef);
-      const record = await ctx.kv.getVersioned<unknown>(refKey);
-      const marker = isHoldMarker(record?.value) ? record.value : null;
-      if (marker?.state === "pinned") holdPinnedError();
-      if (!marker) {
-        const fenced = await ctx.kv.compareAndSet(refKey, record?.revision ?? null, {
-          state: "replaced", orderId: cart, at: nowIso,
-        } satisfies HoldMarker);
-        if (!fenced.applied) {
-          const latest = await ctx.kv.get<unknown>(refKey);
-          const latestMarker = isHoldMarker(latest) ? latest : null;
-          if (latestMarker?.state === "pinned") holdPinnedError();
-        }
+      const fenced = await guesses.compareAndSet(refKey, null, markerRow({ state: "replaced", orderId: cart, at: nowIso }, markerUntil));
+      if (!fenced.applied) {
+        const existing = markerOf(await guesses.get(refKey));
+        if (existing?.state === "pinned") holdPinnedError();
       }
     }
-    await db(ctx).holds.deleteMany(page.items.map(item => item.id));
+    await db(ctx).holds.deleteMany(items.map(item => item.id));
   }
   // The ref names the coupons too, so the paid order is counted against them even after a rename.
   const ref = [newRef(), ...coupons].join(".");
@@ -494,6 +503,14 @@ async function hold(ctx: PluginContext, cart: string, coupons: string[], email: 
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
   const holds = db(ctx).holds;
   const page = await holds.query({ where: { cart }, limit: 20 });
+  const now = Date.now();
+  const unpinnedLive = page.items.filter(item => !item.data.pinned && Date.parse(item.data.until) > now);
+  if (unpinnedLive.length) {
+    // Persist outgoing legacy deadlines before deleting their rows so a later reclaim cannot extend the epoch.
+    const seedDeadlines = new Map<string, number>();
+    for (const item of unpinnedLive) seedDeadlines.set(item.data.coupon, Math.floor(Date.parse(item.data.until) / 1000));
+    await ensureLineage(ctx, cart, [...new Set(unpinnedLive.map(item => item.data.coupon))], now, seedDeadlines);
+  }
   let released = 0;
   for (const { id, data } of page.items) {
     if (data.pinned) continue;
@@ -579,9 +596,10 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
   const expectedCoupons = expectedRefCoupons(holdRef);
   const expectedSet = new Set(expectedCoupons);
   const now = Date.now(), nowIso = new Date(now).toISOString();
+  const guesses = db(ctx).guesses;
   const refKey = await holdRefMarkerKey(holdRef);
-  const markerRecord = await ctx.kv.getVersioned<unknown>(refKey);
-  const marker = isHoldMarker(markerRecord?.value) ? markerRecord.value : null;
+  const markerRecord = await guesses.getVersioned(refKey);
+  const marker = markerOf(markerRecord?.value);
   if (marker?.state === "released" || marker?.state === "settled" || marker?.state === "replaced") {
     throw new PluginRouteError("HOLD_PIN_FAILED", "This hold has already ended.", 409);
   }
@@ -642,12 +660,12 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
   // Acquire the hold marker by CAS before pinning rows so concurrent release/settlement wins cleanly.
   let markerRev = markerRecord?.revision ?? null;
   if (marker?.state !== "pinned") {
-    const claimed = await ctx.kv.compareAndSet(refKey, markerRev, {
+    const claimed = await guesses.compareAndSet(refKey, markerRev, markerRow({
       state: "pinned", orderId, attemptId, operationKey, at: nowIso,
-    } satisfies HoldMarker);
+    }, PINNED_UNTIL));
     if (!claimed.applied) {
-      const latest = await ctx.kv.getVersioned<unknown>(refKey);
-      const latestMarker = isHoldMarker(latest?.value) ? latest.value : null;
+      const latest = await guesses.getVersioned(refKey);
+      const latestMarker = markerOf(latest?.value);
       if (latestMarker?.state === "pinned" && latestMarker.orderId === orderId && latestMarker.attemptId === attemptId && latestMarker.operationKey === operationKey) {
         markerRev = latest?.revision ?? null;
       } else {
@@ -696,10 +714,10 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
       }
     }
     if (marker?.state !== "pinned") {
-      const currentMarker = await ctx.kv.getVersioned<unknown>(refKey);
-      const value = isHoldMarker(currentMarker?.value) ? currentMarker.value : null;
+      const currentMarker = await guesses.getVersioned(refKey);
+      const value = markerOf(currentMarker?.value);
       if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
-        await ctx.kv.compareAndDelete(refKey, currentMarker.revision);
+        await guesses.compareAndDelete(refKey, currentMarker.revision);
       }
     }
     throw error;
@@ -710,8 +728,8 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
 
 /**
  * `POST holds/release`: idempotently releases a pinned (or unpinned) hold by exact `holdRef` and records
- * a completion marker so delayed retries of `holds/pin` cannot resurrect it. Does not reset the 60-minute
- * lineage deadline for the cart epoch.
+ * a bounded completion marker in `guesses` so delayed retries of `holds/pin` cannot resurrect it while the
+ * 15-minute sweep cleans up finished markers. Does not reset the 60-minute lineage deadline for the cart epoch.
  */
 export async function releaseHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
   ok: true;
@@ -721,12 +739,13 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
   settled?: boolean;
 }> {
   const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
-  const nowIso = new Date().toISOString();
-  const opKey = await holdOpMarkerKey(operationKey, holdRef);
+  const now = Date.now(), nowIso = new Date(now).toISOString();
+  const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
+  const guesses = db(ctx).guesses;
   const refKey = await holdRefMarkerKey(holdRef);
 
-  const refRecord = await ctx.kv.getVersioned<unknown>(refKey);
-  const refMarker = isHoldMarker(refRecord?.value) ? refRecord.value : null;
+  const refRecord = await guesses.getVersioned(refKey);
+  const refMarker = markerOf(refRecord?.value);
   if (refMarker?.state === "settled") {
     return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
   }
@@ -736,7 +755,6 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
     }
     // Resume deleting any hold rows left behind if an earlier release/replace failed after persisting the marker.
     const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
-    await ctx.kv.set(opKey, { ...refMarker, state: "released", orderId, attemptId, operationKey });
     return { ok: true, holdRef, released, alreadyReleased: released === 0 };
   }
 
@@ -753,10 +771,9 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
 
   // Persist the completion marker before deleting rows so a concurrent delayed pin cannot resurrect this hold.
   const marker: HoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
-  const marked = await ctx.kv.compareAndSet(refKey, refRecord?.revision ?? null, marker);
+  const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, markerRow(marker, markerUntil));
   if (!marked.applied) {
-    const latest = await ctx.kv.get<unknown>(refKey);
-    const latestMarker = isHoldMarker(latest) ? latest : null;
+    const latestMarker = markerOf(await guesses.get(refKey));
     if (latestMarker?.state === "settled") {
       return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
     }
@@ -765,14 +782,12 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
         throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
       }
       const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
-      await ctx.kv.set(opKey, { ...latestMarker, state: "released", orderId, attemptId, operationKey });
       return { ok: true, holdRef, released, alreadyReleased: released === 0 };
     }
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409);
   }
 
   const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
-  await ctx.kv.set(opKey, marker);
   return { ok: true, holdRef, released, alreadyReleased: false };
 }
 

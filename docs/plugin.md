@@ -132,6 +132,16 @@ After the epoch expires, a fresh claim competes normally with no priority or
 extra cooldown. Pinning preserves an unresolved liability and never extends
 re-grant eligibility.
 
+Lineage entries and hold markers live in the existing swept `guesses`
+collection with bounded `until` timestamps (expired epochs and finished
+`released`/`settled`/`replaced` markers age out through the 15-minute `sweep`
+cron, while `pinned` markers stay until release or `order.paid` settlement),
+preserving bounded temporary history with zero new storage collections or KV
+growth. Reusing the cart's hold query, skipping redundant per-email hold counts
+when no other cart holds a code, and using one optimistic CAS marker on hold
+replacement keep a full six-code replacement within the combined 50-call
+storage and KV budget.
+
 ## The rules
 
 - **Discount:** percent off; dollars off the order, spread over the lines it
