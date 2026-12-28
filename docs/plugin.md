@@ -72,6 +72,14 @@ are not English, so checkout cannot store it on the order). `needs_email` comes
 only with `hold`: a one-use-per-shopper code is held only with the order's
 email. Without `hold`, it is shown as applying.
 
+If two checkouts try to hold the same limited code at once, one may need to
+retry even when uses remain. For a per-shopper limit alone, only checkouts
+with the same order email compete. A check in progress is not a refusal: on
+`CONTENTION` (a route error in the sandbox), keep the codes and check again
+before starting payment. The short claim covers only the check and write,
+not the time spent paying. If the worker stops, the claim expires after a
+minute and the next check or the hold sweep clears it.
+
 When a money code ends up taking $0 — a product code that lost every line it
 could discount to another product code, an order code fully covered by the
 order codes before it, or a code whose lines are so small that its percent

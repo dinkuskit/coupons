@@ -4,8 +4,8 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, findCode, newRef, sha256, type Guess } from "./store.js";
-import { CODE_MAX, isCheckoutCode, keyOf, kindOf, type Coupon } from "./terms.js";
+import { db, emailKey, newRef, sha256, type Guess } from "./store.js";
+import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
 export const ADDON = "dinkus-coupons";
@@ -115,40 +115,67 @@ async function wrong(ctx: PluginContext, id: string, allowed: number, now: numbe
   return false;
 }
 
-/**
- * Whether another checkout's hold, or a paid order, has taken the coupon's last use, or this shopper's one use. A code
- * that is one use per shopper is held only with the order's email; without one, Apply may still show it.
- */
-async function taken(ctx: PluginContext, id: string, coupon: Coupon, cart: string, email: string | undefined, at: string, hold: boolean): Promise<Reason | null> {
+interface Entry { id: string; coupon: Coupon; at: number }
+interface Claim { id: string; revision: string }
+
+// Longer than the sandbox's default 30-second wall time, not the shopper's 60-minute payment window.
+const CLAIM_MS = 60_000;
+
+function contention(): never {
+  // An unavailable check, not a refused code: the store must keep the codes for retry.
+  throw new PluginRouteError("CONTENTION", "Check the codes again.", 409);
+}
+
+// A cart-specific hold alone cannot exclude another cart between counting and writing. Claim the
+// limited use while deciding Pay. Empty fields cannot match a coupon id, cart hash or payment ref.
+// A stopped worker leaves only a short-lived row for the existing hold sweep, not a permanent lock.
+async function claim(ctx: PluginContext, key: string, now: number): Promise<Claim> {
+  const holds = db(ctx).holds;
+  const id = `claim:${key}`;
+  const until = new Date(now + CLAIM_MS).toISOString();
+  const result = await holds.compareAndSet(id, null, { coupon: "", cart: "", ref: "", until });
+  if (result.applied) return { id, revision: result.revision };
+  // Clear an abandoned claim for the next try. Never spin or take another checkout's place.
+  const current = await holds.getVersioned(id);
+  if (current && Date.parse(current.value.until) <= now) await holds.compareAndDelete(id, current.revision);
+  contention();
+}
+
+/** Read active holds before paid uses: the courier saves a use before removing its hold. */
+async function checkLimits(ctx: PluginContext, entries: Entry[], cart: string, email: string | undefined, at: string, hold: boolean) {
   const { holds, uses } = db(ctx);
-  const ownActive = { coupon: id, cart, until: { gt: at } };
-  // A cart normally has at most one active hold per coupon. Read it once when both limits need it so a
-  // six-code checkout stays within the storage budget. Keep the exact counts if there is more than one row.
-  const ownPage = coupon.limit !== undefined && coupon.oncePerShopper && email
-    ? holds.query({ where: ownActive, limit: 1 }) : undefined;
-  const ownCount = async (forEmail?: string) => {
-    const page = ownPage && await ownPage;
-    if (page && !page.hasMore) return forEmail ? page.items.filter(item => item.data.email === forEmail).length : page.items.length;
-    return holds.count(forEmail ? { ...ownActive, email: forEmail } : ownActive);
+  const counts = await Promise.all(entries.map(async entry => {
+    const { id, coupon } = entry;
+    const active = { coupon: id, until: { gt: at } };
+    const total = coupon.limit !== undefined ? await holds.count(active) : 0;
+    const shopper = coupon.oncePerShopper && email ? await holds.count({ ...active, email }) : 0;
+    return { entry, total, shopper };
+  }));
+  // Share one read of this cart across all six codes, retaining exact counts for older duplicate rows.
+  const own = counts.some(c => c.total || c.shopper) ? await holds.query({ where: { cart }, limit: 20 }) : null;
+  const mine = async (id: string, forEmail?: string) => {
+    if (own?.hasMore) return holds.count({ coupon: id, cart, until: { gt: at }, ...(forEmail ? { email: forEmail } : {}) });
+    return own?.items.filter(({ data }) => data.coupon === id && data.until > at && (!forEmail || data.email === forEmail)).length ?? 0;
   };
-  if (coupon.limit !== undefined) {
-    const [used, held, mine] = await Promise.all([
-      uses.count({ coupon: id, test: false }),
-      holds.count({ coupon: id, until: { gt: at } }),
-      ownCount(),
-    ]);
-    if (used + held - mine >= coupon.limit) return "used_up";
+  const taken = new Map<number, Reason | null>();
+  for (const { entry: { id, coupon, at: index }, total, shopper } of counts) {
+    if (coupon.limit !== undefined) {
+      const held = Math.max(0, total - await mine(id));
+      if (held + await uses.count({ coupon: id, test: false }) >= coupon.limit) {
+        taken.set(index, "used_up");
+        continue;
+      }
+    }
+    if (coupon.oncePerShopper && email) {
+      const held = Math.max(0, shopper - await mine(id, email));
+      if (held + await uses.count({ coupon: id, email, test: false }) > 0) {
+        taken.set(index, "used_by_you");
+        continue;
+      }
+    }
+    taken.set(index, coupon.oncePerShopper && hold && !email ? "needs_email" : null);
   }
-  if (coupon.oncePerShopper && hold && !email) return "needs_email";
-  if (coupon.oncePerShopper && email) {
-    const [used, held, mine] = await Promise.all([
-      uses.count({ coupon: id, email, test: false }),
-      holds.count({ coupon: id, email, until: { gt: at } }),
-      ownCount(email),
-    ]);
-    if (used + held - mine > 0) return "used_by_you";
-  }
-  return null;
+  return taken;
 }
 
 /**
@@ -161,7 +188,18 @@ async function taken(ctx: PluginContext, id: string, coupon: Coupon, cart: strin
  * `reason: "displaced"` and a message. A refused checkout still gets the per-code results, but no answer.
  */
 export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null }> {
-  const input = ask(storeOnly(route));
+  const claims: Claim[] = [];
+  let result;
+  try {
+    result = await check(ctx, ask(storeOnly(route)), claims);
+  } finally {
+    const released = await Promise.all(claims.map(c => db(ctx).holds.compareAndDelete(c.id, c.revision)));
+    if (result?.answer && released.some(r => !r.applied)) contention();
+  }
+  return result;
+}
+
+async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
   const now = Date.now(), at = new Date(now).toISOString();
   const cart = await sha256(`cart:${input.cart}`);
   const email = input.email ? await emailKey(input.email) : undefined;
@@ -169,24 +207,24 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   let waiting = blocked(await db(ctx).guesses.get(cartGuess), now) || (connectionGuess ? blocked(await db(ctx).guesses.get(connectionGuess), now) : false);
 
   const results: (CodeResult | null)[] = [];
-  let pool: { id: string; coupon: Coupon; at: number }[] = [];
-  const typed = new Set<string>();
-  for (const code of input.codes) {
-    // The same code typed twice is one code.
-    if (typed.has(keyOf(code))) continue;
-    typed.add(keyOf(code));
+  let pool: Entry[] = [];
+  // One indexed lookup instead of six leaves room for the conditional writes and cleanup on Pay.
+  const typed = new Map<string, string>();
+  for (const code of input.codes) if (!typed.has(keyOf(code))) typed.set(keyOf(code), code);
+  const matches = waiting || !typed.size ? [] : (await db(ctx).coupons.query({ where: { key: { in: [...typed.keys()] } }, limit: typed.size })).items;
+  for (const [key, code] of typed) {
     const refuse = (reason: Reason, coupon?: Coupon) => results.push({ code, ok: false, reason, message: MESSAGES[reason](coupon) });
     if (waiting) { refuse("try_later"); continue; }
-    const found = await findCode(ctx, code);
+    const found = matches.find(item => item.data?.key === key);
     // A turned-off code answers exactly like a code that does not exist, and counts as a wrong guess.
-    if (!found || !found.coupon.on) {
+    if (!found || !isCoupon(found.data) || !found.data.on) {
       const cartDone = await wrong(ctx, cartGuess, CART_TRIES, now);
       const connectionDone = connectionGuess ? await wrong(ctx, connectionGuess, CONNECTION_TRIES, now) : false;
       waiting = cartDone || connectionDone;
       refuse("not_found");
       continue;
     }
-    const { id, coupon } = found;
+    const { id, data: coupon } = found;
     if (!isCheckoutCode(coupon.code)) { refuse("unsupported"); continue; }
     if (Date.parse(coupon.starts) > now) { refuse("not_started"); continue; }
     if (coupon.ends && Date.parse(coupon.ends) <= now) { refuse("expired"); continue; }
@@ -201,7 +239,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   // to $0 neither blocks checkout with its own limit nor takes a combining slot from a later code.
   // Removing a refused code can revive a displaced one, and when a provisional blocker is later removed,
   // earlier combining refusals that fit the settled effective set are reconsidered until stable.
-  // Taken is asked once per coupon: holds and uses do not change while one answer is worked out.
+  // Keep each claim through the final hold write, including when stacking needs another pricing pass.
   const takenOnce = new Map<number, Reason | null>();
   const fitsWith = (accepted: typeof pool, entry: (typeof pool)[number]) => {
     const kind = kindOf(entry.coupon);
@@ -221,9 +259,18 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
   let priced = price(pool.map(entry => entry.coupon), input.lines);
   for (;;) {
     const effective = pool.filter((_entry, index) => !priced.displaced[index] && !priced.empty[index]);
+    const fresh = effective.filter(entry => !takenOnce.has(entry.at));
+    if (input.hold && !results.some(result => result && !result.ok)) {
+      // Acquisition order must not depend on the order shoppers entered their codes.
+      for (const { id, coupon } of fresh.sort((a, b) => a.id.localeCompare(b.id))) {
+        if (coupon.limit !== undefined) claims.push(await claim(ctx, id, now));
+        else if (coupon.oncePerShopper && email) claims.push(await claim(ctx, `${id}:${email}`, now));
+      }
+    }
+    const checked = await checkLimits(ctx, fresh, cart, email, at, input.hold);
+    for (const [index, reason] of checked) takenOnce.set(index, reason);
     const takenRefused = new Set<number>();
     for (const entry of effective) {
-      if (!takenOnce.has(entry.at)) takenOnce.set(entry.at, await taken(ctx, entry.id, entry.coupon, cart, email, at, input.hold));
       const gone = takenOnce.get(entry.at) ?? null;
       if (gone) {
         takenRefused.add(entry.at);
@@ -299,6 +346,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     ...(kept.some(entry => entry.coupon.freeShipping) ? { ship: "free" as const } : {}),
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
+  if (claims.length && Date.now() >= now + CLAIM_MS) contention();
   if (input.hold) answer.ref = await hold(ctx, cart, kept.map(entry => entry.id), email, now);
   return { codes, answer };
 }
