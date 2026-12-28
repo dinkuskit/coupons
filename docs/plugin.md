@@ -98,7 +98,49 @@ money on another stays applied.
 ## `POST checkout/release`
 
 `{ cart }`, store code only. The payment page closed without a payment, so the
-cart's held uses go back. Holds lapse on their own after 60 minutes.
+cart's unpinned held uses go back. Unpinned holds lapse on their own after at
+most 60 minutes. Pinned holds are kept until explicit `holds/release` or
+`order.paid` settlement.
+
+## `POST holds/pin` and `POST holds/release`
+
+Private (`plugins:manage`, store code only). Both take
+`{ orderId, attemptId, operationKey, holdRef }` (each 1 to 200 characters):
+
+- `POST holds/pin` pins every coupon encoded in the exact live hold reference
+  before payment issuance so limit checks, counts, and the 15-minute sweep keep
+  the liability counted even past the normal 60-minute hold expiry. It is
+  idempotent for the same `(orderId, attemptId, operationKey)` and returns
+  `{ ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned }`. A
+  missing, partial, expired, mismatched, already-released, or already-settled
+  hold is refused with `HOLD_PIN_FAILED`.
+- `POST holds/release` writes a completion marker before deleting the hold rows
+  matching `holdRef` (verifying `orderId` and `attemptId` for pinned holds),
+  and returns `{ ok: true, holdRef, released, alreadyReleased }`. Delayed
+  `holds/pin` retries fail closed after release or `order.paid` settlement, and
+  repeated `holds/release` calls finish deleting any leftover rows before
+  reporting no work remaining.
+
+## Fixed 60-minute lineage deadline
+
+Each cart's first held claim for a coupon starts a fixed 60-minute epoch keyed
+by hashed cart and coupon id. Releases and reclaims inside that epoch reuse the
+original `couponDeadlineAt` (Unix seconds, returned at the top level of
+`checkout/answer` and `holds/pin`) so callers can refuse checkouts whose
+remaining coupon window does not cover the payment and reconciliation window.
+After the epoch expires, a fresh claim competes normally with no priority or
+extra cooldown. Pinning preserves an unresolved liability and never extends
+re-grant eligibility.
+
+Lineage entries and hold markers live in the existing swept `guesses`
+collection with bounded `until` timestamps (expired epochs and finished
+`released`/`settled`/`replaced` markers age out through the 15-minute `sweep`
+cron, while `pinned` markers stay until release or `order.paid` settlement),
+preserving bounded temporary history with zero new storage collections or KV
+growth. Reusing the cart's hold query, skipping redundant per-email hold counts
+when no other cart holds a code, and using one optimistic CAS marker on hold
+replacement keep a full six-code replacement within the combined 50-call
+storage and KV budget.
 
 ## The rules
 

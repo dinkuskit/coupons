@@ -1,5 +1,5 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
-import { ADDON, PluginRouteError } from "./checkout.js";
+import { ADDON, markHoldSettled, PluginRouteError } from "./checkout.js";
 import { db, emailKey, findCode, readCoupon, sha256 } from "./store.js";
 import { keyOf } from "./terms.js";
 
@@ -135,10 +135,17 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   if (use.ref) {
     const holds = db(ctx).holds;
     const page = await holds.query({ where: { ref: use.ref }, limit: 20 });
+    let markedSettled = false;
     for (const { id } of page.items) {
       // A newer checkout can reuse this cart/coupon key after the old hold expires.
       const current = await holds.getVersioned(id);
-      if (current?.value.ref === use.ref) await holds.compareAndDelete(id, current.revision);
+      if (current?.value.ref === use.ref) {
+        if (current.value.pinned && !markedSettled) {
+          await markHoldSettled(ctx, use.ref, use.order, at);
+          markedSettled = true;
+        }
+        await holds.compareAndDelete(id, current.revision);
+      }
     }
   }
 }

@@ -30,18 +30,19 @@ async function setup(limit = "1") {
 
 function measured(ctx, budget) {
   const calls = [];
+  const wrap = (name, obj) => new Proxy(obj, { get(target, method) {
+    const fn = target[method];
+    if (typeof fn !== "function") return fn;
+    return (...args) => {
+      calls.push(`${name}.${method}`);
+      if (calls.length > budget) throw new Error(`Exceeded ${budget} checkout storage+kv calls at ${name}.${method}`);
+      return fn.apply(target, args);
+    };
+  } });
   return { calls, ctx: {
-    ...ctx, storage: Object.fromEntries(Object.entries(ctx.storage).map(([name, collection]) => [name,
-      new Proxy(collection, { get(target, method) {
-        const fn = target[method];
-        if (typeof fn !== "function") return fn;
-        return (...args) => {
-          calls.push(`${name}.${method}`);
-          if (calls.length > budget) throw new Error(`Exceeded ${budget} checkout storage calls at ${name}.${method}`);
-          return fn.apply(target, args);
-        };
-      } }),
-    ])),
+    ...ctx,
+    kv: wrap("kv", ctx.kv),
+    storage: Object.fromEntries(Object.entries(ctx.storage).map(([name, collection]) => [name, wrap(name, collection)])),
   } };
 }
 

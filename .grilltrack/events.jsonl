@@ -178,3 +178,5 @@
 {"action": "decision_superseded", "at": "2026-11-24T15:45:26+00:00", "data": {"affected": [], "decision_id": "agreed-v1-deferrals", "replacement_id": "coupons-v1-settings-20261124"}, "event_id": "42e76fc9-823a-4d0d-8d43-b038a40154a7"}
 {"action": "decision_superseded", "at": "2026-11-24T15:45:26+00:00", "data": {"affected": [], "decision_id": "agreed-v1-redemption", "replacement_id": "coupons-hold-20261124"}, "event_id": "deed9866-2539-44b4-b792-99534540e9e0"}
 {"action": "shared_understanding_confirmed", "at": "2026-11-24T15:45:26+00:00", "data": {"summary": "The owner approved building the coupons plugin rework on 24 Nov 2026: all 8 decisions, plus Shopify's three combines-with boxes. The plugin's contract is docs/plugin.md."}, "event_id": "48e69a12-8b7f-44dd-a23d-6e6d0dc5459f"}
+{"action": "decision_proposed", "at": "2026-12-28T13:24:01+00:00", "data": {"decision_id": "coupons-pinned-holds-lineage-20261228"}, "event_id": "62b70f01-83e8-4bdc-94ca-2eabb273e24e"}
+{"action": "decision_locked", "at": "2026-12-28T13:24:01+00:00", "data": {"decision_id": "coupons-pinned-holds-lineage-20261228"}, "event_id": "208736b5-e6ef-458e-a639-357c993b7fc4"}
