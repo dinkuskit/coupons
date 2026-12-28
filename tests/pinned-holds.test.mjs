@@ -330,3 +330,93 @@ test("pre-upgrade hold without lineage KV seeds its persisted expiry instead of 
     );
   });
 });
+
+test("direct holds/pin on a pre-upgrade hold persists lineage so release/reclaim keeps the original deadline", async () => {
+  const legacyUntil = "2026-12-28T13:00:00.000Z";
+  const expectedDeadline = Math.floor(Date.parse(legacyUntil) / 1000);
+  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
+    const ctx = store();
+    const coupon = await save(ctx, { code: "DIRLEG", limit: "1" });
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cart:cart-1"));
+    const cartHash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+    const holdRef = `h_bbbbbbbbbbbbbbbbbbbb.${coupon.id}`;
+    await ctx.storage.holds.put(`${cartHash}:${coupon.id}`, {
+      coupon: coupon.id, cart: cartHash, ref: holdRef, until: legacyUntil,
+    });
+
+    // Pin directly without calling checkout/answer first.
+    const pinned = await pin(ctx, { orderId: "order:dir", attemptId: "att_dir", operationKey: "op_dir_pin", holdRef });
+    assert.equal(pinned.couponDeadlineAt, expectedDeadline);
+
+    setNow(Date.parse("2026-12-28T12:52:00.000Z"));
+    await releaseHold(ctx, { orderId: "order:dir", attemptId: "att_dir", operationKey: "op_dir_rel", holdRef });
+
+    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
+    const reclaimed = await ask(ctx, { codes: ["DIRLEG"], hold: true });
+    assert.equal(reclaimed.couponDeadlineAt, expectedDeadline);
+    const [row] = ctx.storage.holds.rows.values();
+    assert.equal(Date.parse(row.data.until), expectedDeadline * 1000);
+  });
+});
+
+test("checkout/release preserves a hold pinned after its query snapshot, and holds/release retries past a lost conditional delete", async () => {
+  const ctx = store();
+  await save(ctx, { code: "RACEPIN", limit: "1" });
+  const held = await ask(ctx, { codes: ["RACEPIN"], hold: true });
+  const holdRef = held.answer.ref;
+
+  // Simulate holds/pin winning right after checkout/release snapshots the unpinned row.
+  const realQuery = ctx.storage.holds.query;
+  let injected = false;
+  ctx.storage.holds.query = async (...args) => {
+    const res = await realQuery(...args);
+    if (!injected) {
+      injected = true;
+      await pin(ctx, { orderId: "order:race", attemptId: "att_race", operationKey: "op_race_pin", holdRef });
+    }
+    return res;
+  };
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 0 });
+  ctx.storage.holds.query = realQuery;
+  assert.equal(ctx.storage.holds.rows.size, 1);
+
+  // Simulate a concurrent revision change causing the first compareAndDelete in holds/release to return applied:false.
+  const realDel = ctx.storage.holds.compareAndDelete;
+  let bumped = false;
+  ctx.storage.holds.compareAndDelete = async (id, rev) => {
+    if (!bumped) {
+      bumped = true;
+      const cur = await ctx.storage.holds.getVersioned(id);
+      await ctx.storage.holds.compareAndSet(id, cur.revision, { ...cur.value });
+      return { applied: false };
+    }
+    return realDel(id, rev);
+  };
+  const released = await releaseHold(ctx, { orderId: "order:race", attemptId: "att_race", operationKey: "op_race_rel", holdRef });
+  ctx.storage.holds.compareAndDelete = realDel;
+  assert.deepEqual(released, { ok: true, holdRef, released: 1, alreadyReleased: false });
+  assert.equal(ctx.storage.holds.rows.size, 0);
+});
+
+test("checkout/answer replacement preserves a hold pinned after its query snapshot", async () => {
+  const ctx = store();
+  await save(ctx, { code: "SWAP1", limit: "1" });
+  await save(ctx, { code: "SWAP2", limit: "1" });
+  const held = await ask(ctx, { codes: ["SWAP1"], hold: true });
+  const holdRef = held.answer.ref;
+
+  const realQuery = ctx.storage.holds.query;
+  let injected = false;
+  ctx.storage.holds.query = async (...args) => {
+    const res = await realQuery(...args);
+    if (!injected && args[0]?.where?.cart) {
+      injected = true;
+      await pin(ctx, { orderId: "order:swap", attemptId: "att_swap", operationKey: "op_swap_pin", holdRef });
+    }
+    return res;
+  };
+  await assert.rejects(ask(ctx, { codes: ["SWAP2"], hold: true }), /HOLD_PINNED/);
+  ctx.storage.holds.query = realQuery;
+  assert.equal([...ctx.storage.holds.rows.values()].some(row => row.data.ref === holdRef && row.data.pinned), true);
+  assert.equal(ctx.storage.holds.rows.size, 1);
+});

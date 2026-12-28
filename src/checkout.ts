@@ -192,7 +192,7 @@ const holdRefMarkerKey = async (holdRef: string) => `hold:ref:${await sha256(hol
 const holdOpMarkerKey = async (operationKey: string, holdRef: string) => `hold:op:${await sha256(`${operationKey}\0${holdRef}`)}`;
 
 export interface HoldMarker {
-  state: "pinned" | "released" | "settled";
+  state: "pinned" | "released" | "settled" | "replaced";
   orderId: string;
   attemptId?: string;
   operationKey?: string;
@@ -206,7 +206,7 @@ export async function markHoldSettled(ctx: PluginContext, holdRef: string, order
 }
 
 const isHoldMarker = (value: unknown): value is HoldMarker =>
-  record(value) && (value.state === "pinned" || value.state === "released" || value.state === "settled") && typeof value.orderId === "string";
+  record(value) && (value.state === "pinned" || value.state === "released" || value.state === "settled" || value.state === "replaced") && typeof value.orderId === "string";
 
 interface LineageRecord { coupons: Record<string, number> }
 
@@ -456,7 +456,29 @@ async function hold(ctx: PluginContext, cart: string, coupons: string[], email: 
   const deadlines = await ensureLineage(ctx, cart, coupons, now, seedDeadlines);
   const couponDeadlineAt = earliestDeadline(deadlines.values());
   if (same) return { ref: live[0]!.data.ref, couponDeadlineAt };
-  if (page.items.length) await db(ctx).holds.deleteMany(page.items.map(item => item.id));
+  if (page.items.length) {
+    // Fence each outgoing ref via KV CAS before deleteMany so a concurrent holds/pin cannot pin a row we delete
+    // without adding per-row storage calls against the 6-code checkout budget.
+    const nowIso = new Date(now).toISOString();
+    const oldRefs = [...new Set(page.items.map(item => item.data.ref))];
+    for (const oldRef of oldRefs) {
+      const refKey = await holdRefMarkerKey(oldRef);
+      const record = await ctx.kv.getVersioned<unknown>(refKey);
+      const marker = isHoldMarker(record?.value) ? record.value : null;
+      if (marker?.state === "pinned") holdPinnedError();
+      if (!marker) {
+        const fenced = await ctx.kv.compareAndSet(refKey, record?.revision ?? null, {
+          state: "replaced", orderId: cart, at: nowIso,
+        } satisfies HoldMarker);
+        if (!fenced.applied) {
+          const latest = await ctx.kv.get<unknown>(refKey);
+          const latestMarker = isHoldMarker(latest) ? latest : null;
+          if (latestMarker?.state === "pinned") holdPinnedError();
+        }
+      }
+    }
+    await db(ctx).holds.deleteMany(page.items.map(item => item.id));
+  }
   // The ref names the coupons too, so the paid order is counted against them even after a rename.
   const ref = [newRef(), ...coupons].join(".");
   const defaultUntil = now + HOLD_MS;
@@ -470,9 +492,17 @@ async function hold(ctx: PluginContext, cart: string, coupons: string[], email: 
 }
 
 async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
-  const page = await db(ctx).holds.query({ where: { cart }, limit: 20 });
-  const unpinned = page.items.filter(item => !item.data.pinned).map(item => item.id);
-  return unpinned.length ? db(ctx).holds.deleteMany(unpinned) : 0;
+  const holds = db(ctx).holds;
+  const page = await holds.query({ where: { cart }, limit: 20 });
+  let released = 0;
+  for (const { id, data } of page.items) {
+    if (data.pinned) continue;
+    // Re-read and delete conditionally so a concurrent holds/pin that wins is preserved.
+    const current = await holds.getVersioned(id);
+    if (!current || current.value.pinned) continue;
+    if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+  }
+  return released;
 }
 
 /** `POST checkout/release`: the payment page closed without a payment, so the cart's unpinned held uses go back. */
@@ -513,10 +543,23 @@ async function deleteHoldRows(ctx: PluginContext, holdRef: string, orderId: stri
   const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
   let released = 0;
   for (const { id } of page.items) {
-    const current = await holds.getVersioned(id);
-    if (current?.value.ref !== holdRef) continue;
-    if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) continue;
-    if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+    let settled = false;
+    for (let tries = 0; tries < 3; tries++) {
+      const current = await holds.getVersioned(id);
+      if (current?.value.ref !== holdRef) { settled = true; break; }
+      if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) {
+        settled = true;
+        break;
+      }
+      if ((await holds.compareAndDelete(id, current.revision)).applied) {
+        released++;
+        settled = true;
+        break;
+      }
+    }
+    if (!settled) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while releasing; retry cleanup.", 409);
+    }
   }
   return released;
 }
@@ -535,11 +578,11 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
   const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
   const expectedCoupons = expectedRefCoupons(holdRef);
   const expectedSet = new Set(expectedCoupons);
-  const now = Date.now(), nowIso = new Date(now).toISOString(), nowSec = Math.floor(now / 1000);
+  const now = Date.now(), nowIso = new Date(now).toISOString();
   const refKey = await holdRefMarkerKey(holdRef);
   const markerRecord = await ctx.kv.getVersioned<unknown>(refKey);
   const marker = isHoldMarker(markerRecord?.value) ? markerRecord.value : null;
-  if (marker?.state === "released" || marker?.state === "settled") {
+  if (marker?.state === "released" || marker?.state === "settled" || marker?.state === "replaced") {
     throw new PluginRouteError("HOLD_PIN_FAILED", "This hold has already ended.", 409);
   }
   if (marker?.state === "pinned" && (marker.orderId !== orderId || marker.attemptId !== attemptId || marker.operationKey !== operationKey)) {
@@ -566,10 +609,24 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
   }
 
   const cart = page.items[0]!.data.cart;
-  const lineage = liveLineage(await ctx.kv.get<unknown>(lineageKey(cart)), nowSec);
+  const seedDeadlines = new Map<string, number>();
+  for (const { data } of page.items) {
+    if (data.pinned?.deadlineAt !== undefined) {
+      seedDeadlines.set(data.coupon, data.pinned.deadlineAt);
+    } else {
+      const untilMs = Date.parse(data.until);
+      if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(data.coupon, Math.floor(untilMs / 1000));
+    }
+  }
+  const allAlreadyPinned = marker?.state === "pinned" && page.items.every(({ data }) => data.pinned !== undefined);
+  // Seed missing lineage KV when pinning a pre-upgrade hold directly so later release/reclaim cycles cannot extend it.
+  const lineage = allAlreadyPinned
+    ? new Map(page.items.map(({ data }) => [data.coupon, seedDeadlines.get(data.coupon)]).filter((entry): entry is [string, number] => entry[1] !== undefined))
+    : await ensureLineage(ctx, cart, page.items.map(({ data }) => data.coupon), now, seedDeadlines);
   const deadlineFor = (couponId: string, existing?: HoldPin, fallbackUntil?: string): number | undefined => {
     if (existing?.deadlineAt !== undefined) return existing.deadlineAt;
-    if (lineage[couponId] !== undefined) return lineage[couponId];
+    const fromLineage = lineage.get(couponId);
+    if (fromLineage !== undefined) return fromLineage;
     if (fallbackUntil && !Number.isNaN(Date.parse(fallbackUntil))) return Math.floor(Date.parse(fallbackUntil) / 1000);
     return undefined;
   };
@@ -578,7 +635,7 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
     .filter((value): value is number => value !== undefined);
   const couponDeadlineAt = earliestDeadline(deadlines) ?? null;
 
-  if (marker?.state === "pinned" && page.items.every(({ data }) => data.pinned !== undefined)) {
+  if (allAlreadyPinned) {
     return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: true };
   }
 
@@ -673,13 +730,13 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
   if (refMarker?.state === "settled") {
     return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
   }
-  if (refMarker?.state === "released") {
-    if (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId)) {
+  if (refMarker?.state === "released" || refMarker?.state === "replaced") {
+    if (refMarker.state === "released" && (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId))) {
       throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
     }
-    // Resume deleting any hold rows left behind if an earlier release failed after persisting the marker.
+    // Resume deleting any hold rows left behind if an earlier release/replace failed after persisting the marker.
     const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
-    await ctx.kv.set(opKey, { ...refMarker, operationKey });
+    await ctx.kv.set(opKey, { ...refMarker, state: "released", orderId, attemptId, operationKey });
     return { ok: true, holdRef, released, alreadyReleased: released === 0 };
   }
 
@@ -703,12 +760,12 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
     if (latestMarker?.state === "settled") {
       return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
     }
-    if (latestMarker?.state === "released") {
-      if (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId)) {
+    if (latestMarker?.state === "released" || latestMarker?.state === "replaced") {
+      if (latestMarker.state === "released" && (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId))) {
         throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
       }
       const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId);
-      await ctx.kv.set(opKey, { ...latestMarker, operationKey });
+      await ctx.kv.set(opKey, { ...latestMarker, state: "released", orderId, attemptId, operationKey });
       return { ok: true, holdRef, released, alreadyReleased: released === 0 };
     }
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409);
