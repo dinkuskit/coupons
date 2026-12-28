@@ -62,6 +62,21 @@ export async function listCoupons(ctx: PluginContext, cursor?: string, limit = 2
 
 export type Saved = { saved: { id: string; coupon: Coupon } } | { problem: "taken" | "changed" | "gone" };
 
+async function writeCoupon(ctx: PluginContext, id: string, revision: string | null, coupon: Coupon): Promise<Saved> {
+  try {
+    const result = await db(ctx).coupons.compareAndSet(id, revision, coupon);
+    return result.applied ? { saved: { id, coupon } } : { problem: "changed" };
+  } catch (error) {
+    // Another save can take the code after findCode. Unlike a stale revision, the unique key index
+    // throws. Only report a duplicate if a different coupon now owns the code.
+    if (/unique constraint/i.test(String(error))) {
+      const other = await findCode(ctx, coupon.code);
+      if (other && other.id !== id) return { problem: "taken" };
+    }
+    throw error;
+  }
+}
+
 /**
  * Creates a coupon, or changes one when `id` and the version the owner saw are given. An edit keeps the id and only
  * bumps the version; checkouts already started keep the terms they were priced with (coupons-audit-requirements-20261124).
@@ -73,13 +88,13 @@ export async function saveCoupon(ctx: PluginContext, terms: Terms, edit?: { id: 
   if (!edit) {
     const id = newId("c");
     const coupon: Coupon = { ...terms, version: 1, createdAt: now, updatedAt: now };
-    return (await db(ctx).coupons.compareAndSet(id, null, coupon)).applied ? { saved: { id, coupon } } : { problem: "changed" };
+    return writeCoupon(ctx, id, null, coupon);
   }
   const current = await db(ctx).coupons.getVersioned(edit.id);
   if (!current || !isCoupon(current.value)) return { problem: "gone" };
   if (current.value.version !== edit.version) return { problem: "changed" };
   const coupon: Coupon = { ...terms, version: edit.version + 1, createdAt: current.value.createdAt, updatedAt: now };
-  return (await db(ctx).coupons.compareAndSet(edit.id, current.revision, coupon)).applied ? { saved: { id: edit.id, coupon } } : { problem: "changed" };
+  return writeCoupon(ctx, edit.id, current.revision, coupon);
 }
 
 /** Turns a coupon on or off; a turned-off code answers shoppers exactly like a code that does not exist. */
