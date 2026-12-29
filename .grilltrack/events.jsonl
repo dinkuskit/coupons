@@ -182,3 +182,5 @@
 {"action": "decision_locked", "at": "2026-12-28T13:24:01+00:00", "data": {"decision_id": "coupons-pinned-holds-lineage-20261228"}, "event_id": "208736b5-e6ef-458e-a639-357c993b7fc4"}
 {"action": "decision_proposed", "at": "2026-12-29T10:21:52+00:00", "data": {"decision_id": "coupons-checkout-bridge-budget-20261229"}, "event_id": "1212940d-c96f-4d26-961b-a5f312f40299"}
 {"action": "decision_locked", "at": "2026-12-29T10:21:52+00:00", "data": {"decision_id": "coupons-checkout-bridge-budget-20261229"}, "event_id": "80d9b5da-284d-497c-8ab4-fec7a9f52eb6"}
+{"action": "decision_proposed", "at": "2026-12-29T11:05:14+00:00", "data": {"decision_id": "coupons-email-probe-rate-limit-20261229"}, "event_id": "6c07c193-a961-40f9-8cf6-367edab1c185"}
+{"action": "decision_locked", "at": "2026-12-29T11:05:15+00:00", "data": {"decision_id": "coupons-email-probe-rate-limit-20261229"}, "event_id": "f06c20a8-957c-4b1e-88e2-8f6a50e6b679"}

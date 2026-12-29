@@ -223,8 +223,14 @@ single-overflow replacement always fits.
   not waive shipping returns `ok: true` with `off: "0"` (and `reason:
   "displaced"` when other codes left it nothing; see above), does not hold or
   use up a limited code, and does not take a combining slot.
-- **Guessing:** after 10 wrong codes on one cart, or 50 from one connection,
-  that cart or connection waits an hour before another code is checked.
+- **Guessing & email probing:** after 10 wrong codes on one cart, or 50 from
+  one connection, that cart or connection waits an hour before another code is
+  checked. Likewise, after 5 distinct `used_by_you` email probes on one cart, or
+  25 across carts from one connection, that cart or connection waits an hour
+  (`try_later`); retries with an email already checked on the same cart are not
+  counted again. Guess and probe counter updates fail closed with `CONTENTION`
+  (or `CHECKOUT_BUDGET_EXCEEDED` on bridge-budget exhaustion) rather than
+  allowing unthrottled checks.
 - **Edits:** an edit keeps the coupon's id and bumps its version. Checkouts
   already started keep the terms they were priced with, because Commerce froze
   them.

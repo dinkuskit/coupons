@@ -3114,6 +3114,50 @@
       "superseded_by": null,
       "updated_at": "2026-12-29T10:21:52+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "Fail closed with HTTP 409 CONTENTION (or CHECKOUT_BUDGET_EXCEEDED on bridge-budget exhaustion) whenever guess or email-probe CAS accounting cannot commit within 4 retries, and throttle distinct used_by_you email probes in the existing guesses collection at 5 per cart and 25 per connection for one hour while exempting already-seen email retries on the same cart.",
+      "context_ref": "file:docs/plugin.md",
+      "created_at": "2026-12-29T11:05:14+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "coupons-guessing-20261124",
+        "coupons-checkout-bridge-budget-20261229"
+      ],
+      "domain": "coupons-plugin-rework",
+      "history": [
+        {
+          "at": "2026-12-29T11:05:15+00:00",
+          "choice": "Fail closed with HTTP 409 CONTENTION (or CHECKOUT_BUDGET_EXCEEDED on bridge-budget exhaustion) whenever guess or email-probe CAS accounting cannot commit within 4 retries, and throttle distinct used_by_you email probes in the existing guesses collection at 5 per cart and 25 per connection for one hour while exempting already-seen email retries on the same cart.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "coupons-email-probe-rate-limit-20261229",
+      "implementation_ref": null,
+      "question": "How should checkout/answer fail closed on guess-limiter CAS conflicts and throttle oncePerShopper email probing?",
+      "rationale": "Prevents concurrent CAS exhaustion from failing open on code-guessing limits and prevents unthrottled shopper purchase-history enumeration via oncePerShopper coupons while preserving normal shopper retries and staying inside EmDash's 30-call bridge budget.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-12-29T11:05:15+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -3127,5 +3171,5 @@
   "status": "active",
   "title": "Coupons v1 boundary",
   "track_id": "gt-20260930183102-25d567",
-  "updated_at": "2026-12-29T10:21:52+00:00"
+  "updated_at": "2026-12-29T11:05:15+00:00"
 }

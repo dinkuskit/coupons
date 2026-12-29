@@ -18,6 +18,9 @@ export const HOLD_MS = 60 * 60_000;
 /** 10 wrong codes on one cart, or 50 from one connection, then a one-hour wait (coupons-guessing-20261124). */
 export const CART_TRIES = 10;
 export const CONNECTION_TRIES = 50;
+/** Distinct `used_by_you` email probes before a one-hour wait (5 on one cart, 25 across carts from one connection). */
+export const CART_EMAIL_TRIES = 5;
+export const CONNECTION_EMAIL_TRIES = 25;
 const WAIT_MS = 60 * 60_000;
 
 export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "unsupported";
@@ -105,18 +108,80 @@ export interface AddonAnswer { from: string; ref?: string; codes: string[]; ship
 
 const blocked = (guess: Guess | null, now: number) => Boolean(guess?.blocked && Date.parse(guess.until) > now);
 
-/** Counts `delta` wrong codes in one atomic write; true when that reached or passed the limit. */
-async function wrong(ctx: PluginContext, id: string, allowed: number, delta: number, now: number): Promise<boolean> {
+function nextGuessState(live: Guess | null, now: number, patch: Partial<Guess>, reachBlock: boolean): Guess {
+  const isBlocked = Boolean(live?.blocked) || reachBlock;
+  const until = live?.blocked
+    ? live.until
+    : isBlocked
+      ? new Date(now + WAIT_MS).toISOString()
+      : (live?.until ?? new Date(now + WAIT_MS).toISOString());
+  return {
+    wrong: live?.wrong ?? 0,
+    ...(live?.emailProbes !== undefined ? { emailProbes: live.emailProbes } : {}),
+    ...(live?.emails !== undefined ? { emails: live.emails } : {}),
+    ...patch,
+    until,
+    blocked: isBlocked,
+  };
+}
+
+async function updateGuess<T>(
+  ctx: PluginContext,
+  id: string,
+  now: number,
+  mutate: (live: Guess | null) => { write: false; result: T } | { write: true; next: Guess; result: T },
+  initial?: { value: Guess; revision: string } | null,
+): Promise<T> {
   for (let tries = 0; tries < 4; tries++) {
-    const current = await db(ctx).guesses.getVersioned(id);
+    const current = tries === 0 && initial !== undefined ? initial : await db(ctx).guesses.getVersioned(id);
     const live = current && Date.parse(current.value.until) > now ? current.value : null;
-    const count = (live?.wrong ?? 0) + delta;
-    const next: Guess = count >= allowed
-      ? { wrong: count, until: new Date(now + WAIT_MS).toISOString(), blocked: true }
-      : { wrong: count, until: live?.until ?? new Date(now + WAIT_MS).toISOString(), blocked: false };
-    if ((await db(ctx).guesses.compareAndSet(id, current?.revision ?? null, next)).applied) return next.blocked;
+    const step = mutate(live);
+    if (!step.write) return step.result;
+    if ((await db(ctx).guesses.compareAndSet(id, current?.revision ?? null, step.next)).applied) return step.result;
   }
-  return false;
+  contention();
+}
+
+/** Counts `delta` wrong codes in one atomic write; true when that reached or passed the limit. */
+function wrong(ctx: PluginContext, id: string, allowed: number, delta: number, now: number): Promise<boolean> {
+  return updateGuess(ctx, id, now, live => {
+    const count = (live?.wrong ?? 0) + delta;
+    const next = nextGuessState(live, now, { wrong: count }, count >= allowed);
+    return { write: true, next, result: next.blocked };
+  });
+}
+
+/** Counts one distinct `used_by_you` email probe per cart and connection; true when blocked. */
+async function recordEmailProbe(
+  ctx: PluginContext,
+  cartGuess: string,
+  connectionGuess: string | null,
+  email: string,
+  now: number,
+  gate?: Gate,
+): Promise<boolean> {
+  if (gate) requireBudget(gate, connectionGuess ? 4 : 2);
+  let cartInitial: { value: Guess; revision: string } | null | undefined;
+  let connBlocked = false;
+  if (connectionGuess) {
+    cartInitial = await db(ctx).guesses.getVersioned(cartGuess);
+    const liveCart = cartInitial && Date.parse(cartInitial.value.until) > now ? cartInitial.value : null;
+    if (Array.isArray(liveCart?.emails) && liveCart.emails.includes(email)) return Boolean(liveCart.blocked);
+    connBlocked = await updateGuess(ctx, connectionGuess, now, live => {
+      const probes = (live?.emailProbes ?? 0) + 1;
+      const next = nextGuessState(live, now, { emailProbes: probes }, probes >= CONNECTION_EMAIL_TRIES);
+      return { write: true, next, result: next.blocked };
+    });
+  }
+  const cartBlocked = await updateGuess(ctx, cartGuess, now, live => {
+    const seen = Array.isArray(live?.emails) ? live.emails : [];
+    if (seen.includes(email)) return { write: false, result: Boolean(live?.blocked) };
+    const probes = (live?.emailProbes ?? 0) + 1;
+    const emails = seen.length < CART_EMAIL_TRIES ? [...seen, email] : seen;
+    const next = nextGuessState(live, now, { emailProbes: probes, emails }, probes >= CART_EMAIL_TRIES);
+    return { write: true, next, result: next.blocked };
+  }, cartInitial);
+  return cartBlocked || connBlocked;
 }
 
 interface Entry { id: string; coupon: Coupon; at: number }
@@ -485,8 +550,16 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     results.push(null);
   }
   if (cartDelta > 0) {
-    await wrong(ctx, cartGuess, CART_TRIES, cartDelta, now);
-    if (connectionGuess && connDelta > 0) await wrong(ctx, connectionGuess, CONNECTION_TRIES, connDelta, now);
+    const cartBlocked = await wrong(ctx, cartGuess, CART_TRIES, cartDelta, now);
+    const connBlocked = connectionGuess && connDelta > 0
+      ? await wrong(ctx, connectionGuess, CONNECTION_TRIES, connDelta, now)
+      : false;
+    if (cartBlocked || connBlocked) {
+      for (const entry of pool) {
+        results[entry.at] = { code: entry.coupon.code, ok: false, reason: "try_later", message: MESSAGES.try_later() };
+      }
+      pool = [];
+    }
   }
 
   // Limits and combining are settled on the coupons that actually price something (or waive shipping):
@@ -512,6 +585,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
   };
   let lastOwn: { id: string; data: Hold }[] | null = null;
   let ownCache: OwnHolds | null = null;
+  let recordedEmailProbe = false;
   let available = pool;
   let priced = price(pool.map(entry => entry.coupon), input.lines);
   for (;;) {
@@ -530,7 +604,24 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     const { taken: checked, own, ownCache: nextOwnCache } = await checkLimits(ctx, fresh, cart, email, at, input.hold, ownCache);
     if (nextOwnCache) ownCache = nextOwnCache;
     if (own) lastOwn = own;
-    for (const [index, reason] of checked) takenOnce.set(index, reason);
+    let sawUsedByYou = false;
+    for (const [index, reason] of checked) {
+      takenOnce.set(index, reason);
+      if (reason === "used_by_you") sawUsedByYou = true;
+    }
+    if (sawUsedByYou && email && !recordedEmailProbe) {
+      recordedEmailProbe = true;
+      const cartEmailSeen = Boolean(cartRow && Date.parse(cartRow.until) > now && Array.isArray(cartRow.emails) && cartRow.emails.includes(email));
+      if (!cartEmailSeen && await recordEmailProbe(ctx, cartGuess, connectionGuess, email, now, gate)) {
+        for (const entry of available) {
+          if (results[entry.at] === null || results[entry.at]?.ok || takenOnce.get(entry.at) === "used_by_you") {
+            results[entry.at] = { code: entry.coupon.code, ok: false, reason: "try_later", message: MESSAGES.try_later() };
+          }
+        }
+        pool = [];
+        break;
+      }
+    }
     const takenRefused = new Set<number>();
     for (const entry of effective) {
       const gone = takenOnce.get(entry.at) ?? null;
