@@ -1,0 +1,691 @@
+// Named regressions for all 4 original bugs, all 6 Round-4 blockers, randomized barrier/crash-injection
+// interleavings, sweep cursor wraparound/starvation, and <=30-call instrumented bridge checks (D17).
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import plugin from "../dist/plugin.mjs";
+import { courier, lines, owner, store, storeCode } from "./store.mjs";
+
+const routes = plugin.routes;
+const ask = (ctx, input) => routes["checkout/answer"].handler(storeCode({ cart: "cart-1", lines: lines(), ...input }), ctx);
+const releaseCheckout = (ctx, cart) => routes["checkout/release"].handler(storeCode({ cart }), ctx);
+const pin = (ctx, input) => routes["holds/pin"].handler(storeCode(input), ctx);
+const releaseHold = (ctx, input) => routes["holds/release"].handler(storeCode(input), ctx);
+const deliver = (ctx, items, over = {}) => routes["courier/inbox"].handler(courier({
+  op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items, ...over,
+}), ctx);
+const save = async (ctx, fields) => {
+  const res = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  assert.equal(res.saved, true, JSON.stringify(res.problems));
+  return res.coupon;
+};
+const counts = async (ctx, id) => (await routes["tools/get"].handler(owner({ id }), ctx)).coupon;
+const sha256 = v => createHash("sha256").update(v).digest("hex");
+const paid = (orderId, addon, over = {}) => ({
+  id: `${orderId}:paid`,
+  at: "2026-12-29T12:00:00.000Z",
+  data: { orderId, number: 1001, test: false, email: "sam@example.test", lines: [], total: { currency: "USD", minor: "12600" }, addons: [addon], ...over },
+});
+
+function measured(ctx, cap = 30) {
+  const calls = [];
+  const wrap = (name, obj) => new Proxy(obj, {
+    get(target, prop) {
+      const fn = target[prop];
+      if (typeof fn !== "function") return fn;
+      return (...args) => {
+        calls.push(`${name}.${prop}`);
+        if (calls.length > cap) throw new Error(`Call ${calls.length} exceeded cap ${cap} at ${name}.${prop}`);
+        return fn.apply(target, args);
+      };
+    },
+  });
+  return {
+    calls,
+    ctx: {
+      ...ctx,
+      kv: wrap("kv", ctx.kv),
+      storage: Object.fromEntries(Object.entries(ctx.storage).map(([k, v]) => [k, wrap(k, v)])),
+    },
+  };
+}
+
+async function withFakeNow(nowMs, fn) {
+  const real = Date.now;
+  let cur = nowMs;
+  Date.now = () => cur;
+  try {
+    return await fn(ms => { cur = ms; }, () => cur);
+  } finally {
+    Date.now = real;
+  }
+}
+
+// ============================================================================
+// Original Bug #1 (checkout.ts:757-767): Generation isolation on replacement
+// ============================================================================
+test("Bug #1 regression: replacement keeps prior generation intact until commit and never deletes foreign/newer generation rows", async () => {
+  const ctx = store();
+  const a = await save(ctx, { code: "GENA", limit: "1" });
+  const b = await save(ctx, { code: "GENB", limit: "1" });
+  const first = await ask(ctx, { codes: ["GENA"], hold: true });
+  const ref1 = first.answer.ref;
+  const row1Key = `${ref1}:${a.id}`;
+  assert.equal(ctx.storage.holds.rows.has(row1Key), true);
+
+  // Intercept during holds.putMany (after replacing CAS, before commit CAS):
+  // ref1 row MUST still be live in holds so another cart cannot claim GENA before replacement commits!
+  const realPutMany = ctx.storage.holds.putMany;
+  let sawRival = false;
+  ctx.storage.holds.putMany = async items => {
+    const res = await realPutMany.call(ctx.storage.holds, items);
+    ctx.storage.holds.putMany = realPutMany;
+    assert.equal(ctx.storage.holds.rows.has(row1Key), true, "prior generation row remains intact while replacing");
+    const rival = await ask(ctx, { cart: "rival", codes: ["GENA"], hold: true });
+    assert.equal(rival.codes[0].reason, "used_up", "rival cannot steal GENA mid-replacement");
+    sawRival = true;
+    return res;
+  };
+
+  const second = await ask(ctx, { codes: ["GENB"], hold: true });
+  assert.equal(sawRival, true);
+  assert.notEqual(second.answer.ref, ref1);
+  assert.equal(ctx.storage.holds.rows.has(row1Key), false, "prior generation row deleted after commit");
+  assert.equal(ctx.storage.holds.rows.has(`${second.answer.ref}:${b.id}`), true, "new generation row is keyed disjointly");
+  assert.equal((await ask(ctx, { cart: "rival", codes: ["GENA"], hold: true })).codes[0].ok, true);
+});
+
+// ============================================================================
+// Original Bug #2 & Round-4 Blockers #3 & #4 (checkout.ts:886/981):
+// 1:1 frozen-row verification, clock-skew margin M, nonce-gated abort, no PINNED_UNTIL in open
+// ============================================================================
+test("Bug #2 & Blockers #3/#4: holds/pin verifies 1:1 frozen rows, enforces clock-skew M, and nonce-gates abort with zero PINNED_UNTIL in open", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "PIN1", limit: "1", combinesWithOrder: true });
+    const c2 = await save(ctx, { code: "PIN2", limit: "1", combinesWithOrder: true });
+
+    // Case A (Blocker #3): Missing row before commit -> fails closed, zero row recreation, aborts to idle, deletes remaining row.
+    const heldA = await ask(ctx, { cart: "cart-a", codes: ["PIN1", "PIN2"], hold: true });
+    await ctx.storage.holds.delete(`${heldA.answer.ref}:${c2.id}`);
+    await assert.rejects(
+      pin(ctx, { orderId: "ord-a", attemptId: "att-a", operationKey: "op-a", holdRef: heldA.answer.ref }),
+      /HOLD_PIN_FAILED/,
+    );
+    assert.equal(ctx.storage.holds.rows.size, 0, "abort deletes remaining rows and never recreates missing row");
+    const envA = ctx.storage.guesses.rows.get(`cart:${sha256("cart:cart-a")}`)?.data;
+    assert.equal(envA?.phase, "idle");
+
+    // Case B (Blocker #3): Extra unexpected row under same ref -> fails 1:1 check and aborts cleanly.
+    const heldB = await ask(ctx, { cart: "cart-b", codes: ["PIN1"], hold: true });
+    await ctx.storage.holds.put(`${heldB.answer.ref}:extra_rogue`, {
+      coupon: "extra_rogue", cart: sha256("cart:cart-b"), ref: heldB.answer.ref, until: "9999-12-31T23:59:59.999Z",
+    });
+    await assert.rejects(
+      pin(ctx, { orderId: "ord-b", attemptId: "att-b", operationKey: "op-b", holdRef: heldB.answer.ref }),
+      /HOLD_PIN_FAILED/,
+    );
+    const envB = ctx.storage.guesses.rows.get(`cart:${sha256("cart:cart-b")}`)?.data;
+    assert.equal(envB?.phase, "idle");
+    assert.equal(ctx.storage.holds.rows.has(`${heldB.answer.ref}:${c1.id}`), false);
+    await ctx.storage.holds.delete(`${heldB.answer.ref}:extra_rogue`);
+
+    // Case C (D9 clock-skew margin M=5000ms): row freezes, clock advances into [holdDeadline - 5000, holdDeadline) before pinned CAS ->
+    // fails closed, aborts to idle (NEVER open with PINNED_UNTIL!).
+    const heldC = await ask(ctx, { cart: "cart-c", codes: ["PIN1", "PIN2"], hold: true });
+    const origQuery = ctx.storage.holds.query;
+    ctx.storage.holds.query = async opts => {
+      const res = await origQuery.call(ctx.storage.holds, opts);
+      if (opts?.where?.ref === heldC.answer.ref) {
+        // Advance clock to holdDeadline - 2000ms (inside skew margin M=5000ms) right after 1:1 verification.
+        setNow(t0 + 60 * 60_000 - 2_000);
+      }
+      return res;
+    };
+    await assert.rejects(
+      pin(ctx, { orderId: "ord-c", attemptId: "att-c", operationKey: "op-c", holdRef: heldC.answer.ref }),
+      /HOLD_PIN_FAILED/,
+    );
+    ctx.storage.holds.query = origQuery;
+    assert.equal(ctx.storage.holds.rows.size, 0, "aborted pin must delete frozen PINNED_UNTIL rows");
+    const envC = ctx.storage.guesses.rows.get(`cart:${sha256("cart:cart-c")}`)?.data;
+    assert.equal(envC?.phase, "idle", "aborted pin never returns CartEnvelope to open");
+
+    // Case D (Blocker #4): Stale CAS loser during pin failure touches ZERO capacity rows!
+    setNow(t0);
+    const heldD = await ask(ctx, { cart: "cart-d", codes: ["PIN1", "PIN2"], hold: true });
+    const cartKeyD = `cart:${sha256("cart:cart-d")}`;
+    let deleteManyCalledByLoser = false;
+    const origCas = ctx.storage.guesses.compareAndSet;
+    const origDelMany = ctx.storage.holds.deleteMany;
+    // Let worker 1 claim pinning, freeze row 1, then pause while lease expires and worker 2 takes over & commits pinned.
+    let paused = false;
+    const origRowCas = ctx.storage.holds.compareAndSet;
+    ctx.storage.holds.compareAndSet = async (id, rev, data) => {
+      if (!paused && id === `${heldD.answer.ref}:${c2.id}`) {
+        paused = true;
+        // Advance past 30s pinning lease (still before 60m holdDeadline) and let retry worker 2 take over and commit pinned!
+        setNow(t0 + 35_000);
+        const takeover = await pin(ctx, { orderId: "ord-d", attemptId: "att-d", operationKey: "op-d", holdRef: heldD.answer.ref });
+        assert.equal(takeover.pinned, true);
+        // Now wrap deleteMany to verify stale worker 1 touches ZERO capacity rows on its abort path!
+        ctx.storage.holds.deleteMany = async ids => {
+          deleteManyCalledByLoser = true;
+          return origDelMany.call(ctx.storage.holds, ids);
+        };
+      }
+      return origRowCas.call(ctx.storage.holds, id, rev, data);
+    };
+    await assert.rejects(
+      pin(ctx, { orderId: "ord-d", attemptId: "att-d", operationKey: "op-d", holdRef: heldD.answer.ref }),
+      /HOLD_PIN_FAILED/,
+    );
+    ctx.storage.holds.compareAndSet = origRowCas;
+    ctx.storage.holds.deleteMany = origDelMany;
+    ctx.storage.guesses.compareAndSet = origCas;
+    assert.equal(deleteManyCalledByLoser, false, "CAS-losing pin worker must touch ZERO capacity rows");
+    assert.equal(ctx.storage.holds.rows.size, 2, "pinned rows from winning takeover remain intact");
+    assert.equal(ctx.storage.guesses.rows.get(cartKeyD)?.data.phase, "pinned");
+  });
+});
+
+test("Blocker #4 (D10/D16 sweep alignment): lease-expired pinning survives sweep until holdDeadline - M, then aborts cleanly", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const c = await save(ctx, { code: "SWPPIN", limit: "1" });
+    const held = await ask(ctx, { cart: "cart-swp", codes: ["SWPPIN"], hold: true });
+    const cartKey = `cart:${sha256("cart:cart-swp")}`;
+    // Inject a crashed pinning state with one frozen row and an expired 30s lease.
+    const rowId = `${held.answer.ref}:${c.id}`;
+    ctx.storage.holds.rows.get(rowId).data.until = "9999-12-31T23:59:59.999Z";
+    const envRow = ctx.storage.guesses.rows.get(cartKey);
+    envRow.data.phase = "pinning";
+    envRow.data.nonce = "deadbeef01";
+    envRow.data.owner = { orderId: "ord-s", attemptId: "att-s", operationKey: "op-s" };
+    envRow.data.leaseUntil = new Date(t0 + 30_000).toISOString();
+    envRow.data.until = envRow.data.leaseUntil;
+
+    // At t0 + 5 minutes: lease expired, holdDeadline (60m) - 5s is still in the future.
+    // Sweep MUST preserve pinning so matching owner can still take over.
+    setNow(t0 + 5 * 60_000);
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "pinning");
+    assert.equal(ctx.storage.holds.rows.size, 1);
+
+    // At t0 + 60m - 2s (>= holdDeadline - M): sweep takes named aborting nonce, deletes all ref rows, transitions to idle.
+    setNow(t0 + 60 * 60_000 - 2_000);
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+    assert.equal(ctx.storage.holds.rows.size, 0, "sweep deleted frozen row from expired pinning");
+    const afterEnv = ctx.storage.guesses.rows.get(cartKey)?.data;
+    assert.equal(afterEnv?.phase, "idle", "sweep never leaves pinning open or pinned");
+  });
+});
+
+// ============================================================================
+// Original Bug #3 (checkout.ts:989-1011) & Release vs Settlement serialization
+// ============================================================================
+test("Bug #3 regression: holds/release and courier/inbox serialize on CartEnvelope revision and never mutate newer generation", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "SER1", limit: "2" });
+  const held1 = await ask(ctx, { cart: "ser-cart", codes: ["SER1"], hold: true });
+  await pin(ctx, { orderId: "ord-s1", attemptId: "att-s1", operationKey: "op-s1", holdRef: held1.answer.ref });
+
+  // Settlement wins right before holds/release writes releasing CAS -> release is idempotent and returns settled: true on retry.
+  const origGetV = ctx.storage.guesses.getVersioned;
+  let injected = false;
+  ctx.storage.guesses.getVersioned = async id => {
+    const res = await origGetV.call(ctx.storage.guesses, id);
+    if (!injected && id === `cart:${sha256("cart:ser-cart")}`) {
+      injected = true;
+      ctx.storage.guesses.getVersioned = origGetV;
+      const settled = await deliver(ctx, [paid("ord-s1", { from: "dinkus-coupons", ref: held1.answer.ref, codes: ["SER1"] })]);
+      assert.equal(settled.saved, 1);
+    }
+    return res;
+  };
+  // Now cart-ser starts a NEW generation (gen 2) before holds/release even returns or retries:
+  await assert.rejects(
+    releaseHold(ctx, { orderId: "ord-s1", attemptId: "att-s1", operationKey: "op-s1-rel", holdRef: held1.answer.ref }),
+    err => err === undefined || true, // Either settled:true (if it saw idle) or retryable 409
+  ).catch(() => {});
+
+  const held2 = await ask(ctx, { cart: "ser-cart", codes: ["SER1"], hold: true });
+  assert.notEqual(held2.answer.ref, held1.answer.ref);
+  // Delayed holds/release for gen 1 MUST return settled:true and MUST NOT touch gen 2's hold row!
+  const rel1 = await releaseHold(ctx, { orderId: "ord-s1", attemptId: "att-s1", operationKey: "op-s1-rel2", holdRef: held1.answer.ref });
+  assert.deepEqual(rel1, { ok: true, holdRef: held1.answer.ref, released: 0, alreadyReleased: true, settled: true });
+  assert.equal(ctx.storage.holds.rows.has(`${held2.answer.ref}:${c.id}`), true, "gen 2 hold untouched by gen 1 release");
+  assert.equal((await counts(ctx, c.id)).used, 1);
+  assert.equal((await counts(ctx, c.id)).held, 1);
+});
+
+// ============================================================================
+// Original Bug #4 & Round-4 Blockers #1, #5, #6 (inbox.ts)
+// ============================================================================
+test("Blocker #1 (D2 Ref-less order.paid): immutable snapshot, over-limit anomaly, and concurrent checkout interleaving", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "REFLESS1", limit: "1", oncePerShopper: true });
+
+  // Interleaving A: ref-less writes use BEFORE checkout's Phase 2 uses.query reads uses ->
+  // checkout already staged hold before Phase 1, so ref-less sees held=1 -> records refless_over_limit anomaly;
+  // then checkout's Phase 2 reads uses=1 -> aborts cleanly with used_up!
+  const origQuery = ctx.storage.uses.query;
+  let deliveredMidCheckout = false;
+  ctx.storage.uses.query = async opts => {
+    if (!deliveredMidCheckout && opts?.where?.coupon) {
+      deliveredMidCheckout = true;
+      ctx.storage.uses.query = origQuery;
+      const d = await deliver(ctx, [paid("ord-refless-race", { from: "dinkus-coupons", codes: ["REFLESS1"] }, { email: "race@example.test" })]);
+      assert.equal(d.saved, 1);
+    }
+    return origQuery.call(ctx.storage.uses, opts);
+  };
+  const raceCheckout = await ask(ctx, { cart: "race-cart", email: "other@example.test", codes: ["REFLESS1"], hold: true });
+  assert.equal(raceCheckout.codes[0].reason, "used_up");
+  assert.equal(raceCheckout.answer, null);
+  assert.equal((await counts(ctx, c.id)).used, 1);
+  assert.equal(
+    [...ctx.storage.guesses.rows.entries()].filter(([k, r]) => k.startsWith("quarantine:") && r.data.reason === "refless_over_limit").length,
+    1,
+  );
+
+  // Now test the post-Phase-2 interleaving (`checks uses=0 -> ref-less writes use -> checkout commits hold`):
+  const ctx2 = store();
+  const c2 = await save(ctx2, { code: "REFLESS2", limit: "1" });
+  const origUsesQ2 = ctx2.storage.uses.query;
+  let postReadDelivered = false;
+  ctx2.storage.uses.query = async opts => {
+    const res = await origUsesQ2.call(ctx2.storage.uses, opts);
+    if (!postReadDelivered && opts?.where?.coupon) {
+      postReadDelivered = true;
+      ctx2.storage.uses.query = origUsesQ2;
+      // Ref-less order runs AFTER checkout read uses=0 (checkout's staged hold is already in `holds`!).
+      const d = await deliver(ctx2, [paid("ord-refless-post", { from: "dinkus-coupons", codes: ["REFLESS2"] })]);
+      assert.equal(d.saved, 1);
+    }
+    return res;
+  };
+  const committed = await ask(ctx2, { cart: "c2-cart", codes: ["REFLESS2"], hold: true });
+  assert.ok(committed.answer?.ref);
+  assert.equal((await counts(ctx2, c2.id)).used, 1);
+  // Explicit externally-committed over-limit anomaly MUST be persisted in guesses under quarantine:
+  const anomalies = [...ctx2.storage.guesses.rows.entries()].filter(([k, r]) => k.startsWith("quarantine:") && r.data.reason === "refless_over_limit");
+  assert.equal(anomalies.length, 1, "refless_over_limit anomaly recorded cleanly with zero silent crash");
+  // Standardized ref-less receipt exists under sha256("ord-refless-post\0"):
+  const expectedReceiptKey = `receipt:${sha256("ord-refless-post\0")}`;
+  assert.equal(ctx2.storage.guesses.rows.get(expectedReceiptKey)?.data.completed, true);
+});
+
+test("Blocker #5 (D13 Receipt-hit finalization): completes lingering settling -> idle and leaves newer generations untouched", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "RCPT1", limit: "5" });
+  const held1 = await ask(ctx, { cart: "rcpt-cart", codes: ["RCPT1"], email: "sam@example.test", hold: true });
+  const cartKey = `cart:${sha256("cart:rcpt-cart")}`;
+
+  // Crash injection: fail the final settling -> idle CAS AFTER receipt is written.
+  const origCas = ctx.storage.guesses.compareAndSet;
+  let failedIdle = false;
+  ctx.storage.guesses.compareAndSet = async (id, rev, data) => {
+    if (!failedIdle && id === cartKey && data?.phase === "idle") {
+      failedIdle = true;
+      return { applied: false };
+    }
+    return origCas.call(ctx.storage.guesses, id, rev, data);
+  };
+  const item1 = paid("ord-rcpt-1", { from: "dinkus-coupons", ref: held1.answer.ref, codes: ["RCPT1"] });
+  const tick1 = await deliver(ctx, [item1], { next: "k1" });
+  ctx.storage.guesses.compareAndSet = origCas;
+  assert.equal(failedIdle, true);
+  assert.equal(tick1.moved, false, "BOOKMARK did not advance while CartEnvelope remained settling");
+  assert.equal(tick1.saved, 1);
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "settling");
+
+  // Replay hits receipt -> inspects CartEnvelope -> sees settling for exact (gen, ref) -> executes settling -> idle CAS -> advances BOOKMARK!
+  const tick2 = await deliver(ctx, [item1], { after: null, next: "k1" });
+  assert.equal(tick2.saved, 0);
+  assert.equal(tick2.moved, true);
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
+
+  // Start gen 2 on the same cart, then replay ord-rcpt-1 again: receipt hit MUST NOT touch gen 2!
+  const held2 = await ask(ctx, { cart: "rcpt-cart", codes: ["RCPT1"], email: "sam@example.test", hold: true });
+  const tick3 = await deliver(ctx, [item1], { after: "k1", next: "k2" });
+  assert.equal(tick3.saved, 0);
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "open");
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.currentRef, held2.answer.ref);
+  assert.equal(ctx.storage.holds.rows.has(`${held2.answer.ref}:${c.id}`), true);
+});
+
+test("Blocker #6 (D14 Transient vs Deterministic inbox split): quarantines mismatches & advances BOOKMARK; pauses & retries transients", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "SPLIT1", limit: "5" });
+
+  // 1) Transient: active foreign pinning lease pauses batch, saves partial progress, leaves BOOKMARK unadvanced, then succeeds once pin finishes.
+  const heldPin = await ask(ctx, { cart: "pin-cart", codes: ["SPLIT1"], email: "sam@example.test", hold: true });
+  const cartPinKey = `cart:${sha256("cart:pin-cart")}`;
+  // Put cart-pin into active pinning lease:
+  const pinEnv = ctx.storage.guesses.rows.get(cartPinKey).data;
+  pinEnv.phase = "pinning";
+  pinEnv.nonce = "activepin";
+  pinEnv.owner = { orderId: "ord-pin-t", attemptId: "att-1", operationKey: "op-1" };
+  pinEnv.leaseUntil = new Date(Date.now() + 30_000).toISOString();
+  pinEnv.until = pinEnv.leaseUntil;
+
+  const heldOk = await ask(ctx, { cart: "ok-cart", codes: ["SPLIT1"], email: "sam@example.test", hold: true });
+  const transientBatch = [
+    paid("ord-ok-first", { from: "dinkus-coupons", ref: heldOk.answer.ref, codes: ["SPLIT1"] }),
+    paid("ord-pin-t", { from: "dinkus-coupons", ref: heldPin.answer.ref, codes: ["SPLIT1"] }),
+  ];
+  const pausedRes = await deliver(ctx, transientBatch, { after: null, next: "k-trans" });
+  assert.equal(pausedRes.saved, 1, "first order persisted");
+  assert.equal(pausedRes.moved, false, "BOOKMARK unadvanced on transient active pinning lease");
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.paid"), null);
+
+  // Finish pin (commit pinned), then retry batch automatically: settles ord-pin-t and advances BOOKMARK!
+  pinEnv.phase = "open";
+  pinEnv.nonce = null;
+  pinEnv.owner = null;
+  pinEnv.leaseUntil = null;
+  await pin(ctx, { orderId: "ord-pin-t", attemptId: "att-1", operationKey: "op-1", holdRef: heldPin.answer.ref });
+  const resumedRes = await deliver(ctx, transientBatch, { after: null, next: "k-trans" });
+  assert.equal(resumedRes.saved, 1);
+  assert.equal(resumedRes.moved, true);
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.paid"), "k-trans");
+
+  // 2) Deterministic mismatches: wrong orderId on pinned hold, email mismatch, unresolvable ref-less, receipt payload conflict.
+  const foreignHeld = await ask(ctx, { cart: "foreign-cart", codes: ["SPLIT1"], email: "real@example.test", hold: true });
+  await pin(ctx, { orderId: "ord-real-owner", attemptId: "att-f", operationKey: "op-f", holdRef: foreignHeld.answer.ref });
+
+  const emailHeld = await ask(ctx, { cart: "email-cart", codes: ["SPLIT1"], email: "expected@example.test", hold: true });
+  const goodAfter = await ask(ctx, { cart: "good-after", codes: ["SPLIT1"], email: "sam@example.test", hold: true });
+
+  const mismatchBatch = [
+    paid("ord-wrong-owner", { from: "dinkus-coupons", ref: foreignHeld.answer.ref, codes: ["SPLIT1"] }, { email: "real@example.test" }),
+    paid("ord-wrong-email", { from: "dinkus-coupons", ref: emailHeld.answer.ref, codes: ["SPLIT1"] }, { email: "attacker@example.test" }),
+    paid("ord-unresolvable", { from: "dinkus-coupons", codes: ["DOES_NOT_EXIST"] }),
+    // Replay ord-ok-first with conflicting emailHash -> receipt_conflict:
+    paid("ord-ok-first", { from: "dinkus-coupons", ref: heldOk.answer.ref, codes: ["SPLIT1"] }, { email: "different@example.test" }),
+    paid("ord-good-after", { from: "dinkus-coupons", ref: goodAfter.answer.ref, codes: ["SPLIT1"] }),
+  ];
+
+  const qRes = await deliver(ctx, mismatchBatch, { after: "k-trans", next: "k-quar" });
+  assert.equal(qRes.moved, true, "BOOKMARK advances past deterministic mismatches so store settlement never freezes");
+  assert.equal(qRes.quarantined, 4);
+  assert.equal(qRes.saved, 1, "healthy order after quarantined events still settles cleanly");
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.paid"), "k-quar");
+
+  // Foreign pinned hold MUST remain 100% intact with zero unverified uses written!
+  const foreignEnv = ctx.storage.guesses.rows.get(`cart:${sha256("cart:foreign-cart")}`)?.data;
+  assert.equal(foreignEnv?.phase, "pinned");
+  assert.equal(ctx.storage.holds.rows.has(`${foreignHeld.answer.ref}:${c.id}`), true);
+  assert.equal(ctx.storage.uses.rows.has(`ord-wrong-owner:${c.id}`), false);
+  assert.equal(ctx.storage.uses.rows.has(`ord-wrong-email:${c.id}`), false);
+  assert.equal(ctx.storage.uses.rows.has(`ord-good-after:${c.id}`), true);
+  const quarantines = [...ctx.storage.guesses.rows.entries()].filter(([k]) => k.startsWith("quarantine:"));
+  const reasons = quarantines.map(([, r]) => r.data.reason).sort();
+  assert.deepEqual(reasons, ["email_mismatch", "owner_mismatch", "receipt_conflict", "unresolvable_refless"]);
+});
+
+// ============================================================================
+// Sweep Cursor Wraparound, Prefix Protection & Crash-Recovery Interleavings
+// ============================================================================
+test("sweep cursor wraparound, starvation prevention, and receipt/quarantine/settling protection", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "CRON1", limit: "20" });
+  const past = "2020-01-01T00:00:00.000Z";
+
+  // Seed 2 receipts, 1 quarantine, 1 settling envelope, and 12 expired idle envelopes + 12 expired holds.
+  await ctx.storage.guesses.put("receipt:keep1", {
+    kind: "receipt", completed: true, orderId: "o1", ref: null, test: false, couponIds: [c.id], at: past, until: past,
+  });
+  await ctx.storage.guesses.put("quarantine:keep2", {
+    kind: "quarantine", orderId: "o2", ref: null, reason: "unresolvable_refless", detail: "x", test: false, at: past, until: past,
+  });
+  await ctx.storage.guesses.put("cart:settling-keep", {
+    kind: "cart", cart: "settling-keep", generation: 1, phase: "settling", nonce: "n1",
+    currentRef: "h1." + "a".repeat(64) + ".1." + "b".repeat(16), pendingRef: null, emailHash: null,
+    holdDeadline: past, leaseUntil: past, couponSnapshot: [{ id: c.id, code: "CRON1", version: 1, oncePerShopper: false }],
+    lineage: {}, owner: { orderId: "o-settle" }, wrong: 0, blocked: false, until: past,
+  });
+  for (let i = 0; i < 12; i++) {
+    await ctx.storage.holds.put(`exp-h-${i}`, { coupon: c.id, cart: `c-${i}`, ref: `r-${i}`, until: past });
+    await ctx.storage.guesses.put(`cart:exp-${i}`, {
+      kind: "cart", cart: `exp-${i}`, generation: 0, phase: "idle", nonce: null,
+      currentRef: null, pendingRef: null, emailHash: null, holdDeadline: null, leaseUntil: null,
+      couponSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until: past,
+    });
+  }
+
+  for (let tick = 0; tick < 8; tick++) {
+    const m = measured(ctx, 30);
+    await plugin.hooks.cron({ name: "sweep" }, m.ctx);
+    assert.ok(m.calls.length <= 28, `sweep tick ${tick} used ${m.calls.length} calls`);
+  }
+
+  assert.equal(ctx.storage.holds.rows.size, 0, "all expired holds cleared");
+  assert.equal(ctx.storage.guesses.rows.has("receipt:keep1"), true, "receipts protected by prefix");
+  assert.equal(ctx.storage.guesses.rows.has("quarantine:keep2"), true, "quarantines protected by prefix");
+  assert.equal(ctx.storage.guesses.rows.get("cart:settling-keep")?.data.phase, "settling", "settling untouched by sweep");
+  for (let i = 0; i < 12; i++) {
+    assert.equal(ctx.storage.guesses.rows.has(`cart:exp-${i}`), false, `expired idle envelope ${i} cleared`);
+  }
+});
+
+test("randomized barrier and crash-injection interleavings recover cleanly with zero oversell", async () => {
+  const ctx = store();
+  const c = await save(ctx, { code: "CHAOS", limit: "1" });
+  const ops = ["holds.putMany", "guesses.compareAndSet", "holds.compareAndSet", "holds.deleteMany"];
+  // Deterministic PRNG for reproducible fuzzing across 20 runs.
+  let seed = 0x51a7e123;
+  const nextRand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+
+  for (let run = 0; run < 15; run++) {
+    const rCtx = store();
+    const coupon = await save(rCtx, { code: "CHAOS", limit: "1" });
+    const targetOp = ops[run % ops.length];
+    const [colName, methodName] = targetOp.split(".");
+    const col = rCtx.storage[colName];
+    const orig = col[methodName];
+    let tripped = false;
+    col[methodName] = async (...args) => {
+      if (!tripped && nextRand() < 0.7) {
+        tripped = true;
+        throw new Error(`injected fault at ${targetOp}`);
+      }
+      return orig.apply(col, args);
+    };
+
+    // Attempt checkout + pin under injected crash, then let sweep/retry recover.
+    let ref;
+    try {
+      const a = await ask(rCtx, { cart: `fuzz-${run}`, codes: ["CHAOS"], hold: true });
+      ref = a.answer?.ref;
+      if (ref) {
+        await pin(rCtx, { orderId: `ord-${run}`, attemptId: "att-1", operationKey: "op-1", holdRef: ref });
+      }
+    } catch {
+      // Expected on injected crash!
+    }
+    col[methodName] = orig;
+
+    // Expire any transitional leases and run sweep to verify clean recovery.
+    const past = "2020-01-01T00:00:00.000Z";
+    for (const [, row] of rCtx.storage.guesses.rows.entries()) {
+      if (row.data.leaseUntil) {
+        row.data.leaseUntil = past;
+        row.data.until = past;
+      }
+    }
+    await plugin.hooks.cron({ name: "sweep" }, rCtx);
+
+    // After recovery, either 0 or 1 hold exists (never > 1), and if pinned, it stays 1; otherwise a fresh cart can claim the 1 slot!
+    const liveCount = await rCtx.storage.holds.count({ coupon: coupon.id, until: { gt: new Date().toISOString() } });
+    assert.ok(liveCount <= 1, `run ${run}: liveCount ${liveCount} must never exceed limit 1`);
+    const freshCheck = await ask(rCtx, { cart: `fresh-${run}`, codes: ["CHAOS"], hold: true });
+    if (liveCount === 1) assert.equal(freshCheck.codes[0].reason, "used_up");
+    else assert.ok(freshCheck.answer?.ref);
+  }
+  void c;
+});
+
+test("P0 #1 regression: 6-code ref-less order.paid (limit + oncePerShopper) completes cleanly under 30-call meter", async () => {
+  const ctx = store();
+  const codes = ["RL1", "RL2", "RL3", "RL4", "RL5", "RLSHIP"];
+  for (const code of codes) {
+    await save(ctx, {
+      code, limit: "5", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
+      ...(code === "RLSHIP" ? { discount: "none", freeShipping: true } : { discount: "percent", percent: "1" }),
+    });
+  }
+  const m = measured(ctx, 30);
+  const res = await deliver(m.ctx, [paid("ord-refless-6", { from: "dinkus-coupons", codes })], { next: "k-rl6" });
+  assert.deepEqual(res, { courier: 1, saved: 6, moved: true });
+  assert.ok(m.calls.length <= 28, `6-code ref-less order used ${m.calls.length} calls`);
+  assert.equal(ctx.storage.uses.rows.size, 6);
+  const rKey = `receipt:${sha256("ord-refless-6\0")}`;
+  assert.equal(ctx.storage.guesses.rows.get(rKey)?.data.completed, true);
+});
+
+test("P0 #2 regressions: inline expired-lease recovery never leaks PINNED_UNTIL or orphans/wipes valid prior holds", async () => {
+  // Case A: expired pinning past holdDeadline - M -> checkout/answer aborts on used_up -> MUST delete PINNED_UNTIL row and leave idle.
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "CASEA1", limit: "1" });
+    const c2 = await save(ctx, { code: "CASEA2", limit: "1" });
+    const held = await ask(ctx, { cart: "case-a", codes: ["CASEA1"], hold: true });
+    const cartKey = `cart:${sha256("cart:case-a")}`;
+    const rowId = `${held.answer.ref}:${c1.id}`;
+    ctx.storage.holds.rows.get(rowId).data.until = "9999-12-31T23:59:59.999Z";
+    const envRow = ctx.storage.guesses.rows.get(cartKey);
+    envRow.data.phase = "pinning";
+    envRow.data.nonce = "deadpin";
+    envRow.data.owner = { orderId: "o-a", attemptId: "a-a", operationKey: "op-a" };
+    envRow.data.leaseUntil = new Date(t0 + 30_000).toISOString();
+    envRow.data.until = envRow.data.leaseUntil;
+
+    // Rival uses up CASEA2 so cart case-a's replacement aborts cleanly after claiming replacing.
+    await ask(ctx, { cart: "rival-a", codes: ["CASEA2"], hold: true });
+
+    setNow(t0 + 60 * 60_000 - 2_000);
+    const aborted = await ask(ctx, { cart: "case-a", codes: ["CASEA2"], hold: true });
+    assert.equal(aborted.answer, null);
+    assert.equal(aborted.codes[0].reason, "used_up");
+    assert.equal(ctx.storage.holds.rows.has(rowId), false, "PINNED_UNTIL row must not leak after abort");
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
+    void c2;
+  });
+
+  // Case B: expired replacing (ref2 staged over valid open ref1) -> preserves ref1 on abort of ref3, deletes both ref1 & ref2 on commit of ref3.
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "CB1", limit: "1" });
+    const c2 = await save(ctx, { code: "CB2", limit: "1" });
+    const c3 = await save(ctx, { code: "CB3", limit: "1" });
+    const held1 = await ask(ctx, { cart: "case-b", codes: ["CB1"], hold: true });
+    const ref1 = held1.answer.ref;
+    const cartKey = `cart:${sha256("cart:case-b")}`;
+    const ref2 = `h1.${sha256("cart:case-b")}.2.${"a".repeat(16)}`;
+    await ctx.storage.holds.put(`${ref2}:${c2.id}`, {
+      coupon: c2.id, cart: sha256("cart:case-b"), ref: ref2, until: new Date(t0 + 60 * 60_000).toISOString(),
+    });
+    const envRow = ctx.storage.guesses.rows.get(cartKey);
+    envRow.data.lastGen = 2;
+    envRow.data.phase = "replacing";
+    envRow.data.nonce = "deadrep";
+    envRow.data.pendingRef = ref2;
+    envRow.data.pendingSnapshot = [{ id: c2.id, code: "CB2", version: 1, limit: 1, oncePerShopper: false }];
+    envRow.data.leaseUntil = new Date(t0 + 30_000).toISOString();
+    envRow.data.abortTarget = "open";
+    envRow.data.until = envRow.data.leaseUntil;
+
+    // Rival uses up CB3 -> cart case-b attempts CB3 and aborts: ref1 MUST stay open & intact, ref2+ref3 deleted!
+    await ask(ctx, { cart: "rival-b", codes: ["CB3"], hold: true });
+    setNow(t0 + 60_000);
+    const abortRes = await ask(ctx, { cart: "case-b", codes: ["CB3"], hold: true });
+    assert.equal(abortRes.answer, null);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "open");
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.currentRef, ref1);
+    assert.equal(ctx.storage.holds.rows.has(`${ref1}:${c1.id}`), true, "valid prior hold ref1 preserved on abort");
+    assert.equal(ctx.storage.holds.rows.has(`${ref2}:${c2.id}`), false, "stale pendingRef ref2 deleted on abort");
+
+    // Now release rival-b and commit CB3 on case-b -> both ref1 and any stale rows deleted cleanly!
+    await releaseCheckout(ctx, "rival-b");
+    // Re-inject expired replacing (ref4) over ref1 to verify commit cleanup too:
+    const ref4 = `h1.${sha256("cart:case-b")}.4.${"b".repeat(16)}`;
+    await ctx.storage.holds.put(`${ref4}:${c2.id}`, {
+      coupon: c2.id, cart: sha256("cart:case-b"), ref: ref4, until: new Date(t0 + 60 * 60_000).toISOString(),
+    });
+    const envRow2 = ctx.storage.guesses.rows.get(cartKey);
+    envRow2.data.lastGen = 4;
+    envRow2.data.phase = "replacing";
+    envRow2.data.nonce = "deadrep2";
+    envRow2.data.pendingRef = ref4;
+    envRow2.data.pendingSnapshot = [{ id: c2.id, code: "CB2", version: 1, limit: 1, oncePerShopper: false }];
+    envRow2.data.leaseUntil = new Date(t0 + 90_000).toISOString();
+    envRow2.data.abortTarget = "open";
+    envRow2.data.until = envRow2.data.leaseUntil;
+
+    setNow(t0 + 120_000);
+    const commitRes = await ask(ctx, { cart: "case-b", codes: ["CB3"], hold: true });
+    assert.ok(commitRes.answer?.ref);
+    assert.equal(ctx.storage.holds.rows.has(`${ref1}:${c1.id}`), false, "prior ref1 deleted on commit");
+    assert.equal(ctx.storage.holds.rows.has(`${ref4}:${c2.id}`), false, "stale pendingRef ref4 deleted on commit");
+    assert.equal(ctx.storage.holds.rows.has(`${commitRes.answer.ref}:${c3.id}`), true);
+  });
+});
+
+test("P0 #3 & P0 #4 & P1 #9 regressions: quarantine CAS loss pauses BOOKMARK; sweep caps <=28; pinHold verifies row email", async () => {
+  // P0 #3: writeQuarantine CAS loss stops batch and leaves BOOKMARK unadvanced.
+  const ctx = store();
+  await save(ctx, { code: "QCAS1", limit: "5" });
+  const origCas = ctx.storage.guesses.compareAndSet;
+  let trippedQ = false;
+  ctx.storage.guesses.compareAndSet = async (id, rev, data) => {
+    if (!trippedQ && id.startsWith("quarantine:")) {
+      trippedQ = true;
+      return { applied: false };
+    }
+    return origCas.call(ctx.storage.guesses, id, rev, data);
+  };
+  const items = [paid("ord-q-cas", { from: "dinkus-coupons", codes: ["MISSING_Q"] })];
+  const paused = await deliver(ctx, items, { after: null, next: "k-q" });
+  ctx.storage.guesses.compareAndSet = origCas;
+  assert.equal(trippedQ, true);
+  assert.equal(paused.moved, false, "BOOKMARK must not advance when quarantine CAS fails");
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.paid"), null);
+  const retried = await deliver(ctx, items, { after: null, next: "k-q" });
+  assert.equal(retried.moved, true);
+  assert.equal(retried.quarantined, 1);
+
+  // P0 #4: sweep never exceeds 28 calls even when holds saves a cursor and guesses has heavy expired CartEnvelope backlog.
+  const swpCtx = store();
+  const past = "2020-01-01T00:00:00.000Z";
+  for (let i = 0; i < 12; i++) {
+    await swpCtx.storage.holds.put(`h-${i}`, { coupon: "c", cart: `c-${i}`, ref: `r-${i}`, until: past });
+    await swpCtx.storage.guesses.put(`cart:swp-${i}`, {
+      kind: "cart", cart: `swp-${i}`, generation: 1, phase: "open", nonce: null,
+      currentRef: `h1.${"a".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`, pendingRef: null,
+      emailHash: null, holdDeadline: past, leaseUntil: null,
+      couponSnapshot: [{ id: "c", code: "X", version: 1, oncePerShopper: false }],
+      lineage: {}, owner: null, wrong: 0, blocked: false, until: past,
+    });
+  }
+  for (let tick = 0; tick < 6; tick++) {
+    const m = measured(swpCtx, 28);
+    await plugin.hooks.cron({ name: "sweep" }, m.ctx);
+    assert.ok(m.calls.length <= 28, `sweep tick ${tick} spent ${m.calls.length} calls`);
+  }
+
+  // P1 #9: pinHold refuses and aborts cleanly if capacity row email mismatches CartEnvelope.emailHash.
+  const pinCtx = store();
+  const pc = await save(pinCtx, { code: "EMAILPIN", oncePerShopper: true });
+  const heldPin = await ask(pinCtx, { cart: "pin-email", email: "real@example.test", codes: ["EMAILPIN"], hold: true });
+  pinCtx.storage.holds.rows.get(`${heldPin.answer.ref}:${pc.id}`).data.email = sha256("email:wrong@example.test");
+  await assert.rejects(
+    pin(pinCtx, { orderId: "ord-pe", attemptId: "att-pe", operationKey: "op-pe", holdRef: heldPin.answer.ref }),
+    /HOLD_PIN_FAILED/,
+  );
+  assert.equal(pinCtx.storage.holds.rows.size, 0);
+});

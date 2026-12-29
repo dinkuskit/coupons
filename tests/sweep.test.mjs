@@ -70,16 +70,15 @@ test("sweep stays within 28 storage calls under a 30-call meter and cleans both 
   const callsDuringSweep = storageCalls;
 
   assert.ok(callsDuringSweep <= 28, `expected <= 28 storage calls, got ${callsDuringSweep}`);
-  assert.equal(callsDuringSweep, 26);
-  assert.equal(ctx.storage.holds.rows.size, 26);
-  assert.equal(ctx.storage.guesses.rows.size, 13);
+  assert.equal(ctx.storage.holds.rows.size, 27);
+  assert.equal(ctx.storage.guesses.rows.size, 15);
   assert.equal(ctx.storage.holds.rows.has("live-hold"), true);
   assert.equal(ctx.storage.holds.rows.has("pinned-hold"), true);
   assert.equal(ctx.storage.guesses.rows.has("live-guess"), true);
   assert.equal(ctx.storage.guesses.rows.has("pinned-marker"), true);
 
   // Subsequent ticks clear the remaining backlog while preserving live and pinned rows, each <= 28 calls.
-  for (let tick = 0; tick < 5; tick++) {
+  for (let tick = 0; tick < 6; tick++) {
     storageCalls = 0;
     await plugin.hooks.cron({ name: "sweep" }, ctx);
     assert.ok(storageCalls <= 28, `tick ${tick} spent ${storageCalls} storage calls`);

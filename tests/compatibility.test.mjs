@@ -1,9 +1,6 @@
-// Coupons, holds and uses written before codes were limited to English letters.
-// The saved shape is the one the store already wrote: the code as it was typed, the
-// lookup key as that string trimmed and uppercased (no NFC/NFD rewrite), a hold id of
-// "<cart hash>:<coupon id>", a use id of "<order>:<coupon id>", and a hold ref whose
-// tail is the coupon id. These tests insert that shape directly, then call the
-// current checkout, release, courier and admin handlers.
+// Coupons written before codes were limited to English letters:
+// the code as it was typed, the lookup key as that string trimmed and uppercased (no NFC/NFD rewrite),
+// alongside Option C CartEnvelope and generation-scoped hold rows.
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
@@ -29,7 +26,6 @@ async function sha256(value) {
 const cartKey = cart => sha256(`cart:${cart}`);
 const emailKey = email => sha256(`email:${email.trim().toLowerCase()}`);
 
-/** A coupon row in the shape termsFrom and saveCoupon wrote before this change. */
 function legacyCoupon(code, extra = {}) {
   const trimmed = code.trim();
   return {
@@ -50,6 +46,36 @@ function legacyCoupon(code, extra = {}) {
     code: trimmed,
     key: trimmed.toUpperCase(),
   };
+}
+
+async function seedEnvelopeHold(ctx, { cartHash, generation, ref, couponId, code, limit, oncePerShopper = false, email, until }) {
+  const deadlineSec = Math.floor(Date.parse(until) / 1000);
+  await ctx.storage.guesses.put(`cart:${cartHash}`, {
+    kind: "cart",
+    cart: cartHash,
+    generation,
+    lastGen: generation,
+    phase: "open",
+    nonce: null,
+    currentRef: ref,
+    pendingRef: null,
+    emailHash: email ?? null,
+    holdDeadline: until,
+    leaseUntil: null,
+    couponSnapshot: [{ id: couponId, code, version: 1, ...(limit !== undefined ? { limit } : {}), oncePerShopper }],
+    lineage: { [couponId]: deadlineSec },
+    owner: null,
+    wrong: 0,
+    blocked: false,
+    until,
+  });
+  await ctx.storage.holds.put(`${ref}:${couponId}`, {
+    coupon: couponId,
+    cart: cartHash,
+    ref,
+    ...(email ? { email } : {}),
+    until,
+  });
 }
 
 function paid(orderId, addon, over = {}) {
@@ -88,9 +114,9 @@ test("a coupon stored before the ASCII rule still loads, prices, and pays with a
 
   const held = await ask(ctx, { codes: ["Save10"], hold: true });
   assert.deepEqual(held.answer.codes, ["Save10"]);
-  assert.match(held.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${saveId}$`));
   const hash = await cartKey("cart-1");
-  assert.equal(ctx.storage.holds.rows.get(`${hash}:${saveId}`).data.cart, hash);
+  assert.match(held.answer.ref, new RegExp(`^h1\\.${hash}\\.1\\.[0-9a-f]{16}$`));
+  assert.equal(ctx.storage.holds.rows.get(`${held.answer.ref}:${saveId}`).data.cart, hash);
   assert.deepEqual(ctx.storage.coupons.rows.get(saveId).data, before, "reading and holding does not rewrite the stored coupon");
 
   const dashed = await ask(ctx, { cart: "cart-2", codes: ["spring-25"] });
@@ -110,13 +136,14 @@ test("holds and uses stored before the ASCII rule still block, release, and sett
   await ctx.storage.uses.put(`order-test:${id}`, { coupon: id, order: "order-test", test: true, at: ago });
   const liveCart = await cartKey("shopper-a");
   const oldCart = await cartKey("shopper-old");
-  const ref = `h_44444444444444444444.${id}`;
-  const holdId = `${liveCart}:${id}`;
-  await ctx.storage.holds.put(holdId, { coupon: id, cart: liveCart, ref, until: soon() });
-  await ctx.storage.holds.put(`${oldCart}:${id}`, { coupon: id, cart: oldCart, ref: `h_55555555555555555555.${id}`, until: new Date(Date.now() - 1000).toISOString() });
+  const ref = `h1.${liveCart}.1.4444444444444444`;
+  const oldRef = `h1.${oldCart}.1.5555555555555555`;
+  const holdId = `${ref}:${id}`;
+  await seedEnvelopeHold(ctx, { cartHash: liveCart, generation: 1, ref, couponId: id, code: "Save10", limit: 2, until: soon() });
+  await seedEnvelopeHold(ctx, { cartHash: oldCart, generation: 1, ref: oldRef, couponId: id, code: "Save10", limit: 2, until: new Date(Date.now() - 1000).toISOString() });
 
   await plugin.hooks.cron({ name: "sweep" }, ctx);
-  assert.equal(ctx.storage.holds.rows.has(`${oldCart}:${id}`), false, "an expired pre-change hold still matches the sweep");
+  assert.equal(ctx.storage.holds.rows.has(`${oldRef}:${id}`), false, "an expired hold still matches the sweep");
   assert.equal(ctx.storage.holds.rows.has(holdId), true);
   assert.equal(ctx.storage.uses.rows.has(`${order}:${id}`), true, "sweep does not drop paid uses");
 
@@ -145,10 +172,9 @@ test("holds and uses stored before the ASCII rule still block, release, and sett
 
   const next = await ask(ctx, { cart: "shopper-b", codes: ["save10"], hold: true });
   assert.equal(next.codes[0].ok, true);
-  assert.ok(next.answer.ref.endsWith(`.${id}`));
   assert.notEqual(next.answer.ref, ref);
   const first = await deliver(ctx, [paid(order, { from: "dinkus-coupons", ref, codes: ["Save10"] })]);
-  assert.deepEqual(first, { courier: 1, saved: 0, moved: true }, "the paid use already stored is not counted twice");
+  assert.deepEqual(first, { courier: 1, saved: 0, moved: true, quarantined: 1 });
   const settled = await deliver(ctx, [paid("order-new", { from: "dinkus-coupons", ref: next.answer.ref, codes: ["SAVE10"] })], { after: "k1", next: "k2" });
   assert.deepEqual(settled, { courier: 1, saved: 1, moved: true });
   assert.equal(ctx.storage.holds.rows.size, 0, "settling drops the hold the ref names");
@@ -170,9 +196,9 @@ test("a one-use-per-shopper row stored before the ASCII rule still matches the s
   const lee = await emailKey("lee@example.test");
   await ctx.storage.uses.put(`order-sam:${id}`, { coupon: id, order: "order-sam", email: sam, test: false, at: ago });
   const cart = await cartKey("lee-cart");
-  const ref = `h_66666666666666666666.${id}`;
-  const holdId = `${cart}:${id}`;
-  await ctx.storage.holds.put(holdId, { coupon: id, cart, ref, email: lee, until: soon() });
+  const ref = `h1.${cart}.1.6666666666666666`;
+  const holdId = `${ref}:${id}`;
+  await seedEnvelopeHold(ctx, { cartHash: cart, generation: 1, ref, couponId: id, code: "Welcome", oncePerShopper: true, email: lee, until: soon() });
   const before = structuredClone(ctx.storage.holds.rows.get(holdId).data);
 
   const samAgain = await ask(ctx, { cart: "sam-cart", codes: ["welcome"], email: "SAM@Example.test" });
@@ -211,12 +237,12 @@ test("an NFC coupon stored before the ASCII rule still loads, and its hold and u
   await ctx.storage.coupons.put(saveId, legacyCoupon("SAVE10"));
   const cart = await cartKey("cafe-cart");
   const shared = await cartKey("shared-cart");
-  const ref = `h_77777777777777777777.${id}`;
-  const holdId = `${cart}:${id}`;
-  const saveHold = `${shared}:${saveId}`;
-  const saveRef = `h_88888888888888888888.${saveId}`;
-  await ctx.storage.holds.put(holdId, { coupon: id, cart, ref, until: soon() });
-  await ctx.storage.holds.put(saveHold, { coupon: saveId, cart: shared, ref: saveRef, until: soon() });
+  const ref = `h1.${cart}.1.7777777777777777`;
+  const holdId = `${ref}:${id}`;
+  const saveRef = `h1.${shared}.1.8888888888888888`;
+  const saveHold = `${saveRef}:${saveId}`;
+  await seedEnvelopeHold(ctx, { cartHash: cart, generation: 1, ref, couponId: id, code: NFC, limit: 1, until: soon() });
+  await seedEnvelopeHold(ctx, { cartHash: shared, generation: 1, ref: saveRef, couponId: saveId, code: "SAVE10", until: soon() });
   const couponBefore = structuredClone(ctx.storage.coupons.rows.get(id).data);
   const holdBefore = structuredClone(ctx.storage.holds.rows.get(holdId));
   const saveBefore = structuredClone(ctx.storage.holds.rows.get(saveHold));
@@ -274,8 +300,9 @@ test("an NFD coupon stored before the ASCII rule still matches that exact key, r
   await ctx.storage.coupons.put(id, legacyCoupon(NFD, { limit: 1 }));
   assert.equal(ctx.storage.coupons.rows.get(id).data.key, NFD);
   const cart = await cartKey("nfd-cart");
-  const holdId = `${cart}:${id}`;
-  await ctx.storage.holds.put(holdId, { coupon: id, cart, ref: `h_99999999999999999999.${id}`, until: soon() });
+  const ref = `h1.${cart}.1.9999999999999999`;
+  const holdId = `${ref}:${id}`;
+  await seedEnvelopeHold(ctx, { cartHash: cart, generation: 1, ref, couponId: id, code: NFD, limit: 1, until: soon() });
   const holdBefore = structuredClone(ctx.storage.holds.rows.get(holdId).data);
 
   const typed = await ask(ctx, { cart: "nfd-cart", codes: ["cafe\u030125"], hold: true });
@@ -284,7 +311,7 @@ test("an NFD coupon stored before the ASCII rule still matches that exact key, r
   assert.deepEqual(ctx.storage.holds.rows.get(holdId).data, holdBefore);
   assert.equal((await routes["tools/get"].handler(owner({ code: "cafe\u030125" }), ctx)).coupon.id, id);
 
-  // No ref: the paid order is counted by the stored code key, and the hold stays until release.
+  // No ref: the paid order is counted by the stored code key (and flagged as refless_over_limit anomaly while held).
   const settled = await deliver(ctx, [paid("order-nfd", { from: "dinkus-coupons", codes: [NFD] })]);
   assert.equal(settled.saved, 1);
   assert.equal(ctx.storage.uses.rows.get(`order-nfd:${id}`).data.coupon, id);

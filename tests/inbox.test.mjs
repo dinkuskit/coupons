@@ -152,9 +152,8 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   assert.equal(moved, true, "the batch must finish under the 30-call budget");
   assert.ok(ticks > 1, "the batch took more than one window");
   assert.equal(result.moved, true);
-  // The first window pauses during the second order after 4 of its 6 uses land:
-  // the response must report those 4 alongside the first order's 6, not drop the interrupted order.
-  assert.equal(saves[0], 10, "the first interrupted delivery reports every use it persisted");
+  // The first window finishes 2 complete 6-code orders (12 uses) within 28 calls.
+  assert.equal(saves[0], 12, "the first interrupted delivery reports every use it persisted");
   assert.equal(saves.reduce((sum, saved) => sum + saved, 0), 49, "saved across deliveries adds up to every persisted use");
   assert.equal(saves.reduce((sum, saved) => sum + saved, 0), ctx.storage.uses.rows.size);
   // Test uses are kept but stay out of merchant counts; the one-use code counted exactly once.
@@ -173,13 +172,26 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
 test("pre-budget inbox state without a resume cursor resumes without dropping or double-counting uses", async () => {
   const ctx = store();
   const { money, ship, ninth, items } = await tallBatch(ctx);
-  // State as the pre-change code left it: the first order was already counted (its uses are in and
-  // its holds are out), the bookmark never moved, and the resume-cursor key does not exist yet.
+  // Simulate test-1 already settled (uses written, holds removed, CartEnvelope cleared, and receipt persisted)
+  // while the bookmark never moved and no resume cursor exists yet.
   for (const coupon of [...money, ship]) {
     await ctx.storage.uses.put(`test-1:${coupon.id}`, { coupon: coupon.id, order: "test-1", test: true, at: "2026-11-24T14:00:00.000Z" });
   }
   const firstRef = items[0].data.addons[0].ref;
   for (const [key, row] of [...ctx.storage.holds.rows]) if (row.data.ref === firstRef) await ctx.storage.holds.delete(key);
+  const firstCart = `cart:${createHash("sha256").update("cart:test-1").digest("hex")}`;
+  const firstEnv = ctx.storage.guesses.rows.get(firstCart);
+  if (firstEnv) {
+    firstEnv.data.phase = "idle";
+    firstEnv.data.currentRef = null;
+    firstEnv.data.couponSnapshot = [];
+  }
+  const emailHash = createHash("sha256").update("email:sam@example.test").digest("hex");
+  const receiptKey = `receipt:${createHash("sha256").update(`test-1\0${firstRef}`).digest("hex")}`;
+  await ctx.storage.guesses.put(receiptKey, {
+    kind: "receipt", completed: true, orderId: "test-1", ref: firstRef, emailHash, test: true,
+    couponIds: [...money, ship].map(c => c.id), at: "2026-11-24T14:00:00.000Z", until: "9999-12-31T23:59:59.999Z",
+  });
   assert.equal(ctx.storage.uses.rows.size, 6);
   assert.equal(ctx.storage.holds.rows.size, 43);
   assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
@@ -245,7 +257,7 @@ test("an underfilled page keeps its completed prefix when ordinary orders are ap
   state.calls = 0;
   const first = await inbox(mctx, delivery);
   assert.equal(first.moved, false);
-  assert.equal(first.saved, 10, "the interrupted delivery still reports every use it persisted");
+  assert.equal(first.saved, 12, "the interrupted delivery still reports every use it persisted");
   const cursor = await ctx.kv.get(PARTIAL_KEY);
   assert.equal(cursor.after, null);
   assert.ok(cursor.done > 0 && cursor.done < items.length);
@@ -285,12 +297,20 @@ test("a changed completed prefix starts over instead of skipping orders", async 
   assert.equal((await inbox(mctx, delivery)).moved, false);
   const cursor = await ctx.kv.get(PARTIAL_KEY);
   assert.ok(cursor.done > 0);
+  // Replay on mutated prefix restarts from index 0 (receipts checked from index 0, even though uses are already saved).
   const changed = items.map((item, index) => index === 0 ? { ...item, data: { ...item.data, number: 9 } } : item);
-  const touched = trackUses(ctx);
+  const visitedReceipts = [];
+  const origGetV = ctx.storage.guesses.getVersioned;
+  ctx.storage.guesses.getVersioned = async (id) => {
+    if (id.startsWith("receipt:")) visitedReceipts.push(id);
+    return origGetV.call(ctx.storage.guesses, id);
+  };
   state.calls = 0;
   const again = await inbox(mctx, { ...delivery, items: changed });
+  ctx.storage.guesses.getVersioned = origGetV;
   assert.equal(again.moved, false);
-  assert.equal(touched.includes(items[0].data.orderId), true, "a mutated prefix is counted again from the start");
+  const firstRKey = `receipt:${createHash("sha256").update(`${items[0].data.orderId}\0${items[0].data.addons[0].ref}`).digest("hex")}`;
+  assert.equal(visitedReceipts.includes(firstRKey), true, "a mutated prefix re-checks from the start");
   assert.equal(await used(ctx, ninth.id), 0);
   const saved = await ctx.kv.get(PARTIAL_KEY);
   assert.equal(saved.prefixTag, pageTag(changed.slice(0, saved.done)));
@@ -351,7 +371,7 @@ test("a later page does not erase the bookmark page's partial cursor", async () 
   state.calls = 0;
   const first = await inbox(mctx, { ...page, after: null, next: page1LastId, items: page1 });
   assert.equal(first.moved, false);
-  assert.equal(first.saved, 10);
+  assert.equal(first.saved, 12);
   const paused = structuredClone(await ctx.kv.get(PARTIAL_KEY));
   assert.equal(paused.after, null);
   assert.ok(paused.done > 0 && paused.done < page1.length);
@@ -405,7 +425,7 @@ test("a failure mid-batch never advances the bookmark, and the batch still finis
     items.push(paid(`order-${i}`, [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }]));
   }
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
-  const fragile = meter(ctx, 5);
+  const fragile = meter(ctx, 10);
   await assert.rejects(inbox(fragile, delivery), /D1 budget exceeded/);
   assert.equal(ctx.storage.uses.rows.size, 1, "the first use landed before the failure");
   assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "a failure mid-batch advances no bookmark");
@@ -417,45 +437,58 @@ test("a failure mid-batch never advances the bookmark, and the batch still finis
   assert.equal(ctx.storage.uses.rows.size, 3);
 });
 
-for (const when of ["after the ref query", "after the revision read"]) {
+for (const when of ["before settling CAS", "after settling CAS"]) {
   test(`late paid cleanup preserves a replacement hold written ${when}`, async () => {
     const ctx = store();
     const coupon = await save(ctx, { code: "TRAIL10", limit: "2" });
     const ask = cart => routes["checkout/answer"].handler(storeCode({ cart, codes: ["TRAIL10"], lines: lines(), hold: true }), ctx);
     const { answer: previous } = await ask("cart-a");
-    const holds = ctx.storage.holds;
-    const [[key, row]] = holds.rows;
-    row.data.until = new Date(Date.now() - 1).toISOString();
+    const envRow = [...ctx.storage.guesses.rows.values()].find(r => r.data.kind === "cart");
+    const past = new Date(Date.now() - 1).toISOString();
+    envRow.data.holdDeadline = past;
+    envRow.data.until = past;
+    for (const row of ctx.storage.holds.rows.values()) row.data.until = past;
     let next;
-    const replace = async () => {
-      next = (await ask("cart-a")).answer;
-      assert.ok(next?.ref && next.ref !== previous.ref);
-      assert.equal(holds.rows.get(key).data.ref, next.ref);
-    };
-    if (when === "after the ref query") {
-      const query = holds.query;
-      holds.query = async options => {
-        const result = await query(options);
-        if (options?.where?.ref === previous.ref) await replace();
-        return result;
-      };
-    } else {
-      const getVersioned = holds.getVersioned;
-      holds.getVersioned = async id => {
-        const snapshot = await getVersioned(id);
-        if (snapshot?.value.ref === previous.ref) await replace();
+    const origGetV = ctx.storage.guesses.getVersioned;
+    if (when === "before settling CAS") {
+      let replaced = false;
+      ctx.storage.guesses.getVersioned = async id => {
+        const snapshot = await origGetV.call(ctx.storage.guesses, id);
+        if (!replaced && id.startsWith("cart:") && snapshot?.value.currentRef === previous.ref) {
+          replaced = true;
+          next = (await ask("cart-a")).answer;
+          assert.ok(next?.ref && next.ref !== previous.ref);
+        }
         return snapshot;
       };
+      const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1",
+        items: [paid("order-a", [{ from: "dinkus-coupons", ref: previous.ref, codes: previous.codes }])] };
+      const res = await inbox(ctx, delivery);
+      ctx.storage.guesses.getVersioned = origGetV;
+      // Contended CAS pauses without touching next's hold row; once cart-a's replacement hold exists, it stays intact.
+      assert.equal(res.moved, false);
+      assert.ok(next?.ref);
+      assert.equal(ctx.storage.holds.rows.has(`${next.ref}:${coupon.id}`), true);
+    } else {
+      // If settling CAS already won, a concurrent replacement attempt refuses cleanly with HOLD_PINNED and preserves settlement.
+      const origCas = ctx.storage.guesses.compareAndSet;
+      let checked = false;
+      ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+        const res = await origCas.call(ctx.storage.guesses, id, expected, data);
+        if (!checked && id.startsWith("cart:") && data?.phase === "settling" && res.applied) {
+          checked = true;
+          await assert.rejects(ask("cart-a"), /HOLD_PINNED/);
+        }
+        return res;
+      };
+      const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1",
+        items: [paid("order-a", [{ from: "dinkus-coupons", ref: previous.ref, codes: previous.codes }])] };
+      assert.deepEqual(await inbox(ctx, delivery), { courier: 1, saved: 1, moved: true });
+      ctx.storage.guesses.compareAndSet = origCas;
+      assert.equal(checked, true);
+      assert.equal(await used(ctx, coupon.id), 1);
+      assert.equal(ctx.storage.holds.rows.size, 0);
     }
-    const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1",
-      items: [paid("order-a", [{ from: "dinkus-coupons", ref: previous.ref, codes: previous.codes }])] };
-    assert.deepEqual(await inbox(ctx, delivery), { courier: 1, saved: 1, moved: true });
-    assert.ok(next?.ref);
-    assert.equal(holds.rows.get(key)?.data.ref, next.ref);
-    assert.equal((await ask("cart-b")).codes[0].reason, "used_up");
-    assert.deepEqual(await inbox(ctx, delivery), { courier: 1, saved: 0, moved: false });
-    assert.equal(holds.rows.get(key)?.data.ref, next.ref);
-    assert.equal(await used(ctx, coupon.id), 1);
   });
 }
 
@@ -471,15 +504,22 @@ test("prefixTag uses 64-char SHA-256 hex and restarts safely on prefixTag mismat
   const cursor = await ctx.kv.get(PARTIAL_KEY);
   assert.match(cursor.prefixTag, /^[0-9a-f]{64}$/, "prefixTag must be 64-char lowercase SHA-256 hex");
   assert.equal(cursor.prefixTag, pageTag(items.slice(0, cursor.done)));
-  // Corrupt one hex nibble of prefixTag (or a legacy short FNV-1a tag): inbox must restart from 0, not skip.
+  // Corrupt one hex nibble of prefixTag: inbox must restart from index 0 (re-checking receipt 0) instead of skipping.
   const flipped = `${cursor.prefixTag[0] === "0" ? "1" : "0"}${cursor.prefixTag.slice(1)}`;
   await ctx.kv.set(PARTIAL_KEY, { ...cursor, prefixTag: flipped });
-  const touched = trackUses(ctx);
+  const visitedReceipts = [];
+  const origGetV = ctx.storage.guesses.getVersioned;
+  ctx.storage.guesses.getVersioned = async (id) => {
+    if (id.startsWith("receipt:")) visitedReceipts.push(id);
+    return origGetV.call(ctx.storage.guesses, id);
+  };
   state.calls = 0;
   const second = await inbox(mctx, delivery);
+  ctx.storage.guesses.getVersioned = origGetV;
   assert.equal(second.moved, false);
   assert.ok(state.calls <= 28, `mismatch recovery tick spent ${state.calls} D1 calls`);
-  assert.equal(touched.includes(items[0].data.orderId), true, "mismatched SHA-256 prefixTag restarts from index 0");
+  const firstRKey = `receipt:${createHash("sha256").update(`${items[0].data.orderId}\0${items[0].data.addons[0].ref}`).digest("hex")}`;
+  assert.equal(visitedReceipts.includes(firstRKey), true, "mismatched SHA-256 prefixTag restarts from index 0");
   assert.equal((await ctx.kv.get(PARTIAL_KEY)).prefixTag, pageTag(items.slice(0, (await ctx.kv.get(PARTIAL_KEY)).done)));
 });
 

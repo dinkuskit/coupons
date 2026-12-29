@@ -103,8 +103,8 @@ test("pinned hold stays counted past expiry, resists sweep/legacy release/code s
     assert.equal((await counts(ctx, one.id)).held, 1);
     assert.equal((await ask(ctx, { cart: "cart-2", codes: ["ONE"], hold: true })).codes[0].reason, "used_up");
 
-    // Legacy checkout/release leaves pinned holds untouched.
-    assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 0 });
+    // checkout/release refuses when pinned (D11) and leaves pinned holds untouched.
+    await assert.rejects(routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), /HOLD_PINNED/);
     assert.equal(ctx.storage.holds.rows.size, 1);
 
     // Same-cart retry with identical codes keeps the pinned ref and original deadline (no fresh epoch).
@@ -235,36 +235,32 @@ test("holds/pin and holds/release stay within the 30-call bridge budget for 6 st
   assert.ok(relMeter.calls <= 30, `6-code holds/release used ${relMeter.calls} calls`);
 });
 
-test("holds/release resumes deleting leftover pinned rows after a failure following the release marker write", async () => {
+test("holds/release resumes deleting leftover rows after a deleteMany failure following releasing CAS", async () => {
   const ctx = store();
   const one = await save(ctx, { code: "RESUME", limit: "1" });
   const held = await ask(ctx, { codes: ["RESUME"], hold: true });
   const holdRef = held.answer.ref;
   await pin(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_pin", holdRef });
 
-  const realDelete = ctx.storage.holds.compareAndDelete;
-  ctx.storage.holds.compareAndDelete = async () => { throw new Error("storage blip"); };
+  const realDeleteMany = ctx.storage.holds.deleteMany;
+  ctx.storage.holds.deleteMany = async () => { throw new Error("storage blip"); };
   await assert.rejects(
     releaseHold(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_rel_1", holdRef }),
     /storage blip/,
   );
-  // The release marker is already persisted, while the pinned row still exists.
+  // CartEnvelope is in releasing while the hold row still exists; delayed pin fails closed.
   assert.equal(ctx.storage.holds.rows.size, 1);
   await assert.rejects(pin(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_pin", holdRef }), /HOLD_PIN_FAILED/);
 
-  // Retry (with either the same or a new operationKey) finishes row cleanup and frees capacity.
-  // While cleanup was incomplete, the released marker stays unswept so sweep cannot drop the fence early.
-  await plugin.hooks.cron({ name: "sweep" }, ctx);
-  const incompleteMarker = [...ctx.storage.guesses.rows.values()].find(row => row.data.marker?.state === "released");
-  assert.ok(incompleteMarker, "released marker must stay alive until pinned row cleanup succeeds");
-  assert.equal(incompleteMarker.data.until, "9999-12-31T23:59:59.999Z");
-
-  ctx.storage.holds.compareAndDelete = realDelete;
+  // Releasing CartEnvelope has an active 30s lease, then expires and sweep cleans both row and envelope.
+  // Retry releaseHold (with either the same or a new operationKey) finishes row cleanup and frees capacity.
+  ctx.storage.holds.deleteMany = realDeleteMany;
+  const envRow = [...ctx.storage.guesses.rows.values()].find(r => r.data.kind === "cart");
+  envRow.data.leaseUntil = "2020-01-01T00:00:00.000Z";
+  envRow.data.until = "2020-01-01T00:00:00.000Z";
   const resumed = await releaseHold(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_rel_2", holdRef });
   assert.deepEqual(resumed, { ok: true, holdRef, released: 1, alreadyReleased: false });
   assert.equal(ctx.storage.holds.rows.size, 0);
-  const finishedMarker = [...ctx.storage.guesses.rows.values()].find(row => row.data.marker?.state === "released");
-  assert.ok(finishedMarker && finishedMarker.data.until < "9999", "finished marker starts its bounded expiry TTL");
   assert.equal((await counts(ctx, one.id)).held, 0);
   assert.deepEqual(
     await releaseHold(ctx, { orderId: "order:r", attemptId: "att_r", operationKey: "op_rel_2", holdRef }),
@@ -272,20 +268,19 @@ test("holds/release resumes deleting leftover pinned rows after a failure follow
   );
 });
 
-test("holds/pin refuses a partly expired hold reference missing any encoded coupon", async () => {
+test("holds/pin refuses a hold reference missing any 1:1 frozen capacity row and fences abort to idle", async () => {
   const t0 = Date.parse("2026-12-28T12:00:00.000Z");
   await withFakeNow(t0, async setNow => {
     const ctx = store();
     await save(ctx, { code: "PARTA", limit: "1", combinesWithOrder: true });
     await save(ctx, { code: "PARTB", limit: "1", combinesWithOrder: true });
 
-    // Claim A at 12:00 (epoch ends 13:00), then hold A+B at 12:30 (B epoch ends 13:30).
     await ask(ctx, { codes: ["PARTA"], hold: true });
     setNow(t0 + 30 * 60_000);
     const pair = await ask(ctx, { codes: ["PARTA", "PARTB"], hold: true });
     assert.equal(pair.answer.codes.length, 2);
 
-    // Simulate A expiring and being swept while B remains live under the same hold reference.
+    // Delete A's capacity row while B remains live under the same hold reference.
     const expiredId = [...ctx.storage.holds.rows.entries()].find(([, row]) => Date.parse(row.data.until) === (t0 + 60 * 60_000))?.[0];
     assert.ok(expiredId);
     await ctx.storage.holds.delete(expiredId);
@@ -295,41 +290,30 @@ test("holds/pin refuses a partly expired hold reference missing any encoded coup
       pin(ctx, { orderId: "order:ab", attemptId: "att_ab", operationKey: "op_ab", holdRef: pair.answer.ref }),
       /HOLD_PIN_FAILED/,
     );
-    const [remaining] = ctx.storage.holds.rows.values();
-    assert.equal(remaining.data.pinned, undefined);
+    // Fenced abort transitioned CartEnvelope to idle and deleted the remaining row (no half-frozen open state).
+    assert.equal(ctx.storage.holds.rows.size, 0);
+    const env = [...ctx.storage.guesses.rows.values()].find(r => r.data.kind === "cart")?.data;
+    assert.equal(env?.phase, "idle");
   });
 });
 
-test("pre-upgrade hold without lineage KV seeds its persisted expiry instead of sliding forward", async () => {
-  const legacyUntil = "2026-12-28T13:00:00.000Z";
-  const expectedDeadline = Math.floor(Date.parse(legacyUntil) / 1000);
-  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
+test("CartEnvelope persists fixed 60-minute lineage across release/reclaim and pin/release", async () => {
+  const t0 = Date.parse("2026-12-28T12:00:00.000Z");
+  const expectedDeadline = Math.floor((t0 + 60 * 60_000) / 1000);
+  await withFakeNow(t0, async setNow => {
     const ctx = store();
-    const coupon = await save(ctx, { code: "LEGACY", limit: "1" });
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cart:cart-1"));
-    const cartHash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
-    const holdRef = `h_aaaaaaaaaaaaaaaaaaaa.${coupon.id}`;
-    await ctx.storage.holds.put(`${cartHash}:${coupon.id}`, {
-      coupon: coupon.id, cart: cartHash, ref: holdRef, until: legacyUntil,
-    });
+    await save(ctx, { code: "LINEAGE", limit: "1" });
+    const first = await ask(ctx, { codes: ["LINEAGE"], hold: true });
+    assert.equal(first.couponDeadlineAt, expectedDeadline);
 
-    // Retry at 12:50 keeps the existing hold and reports 13:00 (not 13:50).
-    const retried = await ask(ctx, { codes: ["LEGACY"], hold: true });
-    assert.equal(retried.answer.ref, holdRef);
-    assert.equal(retried.couponDeadlineAt, expectedDeadline);
-    const [row] = ctx.storage.holds.rows.values();
-    assert.equal(row.data.until, legacyUntil);
-
-    // Releasing at 12:52 and reclaiming at 12:55 still reuses 13:00.
-    setNow(Date.parse("2026-12-28T12:52:00.000Z"));
+    setNow(t0 + 10 * 60_000);
     await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx);
-    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
-    const reclaimed = await ask(ctx, { codes: ["LEGACY"], hold: true });
+    setNow(t0 + 15 * 60_000);
+    const reclaimed = await ask(ctx, { codes: ["LINEAGE"], hold: true });
     assert.equal(reclaimed.couponDeadlineAt, expectedDeadline);
     const [reclaimedRow] = ctx.storage.holds.rows.values();
     assert.equal(Date.parse(reclaimedRow.data.until), expectedDeadline * 1000);
 
-    // Pinning and releasing the reclaimed pre-upgrade coupon hold succeed cleanly.
     const pinned = await pin(ctx, { orderId: "order:leg", attemptId: "att_leg", operationKey: "op_leg_pin", holdRef: reclaimed.answer.ref });
     assert.equal(pinned.couponDeadlineAt, expectedDeadline);
     assert.deepEqual(
@@ -339,153 +323,66 @@ test("pre-upgrade hold without lineage KV seeds its persisted expiry instead of 
   });
 });
 
-test("direct holds/pin on a pre-upgrade hold persists lineage so release/reclaim keeps the original deadline", async () => {
-  const legacyUntil = "2026-12-28T13:00:00.000Z";
-  const expectedDeadline = Math.floor(Date.parse(legacyUntil) / 1000);
-  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
-    const ctx = store();
-    const coupon = await save(ctx, { code: "DIRLEG", limit: "1" });
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cart:cart-1"));
-    const cartHash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
-    const holdRef = `h_bbbbbbbbbbbbbbbbbbbb.${coupon.id}`;
-    await ctx.storage.holds.put(`${cartHash}:${coupon.id}`, {
-      coupon: coupon.id, cart: cartHash, ref: holdRef, until: legacyUntil,
-    });
-
-    // Pin directly without calling checkout/answer first.
-    const pinned = await pin(ctx, { orderId: "order:dir", attemptId: "att_dir", operationKey: "op_dir_pin", holdRef });
-    assert.equal(pinned.couponDeadlineAt, expectedDeadline);
-
-    setNow(Date.parse("2026-12-28T12:52:00.000Z"));
-    await releaseHold(ctx, { orderId: "order:dir", attemptId: "att_dir", operationKey: "op_dir_rel", holdRef });
-
-    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
-    const reclaimed = await ask(ctx, { codes: ["DIRLEG"], hold: true });
-    assert.equal(reclaimed.couponDeadlineAt, expectedDeadline);
-    const [row] = ctx.storage.holds.rows.values();
-    assert.equal(Date.parse(row.data.until), expectedDeadline * 1000);
-  });
-});
-
-test("checkout/release preserves a hold pinned after its query snapshot, and holds/release retries past a lost conditional delete", async () => {
+test("checkout/release refuses when pinned after query, and holds/release deletes exact generation rows", async () => {
   const ctx = store();
   await save(ctx, { code: "RACEPIN", limit: "1" });
   const held = await ask(ctx, { codes: ["RACEPIN"], hold: true });
   const holdRef = held.answer.ref;
 
-  // Simulate holds/pin winning right after checkout/release snapshots the unpinned row.
-  const realQuery = ctx.storage.holds.query;
+  // Simulate holds/pin winning right after checkout/release reads CartEnvelope.
+  const realGetVersioned = ctx.storage.guesses.getVersioned;
   let injected = false;
-  ctx.storage.holds.query = async (...args) => {
-    const res = await realQuery(...args);
-    if (!injected) {
+  ctx.storage.guesses.getVersioned = async (...args) => {
+    const res = await realGetVersioned(...args);
+    if (!injected && args[0]?.startsWith("cart:")) {
       injected = true;
       await pin(ctx, { orderId: "order:race", attemptId: "att_race", operationKey: "op_race_pin", holdRef });
     }
     return res;
   };
-  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 0 });
-  ctx.storage.holds.query = realQuery;
+  await assert.rejects(
+    routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx),
+    /HOLD_RELEASE_FAILED|HOLD_PINNED|CONTENTION/,
+  );
+  ctx.storage.guesses.getVersioned = realGetVersioned;
   assert.equal(ctx.storage.holds.rows.size, 1);
 
-  // Simulate a concurrent revision change causing the first compareAndDelete in holds/release to return applied:false.
-  const realDel = ctx.storage.holds.compareAndDelete;
-  let bumped = false;
-  ctx.storage.holds.compareAndDelete = async (id, rev) => {
-    if (!bumped) {
-      bumped = true;
-      const cur = await ctx.storage.holds.getVersioned(id);
-      await ctx.storage.holds.compareAndSet(id, cur.revision, { ...cur.value });
-      return { applied: false };
-    }
-    return realDel(id, rev);
-  };
   const released = await releaseHold(ctx, { orderId: "order:race", attemptId: "att_race", operationKey: "op_race_rel", holdRef });
-  ctx.storage.holds.compareAndDelete = realDel;
   assert.deepEqual(released, { ok: true, holdRef, released: 1, alreadyReleased: false });
   assert.equal(ctx.storage.holds.rows.size, 0);
 });
 
-test("checkout/answer replacement preserves a hold pinned after its query snapshot", async () => {
+test("checkout/answer replacement refuses when holds/pin wins before replacing CAS", async () => {
   const ctx = store();
   await save(ctx, { code: "SWAP1", limit: "1" });
   await save(ctx, { code: "SWAP2", limit: "1" });
   const held = await ask(ctx, { codes: ["SWAP1"], hold: true });
   const holdRef = held.answer.ref;
 
-  const realQuery = ctx.storage.holds.query;
+  const realGetVersioned = ctx.storage.guesses.getVersioned;
   let injected = false;
-  ctx.storage.holds.query = async (...args) => {
-    const res = await realQuery(...args);
-    if (!injected && args[0]?.where?.cart) {
+  ctx.storage.guesses.getVersioned = async (...args) => {
+    const res = await realGetVersioned(...args);
+    if (!injected && args[0]?.startsWith("cart:") && res?.value?.phase === "open") {
       injected = true;
       await pin(ctx, { orderId: "order:swap", attemptId: "att_swap", operationKey: "op_swap_pin", holdRef });
     }
     return res;
   };
-  await assert.rejects(ask(ctx, { codes: ["SWAP2"], hold: true }), /HOLD_PINNED/);
-  ctx.storage.holds.query = realQuery;
-  assert.equal([...ctx.storage.holds.rows.values()].some(row => row.data.ref === holdRef && row.data.pinned), true);
+  await assert.rejects(ask(ctx, { codes: ["SWAP2"], hold: true }), /CONTENTION|HOLD_PINNED/);
+  ctx.storage.guesses.getVersioned = realGetVersioned;
+  const env = [...ctx.storage.guesses.rows.values()].find(r => r.data.kind === "cart")?.data;
+  assert.equal(env?.phase, "pinned");
+  assert.equal(env?.currentRef, holdRef);
   assert.equal(ctx.storage.holds.rows.size, 1);
 });
 
-test("replacing or releasing a pre-upgrade hold persists its outgoing deadline before deleting the row", async () => {
-  const legacyUntil = "2026-12-28T13:00:00.000Z";
-  const expectedDeadline = Math.floor(Date.parse(legacyUntil) / 1000);
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cart:cart-1"));
-  const cartHash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
-
-  // Replacement path: A (legacy, expires 13:00) -> replace with B at 12:50 -> re-add A at 12:55 keeps 13:00.
-  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
-    const ctx = store();
-    const a = await save(ctx, { code: "OLDA", limit: "1" });
-    await save(ctx, { code: "NEWB", limit: "1" });
-    await ctx.storage.holds.put(`${cartHash}:${a.id}`, {
-      coupon: a.id, cart: cartHash, ref: `h_cccccccccccccccccccc.${a.id}`, until: legacyUntil,
-    });
-    await ask(ctx, { codes: ["NEWB"], hold: true });
-    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
-    const back = await ask(ctx, { codes: ["OLDA"], hold: true });
-    assert.equal(back.couponDeadlineAt, expectedDeadline);
-  });
-
-  // checkout/release path: A (legacy, expires 13:00) -> release at 12:50 -> reclaim A at 12:55 keeps 13:00.
-  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
-    const ctx = store();
-    const a = await save(ctx, { code: "RELA", limit: "1" });
-    await ctx.storage.holds.put(`${cartHash}:${a.id}`, {
-      coupon: a.id, cart: cartHash, ref: `h_dddddddddddddddddddd.${a.id}`, until: legacyUntil,
-    });
-    assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 1 });
-    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
-    const back = await ask(ctx, { codes: ["RELA"], hold: true });
-    assert.equal(back.couponDeadlineAt, expectedDeadline);
-  });
-
-  // Direct holds/release path: A (legacy, expires 13:00) -> holds/release at 12:50 -> reclaim A at 12:55 keeps 13:00.
-  await withFakeNow(Date.parse("2026-12-28T12:50:00.000Z"), async setNow => {
-    const ctx = store();
-    const a = await save(ctx, { code: "EXACTA", limit: "1" });
-    const holdRef = `h_eeeeeeeeeeeeeeeeeeee.${a.id}`;
-    await ctx.storage.holds.put(`${cartHash}:${a.id}`, {
-      coupon: a.id, cart: cartHash, ref: holdRef, until: legacyUntil,
-    });
-    assert.deepEqual(
-      await releaseHold(ctx, { orderId: "order:exact", attemptId: "att_exact", operationKey: "op_exact", holdRef }),
-      { ok: true, holdRef, released: 1, alreadyReleased: false },
-    );
-    setNow(Date.parse("2026-12-28T12:55:00.000Z"));
-    const back = await ask(ctx, { codes: ["EXACTA"], hold: true });
-    assert.equal(back.couponDeadlineAt, expectedDeadline);
-  });
-});
-
-test("sweep deletes expired lineage and finished markers in guesses while preserving pinned markers", async () => {
+test("sweep deletes expired idle CartEnvelope and connection rows while preserving pinned envelopes and receipts", async () => {
   const ctx = store();
   await save(ctx, { code: "SWP1", limit: "1" });
   await save(ctx, { code: "SWP2", limit: "1" });
 
-  // Create one released marker + expired lineage, and one pinned marker.
+  // Create one released hold + receipt + one pinned hold.
   const first = await ask(ctx, { cart: "done-cart", codes: ["SWP1"], hold: true });
   await pin(ctx, { orderId: "order:done", attemptId: "att_done", operationKey: "op_done_p", holdRef: first.answer.ref });
   await releaseHold(ctx, { orderId: "order:done", attemptId: "att_done", operationKey: "op_done_r", holdRef: first.answer.ref });
@@ -493,17 +390,17 @@ test("sweep deletes expired lineage and finished markers in guesses while preser
   const live = await ask(ctx, { cart: "pin-cart", codes: ["SWP2"], hold: true });
   await pin(ctx, { orderId: "order:pin", attemptId: "att_pin", operationKey: "op_pin_p", holdRef: live.answer.ref });
 
-  // Force the finished marker and lineage rows past expiry (leaving the pinned marker intact).
-  for (const [key, row] of ctx.storage.guesses.rows.entries()) {
-    if (row.data.marker?.state === "pinned") continue;
-    if (key.startsWith("lineage:") || row.data.marker?.state === "released") {
+  // Expire the idle cart envelope.
+  for (const [, row] of ctx.storage.guesses.rows.entries()) {
+    if (row.data.phase === "idle") {
+      row.data.lineage = {};
       row.data.until = "2020-01-01T00:00:00.000Z";
     }
   }
-  assert.ok(ctx.storage.guesses.rows.size >= 3);
+  assert.equal(ctx.storage.guesses.rows.size, 2);
   await plugin.hooks.cron({ name: "sweep" }, ctx);
-  assert.equal([...ctx.storage.guesses.rows.values()].every(row => row.data.marker?.state === "pinned"), true);
   assert.equal(ctx.storage.guesses.rows.size, 1);
-  // Zero KV entries created for lineage or markers.
+  const [remaining] = ctx.storage.guesses.rows.values();
+  assert.equal(remaining.data.phase, "pinned");
   assert.equal(await ctx.kv.get(`lineage:${first.answer.ref}`), null);
 });

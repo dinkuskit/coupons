@@ -4,7 +4,35 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, metered, newRef, OverBudget, PINNED_UNTIL, requireBudget, sha256, type Gate, type Guess, type Hold, type HoldMarker, type HoldPin, type Use } from "./store.js";
+import {
+  cartEnvelopeKey,
+  CLOCK_SKEW_MARGIN_MS,
+  computeEnvelopeUntil,
+  db,
+  emailKey,
+  emptyCartEnvelope,
+  envelopeRowIds,
+  holdRowId,
+  isCartEnvelope,
+  isReceiptRecord,
+  makeHoldRef,
+  maxLineageUntilIso,
+  metered,
+  newNonce,
+  OverBudget,
+  parseHoldRef,
+  PINNED_UNTIL,
+  pruneLineage,
+  requireBudget,
+  sha256,
+  toIdleEnvelope,
+  TRANSITIONAL_LEASE_MS,
+  type CartEnvelope,
+  type ConnectionGuess,
+  type CouponSnapshot,
+  type Gate,
+  type GuessDoc,
+} from "./store.js";
 import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -22,6 +50,11 @@ export const CONNECTION_TRIES = 50;
 export const CART_EMAIL_TRIES = 5;
 export const CONNECTION_EMAIL_TRIES = 25;
 const WAIT_MS = 60 * 60_000;
+
+/** EmDash's sandbox bridge caps one route invocation at 30 storage+kv calls; checkout/answer caps normal/saturated work at 27 (+3 reserved). */
+const BRIDGE_CAP = 30;
+const ANSWER_WORK_LIMIT = 27;
+const PIN_WORK_LIMIT = 26;
 
 export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "unsupported";
 
@@ -106,16 +139,125 @@ export type CodeResult =
   | { code: string; ok: false; reason: Reason; message: string };
 export interface AddonAnswer { from: string; ref?: string; codes: string[]; ship?: "free"; lines: { item: string; price: string; qty: number; off: string }[] }
 
-const blocked = (guess: Guess | null, now: number) => Boolean(guess?.blocked && Date.parse(guess.until) > now);
+function contention(): never {
+  throw new PluginRouteError("CONTENTION", "Check the codes again.", 409, { retryable: true });
+}
 
-function nextGuessState(live: Guess | null, now: number, patch: Partial<Guess>, reachBlock: boolean): Guess {
+function budgetExceeded(): never {
+  throw new PluginRouteError("CHECKOUT_BUDGET_EXCEEDED", "Try fewer discount codes or check again later.", 409, { retryable: false });
+}
+
+function holdPinnedError(): never {
+  throw new PluginRouteError("HOLD_PINNED", "This checkout's coupon hold is pinned until released.", 409);
+}
+
+export function normalizeCartEnvelope(doc: GuessDoc | null | undefined, cartHash: string, nowMs: number): CartEnvelope {
+  if (isCartEnvelope(doc)) return doc;
+  const base = emptyCartEnvelope(cartHash, nowMs);
+  if (doc && record(doc) && typeof doc.wrong === "number" && typeof doc.until === "string") {
+    const live = Date.parse(doc.until) > nowMs;
+    if (live) {
+      base.wrong = doc.wrong;
+      base.blocked = Boolean(doc.blocked);
+      base.guessUntil = doc.until;
+      if (typeof doc.emailProbes === "number") base.emailProbes = doc.emailProbes;
+      if (Array.isArray(doc.emails)) base.emails = doc.emails.filter((e): e is string => typeof e === "string");
+      base.until = doc.until;
+    }
+  }
+  return base;
+}
+
+const isGuessBlocked = (doc: GuessDoc | null | undefined, nowMs: number): boolean => {
+  if (!doc) return false;
+  if (isCartEnvelope(doc)) return Boolean(doc.blocked && doc.guessUntil && Date.parse(doc.guessUntil) > nowMs);
+  return Boolean((doc as ConnectionGuess).blocked && Date.parse(doc.until) > nowMs);
+};
+
+const guessWrongCount = (doc: GuessDoc | null | undefined, nowMs: number): number => {
+  if (!doc) return 0;
+  if (isCartEnvelope(doc)) return doc.guessUntil && Date.parse(doc.guessUntil) > nowMs ? doc.wrong : 0;
+  return Date.parse(doc.until) > nowMs ? (doc as ConnectionGuess).wrong : 0;
+};
+
+const guessEmailsSeen = (doc: GuessDoc | null | undefined, nowMs: number): string[] => {
+  if (!doc) return [];
+  if (isCartEnvelope(doc)) return doc.guessUntil && Date.parse(doc.guessUntil) > nowMs && Array.isArray(doc.emails) ? doc.emails : [];
+  return Date.parse(doc.until) > nowMs && Array.isArray((doc as ConnectionGuess).emails) ? (doc as ConnectionGuess).emails! : [];
+};
+
+function applyCartGuessPatch(
+  existing: GuessDoc | null,
+  cartHash: string,
+  nowMs: number,
+  mutate: (live: { wrong: number; blocked: boolean; guessUntil?: string; emailProbes?: number; emails?: string[] } | null) =>
+    { write: false; blocked: boolean } | { write: true; wrong: number; blocked: boolean; guessUntil: string; emailProbes?: number; emails?: string[] },
+): { write: false; result: boolean; doc?: CartEnvelope } | { write: true; next: CartEnvelope; result: boolean } {
+  const env = normalizeCartEnvelope(existing, cartHash, nowMs);
+  const live = env.guessUntil && Date.parse(env.guessUntil) > nowMs
+    ? { wrong: env.wrong, blocked: env.blocked, guessUntil: env.guessUntil, emailProbes: env.emailProbes, emails: env.emails }
+    : null;
+  const step = mutate(live);
+  if (!step.write) return { write: false, result: step.blocked, doc: env };
+  const next: CartEnvelope = {
+    ...env,
+    wrong: step.wrong,
+    blocked: step.blocked,
+    guessUntil: step.guessUntil,
+    ...(step.emailProbes !== undefined ? { emailProbes: step.emailProbes } : {}),
+    ...(step.emails !== undefined ? { emails: step.emails } : {}),
+    until: "1970-01-01T00:00:00.000Z",
+  };
+  if (step.emailProbes === undefined) delete next.emailProbes;
+  if (step.emails === undefined) delete next.emails;
+  next.until = computeEnvelopeUntil(next, nowMs);
+  return { write: true, next, result: step.blocked };
+}
+
+async function updateCartGuess(
+  ctx: PluginContext,
+  cartKey: string,
+  cartHash: string,
+  nowMs: number,
+  mutate: Parameters<typeof applyCartGuessPatch>[3],
+  initial?: { value: GuessDoc; revision: string } | null,
+): Promise<{ blocked: boolean; revision: string | null; envelope: CartEnvelope | null }> {
+  for (let tries = 0; tries < 4; tries++) {
+    const current = tries === 0 && initial !== undefined ? initial : await db(ctx).guesses.getVersioned(cartKey);
+    const step = applyCartGuessPatch(current?.value ?? null, cartHash, nowMs, mutate);
+    if (!step.write) return { blocked: step.result, revision: current?.revision ?? null, envelope: step.doc ?? null };
+    const cas = await db(ctx).guesses.compareAndSet(cartKey, current?.revision ?? null, step.next);
+    if (cas.applied) return { blocked: step.result, revision: cas.revision, envelope: step.next };
+  }
+  contention();
+}
+
+async function updateConnectionGuess(
+  ctx: PluginContext,
+  connKey: string,
+  nowMs: number,
+  mutate: (live: ConnectionGuess | null) => { write: false; result: boolean } | { write: true; next: ConnectionGuess; result: boolean },
+): Promise<boolean> {
+  for (let tries = 0; tries < 4; tries++) {
+    const current = await db(ctx).guesses.getVersioned(connKey);
+    const raw = current?.value as ConnectionGuess | undefined;
+    const live = raw && Date.parse(raw.until) > nowMs ? raw : null;
+    const step = mutate(live);
+    if (!step.write) return step.result;
+    if ((await db(ctx).guesses.compareAndSet(connKey, current?.revision ?? null, step.next)).applied) return step.result;
+  }
+  contention();
+}
+
+function nextConnState(live: ConnectionGuess | null, nowMs: number, patch: Partial<ConnectionGuess>, reachBlock: boolean): ConnectionGuess {
   const isBlocked = Boolean(live?.blocked) || reachBlock;
   const until = live?.blocked
     ? live.until
     : isBlocked
-      ? new Date(now + WAIT_MS).toISOString()
-      : (live?.until ?? new Date(now + WAIT_MS).toISOString());
+      ? new Date(nowMs + WAIT_MS).toISOString()
+      : (live?.until ?? new Date(nowMs + WAIT_MS).toISOString());
   return {
+    kind: "connection",
     wrong: live?.wrong ?? 0,
     ...(live?.emailProbes !== undefined ? { emailProbes: live.emailProbes } : {}),
     ...(live?.emails !== undefined ? { emails: live.emails } : {}),
@@ -125,234 +267,206 @@ function nextGuessState(live: Guess | null, now: number, patch: Partial<Guess>, 
   };
 }
 
-async function updateGuess<T>(
+function wrongCart(
   ctx: PluginContext,
-  id: string,
-  now: number,
-  mutate: (live: Guess | null) => { write: false; result: T } | { write: true; next: Guess; result: T },
-  initial?: { value: Guess; revision: string } | null,
-): Promise<T> {
-  for (let tries = 0; tries < 4; tries++) {
-    const current = tries === 0 && initial !== undefined ? initial : await db(ctx).guesses.getVersioned(id);
-    const live = current && Date.parse(current.value.until) > now ? current.value : null;
-    const step = mutate(live);
-    if (!step.write) return step.result;
-    if ((await db(ctx).guesses.compareAndSet(id, current?.revision ?? null, step.next)).applied) return step.result;
-  }
-  contention();
+  cartKey: string,
+  cartHash: string,
+  delta: number,
+  nowMs: number,
+  initial?: { value: GuessDoc; revision: string } | null,
+) {
+  return updateCartGuess(ctx, cartKey, cartHash, nowMs, live => {
+    const count = (live?.wrong ?? 0) + delta;
+    const reachBlock = count >= CART_TRIES;
+    const isBlocked = Boolean(live?.blocked) || reachBlock;
+    const guessUntil = live?.blocked
+      ? live.guessUntil!
+      : isBlocked
+        ? new Date(nowMs + WAIT_MS).toISOString()
+        : (live?.guessUntil ?? new Date(nowMs + WAIT_MS).toISOString());
+    return {
+      write: true,
+      wrong: count,
+      blocked: isBlocked,
+      guessUntil,
+      ...(live?.emailProbes !== undefined ? { emailProbes: live.emailProbes } : {}),
+      ...(live?.emails !== undefined ? { emails: live.emails } : {}),
+    };
+  }, initial);
 }
 
-/** Counts `delta` wrong codes in one atomic write; true when that reached or passed the limit. */
-function wrong(ctx: PluginContext, id: string, allowed: number, delta: number, now: number): Promise<boolean> {
-  return updateGuess(ctx, id, now, live => {
+function wrongConnection(ctx: PluginContext, connKey: string, delta: number, nowMs: number): Promise<boolean> {
+  return updateConnectionGuess(ctx, connKey, nowMs, live => {
     const count = (live?.wrong ?? 0) + delta;
-    const next = nextGuessState(live, now, { wrong: count }, count >= allowed);
+    const next = nextConnState(live, nowMs, { wrong: count }, count >= CONNECTION_TRIES);
     return { write: true, next, result: next.blocked };
   });
 }
 
-/** Counts one distinct `used_by_you` email probe per cart and connection; true when blocked. */
 async function recordEmailProbe(
   ctx: PluginContext,
-  cartGuess: string,
-  connectionGuess: string | null,
+  cartKey: string,
+  cartHash: string,
+  connKey: string | null,
   email: string,
-  now: number,
+  nowMs: number,
   gate?: Gate,
-): Promise<boolean> {
-  if (gate) requireBudget(gate, connectionGuess ? 4 : 2);
-  let cartInitial: { value: Guess; revision: string } | null | undefined;
+  cartInitial?: { value: GuessDoc; revision: string } | null,
+): Promise<{ blocked: boolean; revision: string | null; envelope: CartEnvelope | null }> {
+  if (gate) requireBudget(gate, connKey ? 4 : 2);
+  let initial = cartInitial;
   let connBlocked = false;
-  if (connectionGuess) {
-    cartInitial = await db(ctx).guesses.getVersioned(cartGuess);
-    const liveCart = cartInitial && Date.parse(cartInitial.value.until) > now ? cartInitial.value : null;
-    if (Array.isArray(liveCart?.emails) && liveCart.emails.includes(email)) return Boolean(liveCart.blocked);
-    connBlocked = await updateGuess(ctx, connectionGuess, now, live => {
+  if (connKey) {
+    if (initial === undefined) initial = await db(ctx).guesses.getVersioned(cartKey);
+    const seen = guessEmailsSeen(initial?.value ?? null, nowMs);
+    if (seen.includes(email)) {
+      return { blocked: isGuessBlocked(initial?.value ?? null, nowMs), revision: initial?.revision ?? null, envelope: isCartEnvelope(initial?.value) ? initial.value : null };
+    }
+    connBlocked = await updateConnectionGuess(ctx, connKey, nowMs, live => {
       const probes = (live?.emailProbes ?? 0) + 1;
-      const next = nextGuessState(live, now, { emailProbes: probes }, probes >= CONNECTION_EMAIL_TRIES);
+      const next = nextConnState(live, nowMs, { emailProbes: probes }, probes >= CONNECTION_EMAIL_TRIES);
       return { write: true, next, result: next.blocked };
     });
   }
-  const cartBlocked = await updateGuess(ctx, cartGuess, now, live => {
+  const cartResult = await updateCartGuess(ctx, cartKey, cartHash, nowMs, live => {
     const seen = Array.isArray(live?.emails) ? live.emails : [];
-    if (seen.includes(email)) return { write: false, result: Boolean(live?.blocked) };
+    if (seen.includes(email)) return { write: false, blocked: Boolean(live?.blocked) };
     const probes = (live?.emailProbes ?? 0) + 1;
     const emails = seen.length < CART_EMAIL_TRIES ? [...seen, email] : seen;
-    const next = nextGuessState(live, now, { emailProbes: probes, emails }, probes >= CART_EMAIL_TRIES);
-    return { write: true, next, result: next.blocked };
-  }, cartInitial);
-  return cartBlocked || connBlocked;
+    const reachBlock = probes >= CART_EMAIL_TRIES;
+    const isBlocked = Boolean(live?.blocked) || reachBlock;
+    const guessUntil = live?.blocked
+      ? live.guessUntil!
+      : isBlocked
+        ? new Date(nowMs + WAIT_MS).toISOString()
+        : (live?.guessUntil ?? new Date(nowMs + WAIT_MS).toISOString());
+    return {
+      write: true,
+      wrong: live?.wrong ?? 0,
+      blocked: isBlocked,
+      guessUntil,
+      emailProbes: probes,
+      emails,
+    };
+  }, initial);
+  return { blocked: cartResult.blocked || connBlocked, revision: cartResult.revision, envelope: cartResult.envelope };
 }
 
 interface Entry { id: string; coupon: Coupon; at: number }
-interface Claim { id: string; revision: string }
 
-// Longer than the sandbox's default 30-second wall time, not the shopper's 60-minute payment window.
-const CLAIM_MS = 60_000;
-/** EmDash's sandbox bridge caps one route invocation at 30 storage+kv calls. */
-const BRIDGE_CAP = 30;
-
-function contention(): never {
-  // An unavailable check, not a refused code: the store must keep the codes for retry.
-  throw new PluginRouteError("CONTENTION", "Check the codes again.", 409);
+function priorOpenHoldsGlobal(prior: CartEnvelope | null, couponId: string, nowMs: number): boolean {
+  if (!prior || prior.phase !== "open" || !prior.currentRef || !prior.holdDeadline) return false;
+  if (Date.parse(prior.holdDeadline) <= nowMs) return false;
+  return prior.couponSnapshot.some(c => c.id === couponId);
 }
 
-function budgetExceeded(): never {
-  // Deterministic 30-call bridge budget admission failure, distinct from transient CAS contention.
-  // Do not auto-retry the unchanged request; the condition can clear as active holds expire or with fewer codes.
-  throw new PluginRouteError("CHECKOUT_BUDGET_EXCEEDED", "Try fewer discount codes or check again later.", 409, { retryable: false });
+function priorOpenHoldsShopper(prior: CartEnvelope | null, couponId: string, emailHash: string, nowMs: number): boolean {
+  if (!priorOpenHoldsGlobal(prior, couponId, nowMs)) return false;
+  return prior!.emailHash === emailHash;
 }
 
-// A cart-specific hold alone cannot exclude another cart between counting and writing. Claim the
-// limited use while deciding Pay. Empty fields cannot match a coupon id, cart hash or payment ref.
-// A stopped worker leaves only a short-lived row for the existing hold sweep, not a permanent lock.
-async function claim(ctx: PluginContext, key: string, now: number): Promise<Claim> {
-  const holds = db(ctx).holds;
-  const id = `claim:${key}`;
-  const until = new Date(now + CLAIM_MS).toISOString();
-  const result = await holds.compareAndSet(id, null, { coupon: "", cart: "", ref: "", until });
-  if (result.applied) return { id, revision: result.revision };
-  // Clear an abandoned claim for the next try if budget allows. Never spin or take another checkout's place.
-  try {
-    const current = await holds.getVersioned(id);
-    if (current && Date.parse(current.value.until) <= now) await holds.compareAndDelete(id, current.revision);
-  } catch (error) {
-    if (!(error instanceof OverBudget)) throw error;
-  }
-  contention();
-}
-
-interface OwnHolds { items: { id: string; data: Hold }[]; hasMore: boolean }
-
-/** Read active holds before paid uses: the courier saves a use before removing its hold. */
+/**
+ * Authoritative post-stage recount (`D2`, `D8`, Blocker #2):
+ * Reads all active `holds` strictly before any `uses` read; in saturated `holds.count()` fallbacks,
+ * subtracts at most `1` for the prior generation ONLY when the already-read `CartEnvelope` is `open`,
+ * unexpired, and unequivocally holds that exact scope.
+ */
 async function checkLimits(
   ctx: PluginContext,
   entries: Entry[],
-  cart: string,
+  cartHash: string,
+  priorOpenEnv: CartEnvelope | null,
   email: string | undefined,
-  at: string,
+  checkNowMs: number,
   hold: boolean,
-  cachedOwn: OwnHolds | null = null,
-) {
+  stagedIds: ReadonlySet<string>,
+): Promise<Map<number, Reason | null>> {
   const taken = new Map<number, Reason | null>();
-  if (!entries.length) return { taken, own: cachedOwn && !cachedOwn.hasMore ? cachedOwn.items : null, ownCache: cachedOwn };
+  if (!entries.length) return taken;
   const { holds, uses } = db(ctx);
+  const at = new Date(checkNowMs).toISOString();
   const couponById = new Map(entries.map(e => [e.id, e.coupon]));
   const limitIds = [...new Set(entries.filter(e => e.coupon.limit !== undefined).map(e => e.id))];
-  const shopperOnlyIds = email
-    ? [...new Set(entries.filter(e => e.coupon.limit === undefined && e.coupon.oncePerShopper).map(e => e.id))]
-    : [];
-  const shopperLimitIds = email
-    ? [...new Set(entries.filter(e => e.coupon.limit !== undefined && e.coupon.oncePerShopper).map(e => e.id))]
+  const shopperIds = email
+    ? [...new Set(entries.filter(e => e.coupon.oncePerShopper).map(e => e.id))]
     : [];
 
-  // Phase 1 (Holds ONLY): finish every active-hold read and fallback before any paid-use read starts,
-  // because the courier writes a paid use before deleting its hold (a413d223).
-  let ownCache = cachedOwn;
-  const [holdsPage, shopperOnlyHoldsPage, loadedOwn] = await Promise.all([
+  // Phase 1 (Holds ONLY): finish every active-hold read and fallback before any paid-use read starts.
+  const [holdsPage, shopperHoldsPage] = await Promise.all([
     limitIds.length ? holds.query({ where: { coupon: { in: limitIds }, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-    shopperOnlyIds.length ? holds.query({ where: { coupon: { in: shopperOnlyIds }, email: email!, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-    hold && !ownCache ? holds.query({ where: { cart }, limit: 20 }) : Promise.resolve(ownCache),
+    shopperIds.length ? holds.query({ where: { coupon: { in: shopperIds }, email: email!, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
   ]);
-  ownCache = loadedOwn;
 
-  const mine = async (id: string, forEmail?: string) => {
-    if (!ownCache) ownCache = await holds.query({ where: { cart }, limit: 20 });
-    if (ownCache.hasMore) return holds.count({ coupon: id, cart, until: { gt: at }, ...(forEmail ? { email: forEmail } : {}) });
-    return ownCache.items.filter(({ data }) => data.coupon === id && data.until > at && (!forEmail || data.email === forEmail)).length;
-  };
-
-  // Pre-aggregate active holds for limited coupons, or fall back when >100 rows exist.
   const otherHeldById = new Map<string, number>();
   const otherShopperHeldById = new Map<string, number>();
+
   if (limitIds.length && holdsPage && !holdsPage.hasMore) {
-    const totals = new Map<string, number>();
-    const mineTotals = new Map<string, number>();
-    const shopperTotals = new Map<string, number>();
-    const mineShoppers = new Map<string, number>();
+    const seenPairs = new Set<string>();
     for (const { data } of holdsPage.items) {
-      totals.set(data.coupon, (totals.get(data.coupon) ?? 0) + 1);
-      if (data.cart === cart) mineTotals.set(data.coupon, (mineTotals.get(data.coupon) ?? 0) + 1);
-      if (email && data.email === email) {
-        shopperTotals.set(data.coupon, (shopperTotals.get(data.coupon) ?? 0) + 1);
-        if (data.cart === cart) mineShoppers.set(data.coupon, (mineShoppers.get(data.coupon) ?? 0) + 1);
-      }
-    }
-    for (const id of limitIds) {
-      otherHeldById.set(id, Math.max(0, (totals.get(id) ?? 0) - (mineTotals.get(id) ?? 0)));
-    }
-    for (const id of shopperLimitIds) {
-      otherShopperHeldById.set(id, Math.max(0, (shopperTotals.get(id) ?? 0) - (mineShoppers.get(id) ?? 0)));
+      if (data.cart === cartHash) continue;
+      const pair = `${data.coupon}:${data.cart}`;
+      if (seenPairs.has(pair)) continue;
+      seenPairs.add(pair);
+      otherHeldById.set(data.coupon, (otherHeldById.get(data.coupon) ?? 0) + 1);
     }
   } else if (limitIds.length) {
     const totals = await Promise.all(limitIds.map(async id => ({ id, total: await holds.count({ coupon: id, until: { gt: at } }) })));
     for (const { id, total } of totals) {
-      const mineTotal = total ? await mine(id) : 0;
-      otherHeldById.set(id, Math.max(0, total - mineTotal));
-    }
-    const shopperFallbackIds = shopperLimitIds.filter(id => {
-      const held = otherHeldById.get(id) ?? 0;
-      return held > 0 && held < couponById.get(id)!.limit!;
-    });
-    if (email && shopperFallbackIds.length) {
-      const shopperPage = await holds.query({ where: { coupon: { in: shopperFallbackIds }, email, until: { gt: at } }, limit: 100 });
-      if (!shopperPage.hasMore) {
-        for (const { data } of shopperPage.items) {
-          if (data.cart !== cart) otherShopperHeldById.set(data.coupon, (otherShopperHeldById.get(data.coupon) ?? 0) + 1);
-        }
-      } else {
-        for (const id of shopperFallbackIds) {
-          const shopperTotal = await holds.count({ coupon: id, email, until: { gt: at } });
-          otherShopperHeldById.set(id, Math.max(0, shopperTotal - await mine(id, email)));
-        }
-      }
+      const stagedSelf = stagedIds.has(id) ? 1 : 0;
+      if (total < stagedSelf) contention();
+      const priorSelf = priorOpenHoldsGlobal(priorOpenEnv, id, checkNowMs) ? 1 : 0;
+      otherHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
     }
   }
 
-  // Unlimited oncePerShopper coupons are always queried filtered by email so global volume never triggers hasMore.
-  if (shopperOnlyIds.length && shopperOnlyHoldsPage && !shopperOnlyHoldsPage.hasMore) {
-    for (const { data } of shopperOnlyHoldsPage.items) {
-      if (data.cart !== cart) otherShopperHeldById.set(data.coupon, (otherShopperHeldById.get(data.coupon) ?? 0) + 1);
+  if (shopperIds.length && shopperHoldsPage && !shopperHoldsPage.hasMore) {
+    const seenPairs = new Set<string>();
+    for (const { data } of shopperHoldsPage.items) {
+      if (data.cart === cartHash) continue;
+      const pair = `${data.coupon}:${data.cart}`;
+      if (seenPairs.has(pair)) continue;
+      seenPairs.add(pair);
+      otherShopperHeldById.set(data.coupon, (otherShopperHeldById.get(data.coupon) ?? 0) + 1);
     }
-  } else if (email && shopperOnlyIds.length) {
-    for (const id of shopperOnlyIds) {
-      const shopperTotal = await holds.count({ coupon: id, email, until: { gt: at } });
-      otherShopperHeldById.set(id, Math.max(0, shopperTotal - await mine(id, email)));
+  } else if (email && shopperIds.length) {
+    for (const id of shopperIds) {
+      const coupon = couponById.get(id)!;
+      if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) continue;
+      const total = await holds.count({ coupon: id, email, until: { gt: at } });
+      const stagedSelf = stagedIds.has(id) ? 1 : 0;
+      if (total < stagedSelf) contention();
+      const priorSelf = priorOpenHoldsShopper(priorOpenEnv, id, email, checkNowMs) ? 1 : 0;
+      otherShopperHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
     }
   }
 
   // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by holds.
   const limitUseIds = limitIds.filter(id => (otherHeldById.get(id) ?? 0) < couponById.get(id)!.limit!);
-  const shopperLimitUseIds = shopperLimitIds.filter(
-    id => (otherHeldById.get(id) ?? 0) < couponById.get(id)!.limit! && (otherShopperHeldById.get(id) ?? 0) === 0,
-  );
-  const shopperOnlyUseIds = shopperOnlyIds.filter(id => (otherShopperHeldById.get(id) ?? 0) === 0);
+  const shopperUseIds = shopperIds.filter(id => {
+    const coupon = couponById.get(id)!;
+    if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) return false;
+    return (otherShopperHeldById.get(id) ?? 0) === 0;
+  });
 
-  const [usesPage, shopperOnlyUsesPage] = await Promise.all([
+  const [usesPage, shopperUsesPage] = await Promise.all([
     limitUseIds.length ? uses.query({ where: { coupon: { in: limitUseIds }, test: false }, limit: 100 }) : Promise.resolve(null),
-    shopperOnlyUseIds.length ? uses.query({ where: { coupon: { in: shopperOnlyUseIds }, email: email!, test: false }, limit: 100 }) : Promise.resolve(null),
+    shopperUseIds.length ? uses.query({ where: { coupon: { in: shopperUseIds }, email: email!, test: false }, limit: 100 }) : Promise.resolve(null),
   ]);
 
   const usedTotalById = new Map<string, number>();
   const usedShopperById = new Map<string, number>();
   const limitUsesExact = Boolean(usesPage && !usesPage.hasMore);
-  let shopperLimitUsesExact = limitUsesExact;
   if (limitUseIds.length && usesPage && limitUsesExact) {
     for (const { data } of usesPage.items) {
       usedTotalById.set(data.coupon, (usedTotalById.get(data.coupon) ?? 0) + 1);
       if (email && data.email === email) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
     }
-  } else if (email && shopperLimitUseIds.length) {
-    const shopperUsesPage = await uses.query({ where: { coupon: { in: shopperLimitUseIds }, email, test: false }, limit: 100 });
-    if (!shopperUsesPage.hasMore) {
-      shopperLimitUsesExact = true;
-      for (const { data } of shopperUsesPage.items) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
-    }
   }
-
-  const shopperOnlyUsesExact = Boolean(shopperOnlyUsesPage && !shopperOnlyUsesPage.hasMore);
-  if (shopperOnlyUseIds.length && shopperOnlyUsesPage && shopperOnlyUsesExact) {
-    for (const { data } of shopperOnlyUsesPage.items) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
+  const shopperUsesExact = Boolean(shopperUsesPage && !shopperUsesPage.hasMore);
+  if (shopperUseIds.length && shopperUsesPage && shopperUsesExact) {
+    for (const { data } of shopperUsesPage.items) {
+      usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
+    }
   }
 
   for (const { id, coupon, at: index } of entries) {
@@ -374,8 +488,11 @@ async function checkLimits(
         taken.set(index, "used_by_you");
         continue;
       }
-      const exact = coupon.limit !== undefined ? shopperLimitUsesExact : shopperOnlyUsesExact;
-      const usedByYou = exact ? (usedShopperById.get(id) ?? 0) : await uses.count({ coupon: id, email, test: false });
+      const usedByYou = shopperUsesExact
+        ? (usedShopperById.get(id) ?? 0)
+        : (limitUsesExact && coupon.limit !== undefined)
+          ? (usedShopperById.get(id) ?? 0)
+          : await uses.count({ coupon: id, email, test: false });
       if (usedByYou > 0) {
         taken.set(index, "used_by_you");
         continue;
@@ -383,88 +500,7 @@ async function checkLimits(
     }
     taken.set(index, coupon.oncePerShopper && hold && !email ? "needs_email" : null);
   }
-  return { taken, own: ownCache && !ownCache.hasMore ? ownCache.items : null, ownCache };
-}
-
-/**
- * `POST checkout/answer`: checks the typed codes against the cart's lines and prices them. With `hold`, which the
- * store sends as checkout starts, it holds a use of each code that applies and names the hold in `ref`. A money
- * code that takes $0 — wholly displaced by a better product code, fully covered by earlier order codes, or
- * rounding to $0 on lines that small — and does not waive shipping, stays non-blocking (`ok: true`, `off: "0"`) so
- * checkout proceeds, and is left out of `answer.codes` and holds so it is not held or counted; its own limit and
- * combining slot are settled only on the codes that actually price. The displaced ones also carry
- * `reason: "displaced"` and a message. A refused checkout still gets the per-code results, but no answer.
- */
-/** Completion markers outlive delayed retries of `holds/pin`, then age out via the 5-minute sweep. */
-const MARKER_TTL_MS = 2 * HOLD_MS;
-
-const lineageKey = (cart: string) => `lineage:${cart}`;
-const holdRefMarkerKey = async (holdRef: string) => `marker:${await sha256(holdRef)}`;
-
-const markerRow = (marker: HoldMarker, until: string): Guess => ({ wrong: 0, blocked: false, until, marker });
-
-/** Shared marker helper so `order.paid` settlement fences delayed `holds/pin` retries without touching unpinned rows. */
-export async function markHoldSettled(ctx: PluginContext, holdRef: string, orderId: string, at: string): Promise<void> {
-  const base = Number.isNaN(Date.parse(at)) ? Date.now() : Date.parse(at);
-  const until = new Date(base + MARKER_TTL_MS).toISOString();
-  await db(ctx).guesses.put(await holdRefMarkerKey(holdRef), markerRow({ state: "settled", orderId, at }, until));
-}
-
-const isHoldMarker = (value: unknown): value is HoldMarker =>
-  record(value) && (value.state === "pinned" || value.state === "released" || value.state === "settled" || value.state === "replaced") && typeof value.orderId === "string";
-
-const markerOf = (row: Guess | null | undefined): HoldMarker | null => (row?.marker && isHoldMarker(row.marker) ? row.marker : null);
-
-function liveLineage(row: Guess | null | undefined, nowSec: number): Record<string, number> {
-  const out: Record<string, number> = Object.create(null) as Record<string, number>;
-  if (!row || !record(row.lineage)) return out;
-  for (const [id, deadline] of Object.entries(row.lineage)) {
-    if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec) out[id] = deadline;
-  }
-  return out;
-}
-
-/**
- * Ensures a fixed, non-sliding 60-minute lineage deadline (Unix seconds) for each coupon claimed on this cart.
- * Stored with `guesses` using the latest live deadline as `until` so the existing 5-minute sweep removes
- * abandoned carts once every coupon epoch expires.
- */
-async function ensureLineage(
-  ctx: PluginContext,
-  cart: string,
-  coupons: string[],
-  now: number,
-  seedDeadlines: ReadonlyMap<string, number> = new Map(),
-  gate?: Gate,
-  reserveAfter = 0,
-): Promise<Map<string, number>> {
-  const key = lineageKey(cart);
-  const guesses = db(ctx).guesses;
-  const nowSec = Math.floor(now / 1000);
-  const fresh = Math.floor((now + HOLD_MS) / 1000);
-  for (let tries = 0; tries < 4; tries++) {
-    const current = await guesses.getVersioned(key);
-    const map = liveLineage(current?.value, nowSec);
-    let dirty = record(current?.value?.lineage)
-      ? Object.keys(current.value.lineage).length !== Object.keys(map).length
-      : false;
-    for (const id of coupons) {
-      if (map[id] === undefined) {
-        const seeded = seedDeadlines.get(id);
-        map[id] = seeded !== undefined && seeded > nowSec ? Math.min(fresh, seeded) : fresh;
-        dirty = true;
-      }
-    }
-    if (!dirty) return new Map(coupons.map(id => [id, map[id]!]));
-    if (gate) requireBudget(gate, 1 + reserveAfter);
-    const values = Object.values(map);
-    const maxDeadline = values.length ? Math.max(...values) : fresh;
-    const next: Guess = { wrong: 0, blocked: false, until: new Date(maxDeadline * 1000).toISOString(), lineage: { ...map } };
-    if ((await guesses.compareAndSet(key, current?.revision ?? null, next)).applied) {
-      return new Map(coupons.map(id => [id, map[id]!]));
-    }
-  }
-  contention();
+  return taken;
 }
 
 const earliestDeadline = (deadlines: Iterable<number>): number | undefined => {
@@ -473,56 +509,168 @@ const earliestDeadline = (deadlines: Iterable<number>): number | undefined => {
   return min;
 };
 
-const holdPinnedError = (): never => {
-  throw new PluginRouteError("HOLD_PINNED", "This checkout's coupon hold is pinned until released.", 409);
+const snapshotOf = (entries: Entry[]): CouponSnapshot[] =>
+  entries.map(e => ({
+    id: e.id,
+    code: e.coupon.code,
+    version: e.coupon.version,
+    ...(e.coupon.limit !== undefined ? { limit: e.coupon.limit } : {}),
+    oncePerShopper: e.coupon.oncePerShopper,
+  }));
+
+const sameSnapshot = (a: CouponSnapshot[], entries: Entry[], emailHash: string | undefined, envEmail: string | null): boolean => {
+  if ((emailHash ?? null) !== envEmail) return false;
+  if (a.length !== entries.length) return false;
+  const ids = new Set(entries.map(e => e.id));
+  return a.every(item => ids.has(item.id));
+};
+
+const deadlineFromEnvelope = (env: CartEnvelope, nowMs: number): number | undefined => {
+  const fromLineage = earliestDeadline(env.couponSnapshot.flatMap(c => {
+    const d = env.lineage[c.id];
+    return typeof d === "number" ? [d] : [];
+  }));
+  if (fromLineage !== undefined) return fromLineage;
+  if (env.holdDeadline && !Number.isNaN(Date.parse(env.holdDeadline))) return Math.floor(Date.parse(env.holdDeadline) / 1000);
+  return Math.floor((nowMs + HOLD_MS) / 1000);
 };
 
 export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null; couponDeadlineAt?: number }> {
   const input = ask(storeOnly(route));
-  const claims: Claim[] = [];
-  let releasing = false;
-  const gate: Gate = { used: 0, limit: BRIDGE_CAP, reserve: () => (releasing ? 0 : claims.length) };
+  const activeState: ActiveReplaceState = {
+    finalizing: false,
+    claimedReplacing: false,
+    stagedRowIds: new Set<string>(),
+    staleRowIds: new Set<string>(),
+    cartKey: "",
+    replaceNonce: "",
+    restoreOpen: null,
+    latestRev: null,
+    latestEnv: null,
+  };
+  const gate: Gate = {
+    used: 0,
+    limit: ANSWER_WORK_LIMIT,
+    reserve: () => {
+      if (activeState.finalizing) return 0;
+      if (activeState.stagedRowIds.size > 0) return 3;
+      if (activeState.claimedReplacing) return 2;
+      return 0;
+    },
+  };
   const inner = metered(ctx, gate);
-  let result: { codes: CodeResult[]; answer: AddonAnswer | null; couponDeadlineAt?: number } | undefined;
   let overBudget = false;
   try {
-    result = await check(inner, input, claims, gate);
+    return await check(inner, input, gate, activeState);
   } catch (error) {
-    if (error instanceof OverBudget) overBudget = true;
-    else throw error;
+    if (error instanceof OverBudget) {
+      overBudget = true;
+    } else {
+      throw error;
+    }
   } finally {
-    releasing = true;
-    const released = await Promise.all(claims.map(c => db(inner).holds.compareAndDelete(c.id, c.revision)));
-    if (!overBudget && result?.answer && released.some(r => !r.applied)) contention();
+    if (activeState.claimedReplacing) {
+      activeState.finalizing = true;
+      gate.limit = BRIDGE_CAP;
+      await abortReplacingIfOwner(inner, activeState).catch(() => {});
+    }
   }
   if (overBudget) budgetExceeded();
-  return result!;
+  contention();
 }
 
-async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate) {
-  const now = Date.now(), at = new Date(now).toISOString();
-  const cart = await sha256(`cart:${input.cart}`);
+interface ActiveReplaceState {
+  finalizing: boolean;
+  claimedReplacing: boolean;
+  stagedRowIds: Set<string>;
+  staleRowIds: Set<string>;
+  cartKey: string;
+  replaceNonce: string;
+  restoreOpen: CartEnvelope | null;
+  latestRev: string | null;
+  latestEnv: CartEnvelope | null;
+}
+
+async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceState): Promise<void> {
+  if (!state.claimedReplacing) return;
+  state.claimedReplacing = false;
+  const nowMs = Date.now();
+  const { guesses, holds } = db(ctx);
+  let rev = state.latestRev;
+  let env = state.latestEnv;
+  if (!rev || !env || env.phase !== "replacing" || env.nonce !== state.replaceNonce) {
+    const snap = await guesses.getVersioned(state.cartKey);
+    if (!snap || !isCartEnvelope(snap.value) || snap.value.phase !== "replacing" || snap.value.nonce !== state.replaceNonce) return;
+    rev = snap.revision;
+    env = snap.value;
+  }
+  const restoreOpen = Boolean(
+    state.restoreOpen &&
+    state.restoreOpen.currentRef &&
+    state.restoreOpen.holdDeadline &&
+    Date.parse(state.restoreOpen.holdDeadline) > nowMs,
+  );
+  const buildRestored = (base: CartEnvelope): CartEnvelope => restoreOpen
+    ? {
+        ...base,
+        phase: "open",
+        nonce: null,
+        pendingRef: null,
+        pendingEmailHash: null,
+        pendingHoldDeadline: null,
+        pendingSnapshot: undefined,
+        leaseUntil: null,
+        owner: null,
+        abortTarget: undefined,
+        until: state.restoreOpen!.holdDeadline!,
+      }
+    : toIdleEnvelope(base, nowMs);
+  const cas = await guesses.compareAndSet(state.cartKey, rev, buildRestored(env));
+  if (!cas.applied) {
+    // Re-read once in case an updateGuess bumped revision while preserving replacing + replaceNonce.
+    const latest = await guesses.getVersioned(state.cartKey);
+    if (!latest || !isCartEnvelope(latest.value) || latest.value.phase !== "replacing" || latest.value.nonce !== state.replaceNonce) return;
+    const second = await guesses.compareAndSet(state.cartKey, latest.revision, buildRestored(latest.value));
+    if (!second.applied) return; // CAS loser touches zero capacity rows.
+  }
+  const toDelete = [...new Set([...state.stagedRowIds, ...state.staleRowIds])];
+  if (toDelete.length > 0) {
+    await holds.deleteMany(toDelete);
+  }
+}
+
+async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: ActiveReplaceState) {
+  const now = Date.now();
+  const cartHash = await sha256(`cart:${input.cart}`);
   const email = input.email ? await emailKey(input.email) : undefined;
-  const cartGuess = `cart:${cart}`, connectionGuess = input.connection ? `connection:${await sha256(`connection:${input.connection}`)}` : null;
-  const guessKeys = connectionGuess ? [cartGuess, connectionGuess] : [cartGuess];
-  const guessRows = guessKeys.length > 1
-    ? await db(ctx).guesses.getMany(guessKeys)
-    : await db(ctx).guesses.get(cartGuess).then(row => {
-        const map = new Map<string, Guess>();
-        if (row) map.set(cartGuess, row);
-        return map;
-      });
-  const cartRow = guessRows.get(cartGuess) ?? null;
-  const connRow = connectionGuess ? (guessRows.get(connectionGuess) ?? null) : null;
-  let waiting = blocked(cartRow, now) || blocked(connRow, now);
-  const cartWrong = cartRow && Date.parse(cartRow.until) > now ? cartRow.wrong : 0;
-  const connWrong = connRow && Date.parse(connRow.until) > now ? connRow.wrong : 0;
+  const cartKey = cartEnvelopeKey(cartHash);
+  const connKey = input.connection ? `connection:${await sha256(`connection:${input.connection}`)}` : null;
+  activeState.cartKey = cartKey;
+
+  let cartInitial: { value: GuessDoc; revision: string } | null | undefined = undefined;
+  let cartDoc: GuessDoc | null = null;
+  let connDoc: GuessDoc | null = null;
+  if (input.hold || !connKey) {
+    cartInitial = await db(ctx).guesses.getVersioned(cartKey);
+    cartDoc = cartInitial?.value ?? null;
+    if (connKey) connDoc = await db(ctx).guesses.get(connKey);
+  } else {
+    const guessRows = await db(ctx).guesses.getMany([cartKey, connKey]);
+    cartDoc = guessRows.get(cartKey) ?? null;
+    connDoc = guessRows.get(connKey) ?? null;
+  }
+
+  let env = normalizeCartEnvelope(cartDoc, cartHash, now);
+  let envRev = cartInitial?.revision ?? null;
+
+  let waiting = isGuessBlocked(cartDoc, now) || isGuessBlocked(connDoc, now);
+  const cartWrong = guessWrongCount(cartDoc, now);
+  const connWrong = guessWrongCount(connDoc, now);
   let cartDelta = 0;
   let connDelta = 0;
 
   const results: (CodeResult | null)[] = [];
   let pool: Entry[] = [];
-  // One indexed lookup instead of six leaves room for the conditional writes and cleanup on Pay.
   const typed = new Map<string, string>();
   for (const code of input.codes) if (!typed.has(keyOf(code))) typed.set(keyOf(code), code);
   const matches = waiting || !typed.size ? [] : (await db(ctx).coupons.query({ where: { key: { in: [...typed.keys()] } }, limit: typed.size })).items;
@@ -530,12 +678,11 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     const refuse = (reason: Reason, coupon?: Coupon) => results.push({ code, ok: false, reason, message: MESSAGES[reason](coupon) });
     if (waiting) { refuse("try_later"); continue; }
     const found = matches.find(item => item.data?.key === key);
-    // A turned-off code answers exactly like a code that does not exist, and counts as a wrong guess.
     if (!found || !isCoupon(found.data) || !found.data.on) {
       cartDelta++;
-      if (connectionGuess) connDelta++;
+      if (connKey) connDelta++;
       const cartDone = cartWrong + cartDelta >= CART_TRIES;
-      const connectionDone = connectionGuess ? connWrong + connDelta >= CONNECTION_TRIES : false;
+      const connectionDone = connKey ? connWrong + connDelta >= CONNECTION_TRIES : false;
       waiting = cartDone || connectionDone;
       refuse("not_found");
       continue;
@@ -550,11 +697,11 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     results.push(null);
   }
   if (cartDelta > 0) {
-    const cartBlocked = await wrong(ctx, cartGuess, CART_TRIES, cartDelta, now);
-    const connBlocked = connectionGuess && connDelta > 0
-      ? await wrong(ctx, connectionGuess, CONNECTION_TRIES, connDelta, now)
-      : false;
-    if (cartBlocked || connBlocked) {
+    const cartUpdated = await wrongCart(ctx, cartKey, cartHash, cartDelta, now, cartInitial);
+    if (cartUpdated.revision !== null) envRev = cartUpdated.revision;
+    if (cartUpdated.envelope) env = cartUpdated.envelope;
+    const connBlocked = connKey && connDelta > 0 ? await wrongConnection(ctx, connKey, connDelta, now) : false;
+    if (cartUpdated.blocked || connBlocked) {
       for (const entry of pool) {
         results[entry.at] = { code: entry.coupon.code, ok: false, reason: "try_later", message: MESSAGES.try_later() };
       }
@@ -562,13 +709,10 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     }
   }
 
-  // Limits and combining are settled on the coupons that actually price something (or waive shipping):
-  // a code wholly displaced by a better product code, fully covered by earlier order codes, or rounding
-  // to $0 neither blocks checkout with its own limit nor takes a combining slot from a later code.
-  // Removing a refused code can revive a displaced one, and when a provisional blocker is later removed,
-  // earlier combining refusals that fit the settled effective set are reconsidered until stable.
-  // Keep each claim through the final hold write, including when stacking needs another pricing pass.
-  const takenOnce = new Map<number, Reason | null>();
+  // Only acquire/replace holds when hold:true AND no code already failed synchronously.
+  // Still run pricing & limit checks read-only so `codes` returns per-code reasons for every item.
+  const willHold = input.hold && !results.some(result => result && !result.ok);
+
   const fitsWith = (accepted: typeof pool, entry: (typeof pool)[number]) => {
     const kind = kindOf(entry.coupon);
     const sameKind = accepted.filter(other => (kindOf(other.coupon) === "shipping") === (kind === "shipping")).length;
@@ -583,27 +727,152 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     }
     return true;
   };
-  let lastOwn: { id: string; data: Hold }[] | null = null;
-  let ownCache: OwnHolds | null = null;
-  let recordedEmailProbe = false;
-  let available = pool;
+
   let priced = price(pool.map(entry => entry.coupon), input.lines);
+  let available = pool;
+  const takenOnce = new Map<number, Reason | null>();
+  let recordedEmailProbe = false;
+
+  // Check CartEnvelope phase before mutating anything on hold:true.
+  let reuseExistingHold = false;
+  let staleCleanupRowIds: string[] = [];
+  let pendingRef = "";
+  let newGen = env.generation;
+  const stagedIds = new Set<string>();
+  let priorOpenEnv: CartEnvelope | null = null;
+  let restoreOpenEnv: CartEnvelope | null = null;
+
+  if (willHold && pool.length > 0) {
+    // Handle inline recovery of expired transitional phases if needed (D4).
+    if (env.phase === "pinned") {
+      const initialEffective = pool.filter((_e, i) => !priced.displaced[i] && !priced.empty[i]);
+      if (allFit(initialEffective) && sameSnapshot(env.couponSnapshot, initialEffective, email, env.emailHash) && env.currentRef) {
+        const answer: AddonAnswer = {
+          from: ADDON,
+          ref: env.currentRef,
+          codes: initialEffective.map(e => e.coupon.code),
+          ...(initialEffective.some(e => e.coupon.freeShipping) ? { ship: "free" as const } : {}),
+          lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
+        };
+        initialEffective.forEach((entry, _i) => {
+          const idx = pool.findIndex(p => p.at === entry.at);
+          results[entry.at] = { code: entry.coupon.code, ok: true, off: String(priced.byCoupon[idx]), freeShipping: entry.coupon.freeShipping };
+        });
+        pool.forEach((entry, idx) => {
+          if (priced.displaced[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false, reason: "displaced", message: DISPLACED_MESSAGE };
+          else if (priced.empty[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false };
+        });
+        return { codes: results as CodeResult[], answer, couponDeadlineAt: deadlineFromEnvelope(env, now) };
+      }
+      holdPinnedError();
+    }
+
+    if (env.phase === "settling") holdPinnedError();
+    if (env.phase === "pinning") {
+      if (!env.leaseUntil || now < Date.parse(env.leaseUntil) || (env.holdDeadline && now < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS)) {
+        holdPinnedError();
+      }
+      // Expired pinning lease past holdDeadline - M: clean up expired pinning hold on commit OR abort.
+      staleCleanupRowIds.push(...envelopeRowIds(env.currentRef, env.couponSnapshot));
+    }
+    if (env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") {
+      if (env.leaseUntil && now < Date.parse(env.leaseUntil)) contention();
+      staleCleanupRowIds.push(...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot));
+      const canPreserveOpen =
+        (env.phase === "replacing" || (env.phase === "aborting" && env.abortTarget === "open")) &&
+        Boolean(env.currentRef && env.holdDeadline && Date.parse(env.holdDeadline) > now);
+      if (canPreserveOpen) {
+        // Preserve unexpired prior hold on abort and delete it on commit (D6), while keeping priorOpenEnv=null
+        // so saturated count() fallback remains fail-closed (Blocker #2).
+        restoreOpenEnv = env;
+      } else {
+        staleCleanupRowIds.push(...envelopeRowIds(env.currentRef, env.couponSnapshot));
+      }
+    }
+
+    if (env.phase === "open" && env.holdDeadline && Date.parse(env.holdDeadline) > now) {
+      priorOpenEnv = env;
+      restoreOpenEnv = env;
+      const initialEffective = pool.filter((_e, i) => !priced.displaced[i] && !priced.empty[i]);
+      if (allFit(initialEffective) && sameSnapshot(env.couponSnapshot, initialEffective, email, env.emailHash) && env.currentRef) {
+        reuseExistingHold = true;
+      }
+    } else if (env.phase === "open" && env.currentRef) {
+      // Expired open hold: clean up old rows on commit OR abort (D6/D4).
+      staleCleanupRowIds.push(...envelopeRowIds(env.currentRef, env.couponSnapshot));
+    }
+
+    if (!reuseExistingHold) {
+      // Claim `replacing` via CartEnvelope CAS while keeping prior generation intact (D6).
+      // `generation` stays at the committed generation until commit; `lastGen` ensures aborted candidates are never reused.
+      newGen = Math.max(env.generation, env.lastGen ?? env.generation) + 1;
+      pendingRef = makeHoldRef(cartHash, newGen);
+      const replaceNonce = newNonce();
+      const leaseUntil = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
+      const initialEffective = pool.filter((_e, i) => !priced.displaced[i] && !priced.empty[i]);
+      const replacingEnv: CartEnvelope = {
+        ...env,
+        lastGen: newGen,
+        phase: "replacing",
+        nonce: replaceNonce,
+        pendingRef,
+        pendingEmailHash: email ?? null,
+        pendingSnapshot: snapshotOf(initialEffective),
+        leaseUntil,
+        owner: null,
+        abortTarget: restoreOpenEnv ? "open" : "idle",
+        until: leaseUntil,
+      };
+      requireBudget(gate, 1);
+      const claimed = await db(ctx).guesses.compareAndSet(cartKey, envRev, replacingEnv);
+      if (!claimed.applied) contention();
+      envRev = claimed.revision;
+      env = replacingEnv;
+      activeState.claimedReplacing = true;
+      activeState.replaceNonce = replaceNonce;
+      activeState.restoreOpen = restoreOpenEnv;
+      for (const staleId of staleCleanupRowIds) activeState.staleRowIds.add(staleId);
+      activeState.latestRev = envRev;
+      activeState.latestEnv = env;
+    }
+  }
+
+  const nowSec = Math.floor(now / 1000);
+  const existingLineage = pruneLineage(env.lineage, nowSec);
+  const freshEpochSec = Math.floor((now + HOLD_MS) / 1000);
+  const rowUntilFor = (couponId: string): string => {
+    const deadlineSec = existingLineage[couponId] ?? freshEpochSec;
+    const capMs = Math.min(now + HOLD_MS, deadlineSec * 1000);
+    return new Date(Math.max(now + 1000, capMs)).toISOString();
+  };
+
   for (;;) {
     const effective = pool.filter((_entry, index) => !priced.displaced[index] && !priced.empty[index]);
     const fresh = effective.filter(entry => !takenOnce.has(entry.at));
-    if (input.hold && !results.some(result => result && !result.ok)) {
-      // Acquisition order must not depend on the order shoppers entered their codes.
-      for (const { id, coupon } of fresh.sort((a, b) => a.id.localeCompare(b.id))) {
-        const key = coupon.limit !== undefined ? id : coupon.oncePerShopper && email ? `${id}:${email}` : null;
-        if (!key) continue;
-        // Require room for both acquiring this claim and releasing it in finally.
-        requireBudget(gate, 2);
-        claims.push(await claim(ctx, key, now));
-      }
+
+    if (willHold && !reuseExistingHold && fresh.length > 0) {
+      // Stage candidate rows under pendingRef BEFORE recounting (D2, D6, D7, D8).
+      requireBudget(gate, 1);
+      await db(ctx).holds.putMany(fresh.map(entry => {
+        const id = holdRowId(pendingRef, entry.id);
+        stagedIds.add(entry.id);
+        activeState.stagedRowIds.add(id);
+        return {
+          id,
+          data: {
+            coupon: entry.id,
+            cart: cartHash,
+            ref: pendingRef,
+            ...(email ? { email } : {}),
+            until: rowUntilFor(entry.id),
+          },
+        };
+      }));
     }
-    const { taken: checked, own, ownCache: nextOwnCache } = await checkLimits(ctx, fresh, cart, email, at, input.hold, ownCache);
-    if (nextOwnCache) ownCache = nextOwnCache;
-    if (own) lastOwn = own;
+
+    const checkNowMs = Date.now();
+    const checked = await checkLimits(ctx, fresh, cartHash, priorOpenEnv, email, checkNowMs, input.hold, stagedIds);
+
     let sawUsedByYou = false;
     for (const [index, reason] of checked) {
       takenOnce.set(index, reason);
@@ -611,17 +880,27 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     }
     if (sawUsedByYou && email && !recordedEmailProbe) {
       recordedEmailProbe = true;
-      const cartEmailSeen = Boolean(cartRow && Date.parse(cartRow.until) > now && Array.isArray(cartRow.emails) && cartRow.emails.includes(email));
-      if (!cartEmailSeen && await recordEmailProbe(ctx, cartGuess, connectionGuess, email, now, gate)) {
-        for (const entry of available) {
-          if (results[entry.at] === null || results[entry.at]?.ok || takenOnce.get(entry.at) === "used_by_you") {
-            results[entry.at] = { code: entry.coupon.code, ok: false, reason: "try_later", message: MESSAGES.try_later() };
-          }
+      const cartEmailSeen = guessEmailsSeen(env, now).includes(email);
+      if (!cartEmailSeen) {
+        const probeRes = await recordEmailProbe(ctx, cartKey, cartHash, connKey, email, now, gate, envRev !== null ? { value: env, revision: envRev } : undefined);
+        if (probeRes.revision !== null) envRev = probeRes.revision;
+        if (probeRes.envelope) {
+          env = probeRes.envelope;
+          activeState.latestRev = envRev;
+          activeState.latestEnv = env;
         }
-        pool = [];
-        break;
+        if (probeRes.blocked) {
+          for (const entry of available) {
+            if (results[entry.at] === null || results[entry.at]?.ok || takenOnce.get(entry.at) === "used_by_you") {
+              results[entry.at] = { code: entry.coupon.code, ok: false, reason: "try_later", message: MESSAGES.try_later() };
+            }
+          }
+          pool = [];
+          break;
+        }
       }
     }
+
     const takenRefused = new Set<number>();
     for (const entry of effective) {
       const gone = takenOnce.get(entry.at) ?? null;
@@ -636,6 +915,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
       priced = price(pool.map(entry => entry.coupon), input.lines);
       continue;
     }
+
     const acceptedHere: typeof pool = [];
     const fitsRefused = new Set<number>();
     for (const entry of effective) {
@@ -647,6 +927,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
       priced = price(pool.map(entry => entry.coupon), input.lines);
       continue;
     }
+
     const inPool = new Set(pool.map(entry => entry.at));
     let revivedPool: typeof pool | null = null;
     let revivedPriced: ReturnType<typeof price> | null = null;
@@ -673,6 +954,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     }
     break;
   }
+
   const kept: typeof pool = [];
   pool.forEach((entry, index) => {
     if (priced.displaced[index]) {
@@ -686,125 +968,138 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate
     results[entry.at] = { code: entry.coupon.code, ok: true, off: String(priced.byCoupon[index]), freeShipping: entry.coupon.freeShipping };
     kept.push(entry);
   });
+
   const codes = results as CodeResult[];
-  // A refusal stops checkout. Keep the preview, but don't acquire or replace a hold for a payment that won't start.
-  if (input.hold && codes.some(result => !result.ok)) return { codes, answer: null };
-  if (!kept.length) {
-    if (input.hold) await releaseCart(ctx, cart);
+  if (input.hold && codes.some(result => !result.ok)) {
+    // Refusal leaves prior valid hold intact (handled by finally abortReplacingIfOwner).
     return { codes, answer: null };
   }
+
+  if (!kept.length) {
+    if (input.hold) {
+      activeState.finalizing = true;
+      gate.limit = BRIDGE_CAP;
+      if (activeState.claimedReplacing) {
+        await abortReplacingIfOwner(ctx, activeState);
+      }
+      await releaseCart(ctx, cartHash);
+    }
+    return { codes, answer: null };
+  }
+
   const answer: AddonAnswer = {
     from: ADDON,
     codes: kept.map(entry => entry.coupon.code),
     ...(kept.some(entry => entry.coupon.freeShipping) ? { ship: "free" as const } : {}),
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
-  if (claims.length && Date.now() >= now + CLAIM_MS) contention();
-  let couponDeadlineAt: number | undefined;
-  if (input.hold) {
-    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now, lastOwn, gate);
-    answer.ref = held.ref;
-    couponDeadlineAt = held.couponDeadlineAt;
+
+  if (!input.hold) return { codes, answer };
+
+  if (reuseExistingHold && priorOpenEnv) {
+    // Verify kept still matches priorOpenEnv (e.g. if a code was displaced/refused, it wouldn't, though !ok already returned).
+    if (sameSnapshot(priorOpenEnv.couponSnapshot, kept, email, priorOpenEnv.emailHash) && priorOpenEnv.currentRef) {
+      answer.ref = priorOpenEnv.currentRef;
+      return { codes, answer, couponDeadlineAt: deadlineFromEnvelope(priorOpenEnv, now) };
+    }
+    // Fell through (rare edge where kept shrunk without !ok): cannot commit without staging; ask caller to retry.
+    contention();
   }
+
+  // Commit CartEnvelope (replacing -> open) and update lineage ONLY on commit (D6, D18).
+  const updatedLineage = { ...existingLineage };
+  for (const entry of kept) {
+    if (updatedLineage[entry.id] === undefined) updatedLineage[entry.id] = freshEpochSec;
+  }
+  const couponDeadlineAt = earliestDeadline(kept.map(entry => updatedLineage[entry.id]!));
+  const holdDeadlineMs = Math.min(
+    now + HOLD_MS,
+    ...kept.map(entry => Math.min(now + HOLD_MS, (updatedLineage[entry.id] ?? freshEpochSec) * 1000)),
+  );
+  const holdDeadline = new Date(holdDeadlineMs).toISOString();
+  const committedEnv: CartEnvelope = {
+    ...env,
+    generation: newGen,
+    lastGen: newGen,
+    phase: "open",
+    nonce: null,
+    currentRef: pendingRef,
+    pendingRef: null,
+    emailHash: email ?? null,
+    pendingEmailHash: null,
+    holdDeadline,
+    pendingHoldDeadline: null,
+    leaseUntil: null,
+    couponSnapshot: snapshotOf(kept),
+    pendingSnapshot: undefined,
+    lineage: updatedLineage,
+    owner: null,
+    abortTarget: undefined,
+    until: holdDeadline,
+  };
+
+  // Switch gate to finalization mode (limit = 30) for the reserved finalization calls.
+  activeState.finalizing = true;
+  gate.limit = BRIDGE_CAP;
+  const cas = await db(ctx).guesses.compareAndSet(cartKey, envRev, committedEnv);
+  if (!cas.applied) {
+    activeState.latestRev = null;
+    contention();
+  }
+  activeState.claimedReplacing = false;
+
+  // Delete prior generation rows + any stale expired-lease rows + staged-then-refused rows in one deleteMany call.
+  const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
+  const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
+  const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
+  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds])];
+  if (toDelete.length) await db(ctx).holds.deleteMany(toDelete);
+
+  answer.ref = pendingRef;
   return { codes, answer, ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}) };
 }
 
-/** Holds one use of each coupon for this cart. The same codes again keep the hold, its ref and its end time. */
-async function hold(
-  ctx: PluginContext,
-  cart: string,
-  coupons: string[],
-  email: string | undefined,
-  now: number,
-  prefetched: { id: string; data: Hold }[] | null = null,
-  gate?: Gate,
-): Promise<{ ref: string; couponDeadlineAt?: number }> {
-  const items = prefetched ?? (await db(ctx).holds.query({ where: { cart }, limit: 20 })).items;
-  const live = items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
-  const hasPinned = live.some(item => item.data.pinned);
-  const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
-    new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
-  if (same && hasPinned) {
-    const pinnedDeadline = earliestDeadline(live.flatMap(item => item.data.pinned?.deadlineAt !== undefined ? [item.data.pinned.deadlineAt] : []));
-    return { ref: live[0]!.data.ref, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
-  }
-  if (hasPinned) holdPinnedError();
-  const oldRefs = !same && items.length ? [...new Set(items.map(item => item.data.ref))] : [];
-  // Reserve 1 CAS per outgoing ref, 1 batched getMany for any already-present markers, deleteMany, and putMany.
-  const mutationCalls = same ? 0 : oldRefs.length + (oldRefs.length ? 1 : 0) + (items.length ? 1 : 0) + 1;
-  if (gate && !same) requireBudget(gate, 1 + mutationCalls);
-  // Seed missing lineage entries for both incoming and outgoing live holds so legacy deadlines survive replacement.
-  const seedDeadlines = new Map<string, number>();
-  for (const item of live) {
-    const untilMs = Date.parse(item.data.until);
-    if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(item.data.coupon, Math.floor(untilMs / 1000));
-  }
-  const lineageCoupons = same ? coupons : [...new Set([...coupons, ...live.map(item => item.data.coupon)])];
-  const deadlines = await ensureLineage(ctx, cart, lineageCoupons, now, seedDeadlines, gate, mutationCalls);
-  const couponDeadlineAt = earliestDeadline(coupons.flatMap(id => deadlines.has(id) ? [deadlines.get(id)!] : []));
-  if (same) return { ref: live[0]!.data.ref, couponDeadlineAt };
-  // Never start fencing/deleting prior holds unless the full replacement plus claim cleanup fits in budget.
-  if (gate) requireBudget(gate, mutationCalls);
-  if (items.length) {
-    // Fence each outgoing ref via one optimistic CAS on `guesses` before deleteMany so a concurrent holds/pin
-    // cannot pin a row we delete, and the marker ages out automatically via the 5-minute sweep.
-    const guesses = db(ctx).guesses;
-    const nowIso = new Date(now).toISOString();
-    const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
-    const unapplied: string[] = [];
-    for (const oldRef of oldRefs) {
-      const refKey = await holdRefMarkerKey(oldRef);
-      const fenced = await guesses.compareAndSet(refKey, null, markerRow({ state: "replaced", orderId: cart, at: nowIso }, markerUntil));
-      if (!fenced.applied) unapplied.push(refKey);
+async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number> {
+  const nowMs = Date.now();
+  const cartKey = cartEnvelopeKey(cartHash);
+  const { guesses, holds } = db(ctx);
+  const snap = await guesses.getVersioned(cartKey);
+  if (!snap || !isCartEnvelope(snap.value)) return 0;
+  const env = snap.value;
+  if (env.phase === "idle") return 0;
+  if (env.phase === "pinned" || env.phase === "settling") holdPinnedError();
+  if (env.phase === "pinning") {
+    if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil) || (env.holdDeadline && nowMs < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS)) {
+      holdPinnedError();
     }
-    if (unapplied.length) {
-      const existing = await guesses.getMany(unapplied);
-      for (const row of existing.values()) {
-        if (markerOf(row)?.state === "pinned") holdPinnedError();
-      }
-    }
-    if (gate) requireBudget(gate, 2);
-    await db(ctx).holds.deleteMany(items.map(item => item.id));
   }
-  // The ref names the coupons too, so the paid order is counted against them even after a rename.
-  const ref = [newRef(), ...coupons].join(".");
-  const defaultUntil = now + HOLD_MS;
-  await db(ctx).holds.putMany(coupons.map(coupon => {
-    const deadlineAt = deadlines.get(coupon);
-    const capMs = deadlineAt !== undefined ? Math.min(defaultUntil, deadlineAt * 1000) : defaultUntil;
-    const until = new Date(capMs).toISOString();
-    return { id: `${cart}:${coupon}`, data: { coupon, cart, ref, ...(email ? { email } : {}), until } };
-  }));
-  return { ref, couponDeadlineAt };
-}
+  if ((env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
+    contention();
+  }
 
-async function seedLiveHoldLineage(ctx: PluginContext, items: { id: string; data: Hold }[], now: number): Promise<void> {
-  const live = items.filter(item => !item.data.pinned && Date.parse(item.data.until) > now);
-  if (!live.length) return;
-  const byCart = new Map<string, { ids: Set<string>; seeds: Map<string, number> }>();
-  for (const item of live) {
-    let bucket = byCart.get(item.data.cart);
-    if (!bucket) { bucket = { ids: new Set(), seeds: new Map() }; byCart.set(item.data.cart, bucket); }
-    bucket.ids.add(item.data.coupon);
-    bucket.seeds.set(item.data.coupon, Math.floor(Date.parse(item.data.until) / 1000));
-  }
-  for (const [cart, { ids, seeds }] of byCart) {
-    await ensureLineage(ctx, cart, [...ids], now, seeds);
-  }
-}
+  const relNonce = newNonce();
+  const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+  const claimed = await guesses.compareAndSet(cartKey, snap.revision, {
+    ...env,
+    phase: "releasing" as const,
+    nonce: relNonce,
+    leaseUntil,
+    until: leaseUntil,
+  });
+  if (!claimed.applied) contention();
 
-async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
-  const holds = db(ctx).holds;
-  const page = await holds.query({ where: { cart }, limit: 20 });
-  // Persist outgoing legacy deadlines before deleting their rows so a later reclaim cannot extend the epoch.
-  await seedLiveHoldLineage(ctx, page.items, Date.now());
-  let released = 0;
-  for (const { id, data } of page.items) {
-    if (data.pinned) continue;
-    // Re-read and delete conditionally so a concurrent holds/pin that wins is preserved.
-    const current = await holds.getVersioned(id);
-    if (!current || current.value.pinned) continue;
-    if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+  const rowIds = [...new Set([
+    ...envelopeRowIds(env.currentRef, env.couponSnapshot),
+    ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+  ])];
+  const released = rowIds.length ? await holds.deleteMany(rowIds) : 0;
+
+  if (!env.guessUntil && !maxLineageUntilIso(env.lineage, nowMs)) {
+    const del = await guesses.compareAndDelete(cartKey, claimed.revision);
+    if (!del.applied) contention();
+  } else {
+    const idleCas = await guesses.compareAndSet(cartKey, claimed.revision, toIdleEnvelope(env, nowMs));
+    if (!idleCas.applied) contention();
   }
   return released;
 }
@@ -813,7 +1108,10 @@ async function releaseCart(ctx: PluginContext, cart: string): Promise<number> {
 export async function releaseCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ released: number }> {
   const input = storeOnly(route);
   if (!keysAre(input, ["cart"], ["cart"]) || !text(input.cart, 200)) bad("Send { cart }.");
-  return { released: await releaseCart(ctx, await sha256(`cart:${input.cart}`)) };
+  const gate: Gate = { used: 0, limit: BRIDGE_CAP };
+  const inner = metered(ctx, gate);
+  const cartHash = await sha256(`cart:${input.cart}`);
+  return { released: await releaseCart(inner, cartHash) };
 }
 
 interface HoldControlInput { orderId: string; attemptId: string; operationKey: string; holdRef: string }
@@ -830,49 +1128,22 @@ function parseHoldControl(route: SandboxedRouteContext): HoldControlInput {
   return { orderId, attemptId, operationKey, holdRef };
 }
 
-function expectedRefCoupons(holdRef: string): string[] {
-  const parts = holdRef.split(".");
-  if (parts.length < 2 || !parts[0]) {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "Invalid hold reference.", 409);
-  }
-  const coupons = parts.slice(1);
-  if (!coupons.every(id => id.length > 0)) {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "Invalid hold reference.", 409);
-  }
-  return [...new Set(coupons)];
+const sameOwner = (owner: CartEnvelope["owner"], orderId: string, attemptId: string, operationKey: string): boolean =>
+  Boolean(owner && owner.orderId === orderId && owner.attemptId === attemptId && owner.operationKey === operationKey);
+
+function pinFailed(message = "No matching hold found to pin."): never {
+  throw new PluginRouteError("HOLD_PIN_FAILED", message, 409);
 }
 
-async function deleteHoldRows(ctx: PluginContext, holdRef: string, orderId: string, attemptId: string, now = Date.now()): Promise<number> {
-  const holds = db(ctx).holds;
-  const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
-  // Persist outgoing legacy deadlines before exact-ref release removes their last copy.
-  await seedLiveHoldLineage(ctx, page.items, now);
-  let released = 0;
-  for (const { id } of page.items) {
-    let settled = false;
-    for (let tries = 0; tries < 3; tries++) {
-      const current = await holds.getVersioned(id);
-      if (current?.value.ref !== holdRef) { settled = true; break; }
-      if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) {
-        settled = true;
-        break;
-      }
-      if ((await holds.compareAndDelete(id, current.revision)).applied) {
-        released++;
-        settled = true;
-        break;
-      }
-    }
-    if (!settled) {
-      throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while releasing; retry cleanup.", 409);
-    }
-  }
-  return released;
+function pinInProgress(): never {
+  throw new PluginRouteError("HOLD_PIN_IN_PROGRESS", "Pinning is already in progress for this hold.", 409, { retryable: true });
 }
 
 /**
- * `POST holds/pin`: pins an exact coupon hold before payment issuance so TTL sweeps and limit checks retain
- * the liability past the normal 60-minute hold expiry until explicit `holds/release` or `order.paid` settlement.
+ * `POST holds/pin`: claims `pinning` on CartEnvelope, freezes every capacity row to `PINNED_UNTIL`,
+ * verifies 1:1 frozen rows + fresh clock check `Date.now() < holdDeadline - M`, and commits `pinned`.
+ * Any failure inside `pinning` takes a nonce-gated abort (`pinning -> aborting -> deleteMany -> idle`),
+ * never leaving `open` with `PINNED_UNTIL` rows.
  */
 export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
   ok: true;
@@ -882,143 +1153,212 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
   alreadyPinned: boolean;
 }> {
   const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
-  const expectedCoupons = expectedRefCoupons(holdRef);
-  const expectedSet = new Set(expectedCoupons);
-  const now = Date.now(), nowIso = new Date(now).toISOString();
-  const guesses = db(ctx).guesses;
-  const refKey = await holdRefMarkerKey(holdRef);
-  const markerRecord = await guesses.getVersioned(refKey);
-  const marker = markerOf(markerRecord?.value);
-  if (marker?.state === "released" || marker?.state === "settled" || marker?.state === "replaced") {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "This hold has already ended.", 409);
-  }
-  if (marker?.state === "pinned" && (marker.orderId !== orderId || marker.attemptId !== attemptId || marker.operationKey !== operationKey)) {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
-  }
+  const parsed = parseHoldRef(holdRef);
+  if (!parsed) pinFailed("Invalid hold reference.");
 
-  const holds = db(ctx).holds;
-  const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
-  if (!page.items.length) {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "No matching hold found to pin.", 409);
-  }
-  const presentCoupons = new Set(page.items.map(({ data }) => data.coupon));
-  if (expectedCoupons.some(id => !presentCoupons.has(id)) || page.items.some(({ data }) => !expectedSet.has(data.coupon))) {
-    throw new PluginRouteError("HOLD_PIN_FAILED", "One or more coupons in this hold reference are no longer held.", 409);
-  }
-  for (const { data } of page.items) {
-    if (data.pinned) {
-      if (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId || data.pinned.operationKey !== operationKey) {
-        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
-      }
-    } else if (Date.parse(data.until) <= now) {
-      throw new PluginRouteError("HOLD_PIN_FAILED", "This hold expired before it could be pinned.", 409);
-    }
-  }
-
-  const cart = page.items[0]!.data.cart;
-  const seedDeadlines = new Map<string, number>();
-  for (const { data } of page.items) {
-    if (data.pinned?.deadlineAt !== undefined) {
-      seedDeadlines.set(data.coupon, data.pinned.deadlineAt);
-    } else {
-      const untilMs = Date.parse(data.until);
-      if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(data.coupon, Math.floor(untilMs / 1000));
-    }
-  }
-  const allAlreadyPinned = marker?.state === "pinned" && page.items.every(({ data }) => data.pinned !== undefined);
-  // Seed missing lineage KV when pinning a pre-upgrade hold directly so later release/reclaim cycles cannot extend it.
-  const lineage = allAlreadyPinned
-    ? new Map(page.items.map(({ data }) => [data.coupon, seedDeadlines.get(data.coupon)]).filter((entry): entry is [string, number] => entry[1] !== undefined))
-    : await ensureLineage(ctx, cart, page.items.map(({ data }) => data.coupon), now, seedDeadlines);
-  const deadlineFor = (couponId: string, existing?: HoldPin, fallbackUntil?: string): number | undefined => {
-    if (existing?.deadlineAt !== undefined) return existing.deadlineAt;
-    const fromLineage = lineage.get(couponId);
-    if (fromLineage !== undefined) return fromLineage;
-    if (fallbackUntil && !Number.isNaN(Date.parse(fallbackUntil))) return Math.floor(Date.parse(fallbackUntil) / 1000);
-    return undefined;
+  let aborting = false;
+  const pinState = {
+    claimed: false,
+    pinNonce: "",
+    pinRev: "",
+    cartKey: cartEnvelopeKey(parsed.cartHash),
+    rowIds: [] as string[],
   };
-  const deadlines = page.items
-    .map(({ data }) => deadlineFor(data.coupon, data.pinned, data.until))
-    .filter((value): value is number => value !== undefined);
-  const couponDeadlineAt = earliestDeadline(deadlines) ?? null;
+  const gate: Gate = {
+    used: 0,
+    limit: PIN_WORK_LIMIT,
+    reserve: () => (aborting ? 0 : pinState.claimed ? 4 : 0),
+  };
+  const inner = metered(ctx, gate);
+  const { guesses, holds } = db(inner);
+  const now = Date.now();
+  const snap = await guesses.getVersioned(pinState.cartKey);
+  if (!snap || !isCartEnvelope(snap.value)) pinFailed();
+  const env = snap.value;
 
-  if (allAlreadyPinned) {
-    return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: true };
+  if (env.generation !== parsed.generation || env.currentRef !== holdRef || !env.couponSnapshot.length) {
+    pinFailed("This hold is no longer active.");
   }
 
-  // Acquire the hold marker by CAS before pinning rows so concurrent release/settlement wins cleanly.
-  let markerRev = markerRecord?.revision ?? null;
-  if (marker?.state !== "pinned") {
-    const claimed = await guesses.compareAndSet(refKey, markerRev, markerRow({
-      state: "pinned", orderId, attemptId, operationKey, at: nowIso,
-    }, PINNED_UNTIL));
-    if (!claimed.applied) {
-      const latest = await guesses.getVersioned(refKey);
-      const latestMarker = markerOf(latest?.value);
-      if (latestMarker?.state === "pinned" && latestMarker.orderId === orderId && latestMarker.attemptId === attemptId && latestMarker.operationKey === operationKey) {
-        markerRev = latest?.revision ?? null;
-      } else {
-        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold changed while pinning.", 409);
-      }
+  if (env.phase === "pinned") {
+    if (!sameOwner(env.owner, orderId, attemptId, operationKey)) {
+      pinFailed("This hold is already pinned to another checkout operation.");
     }
+    return {
+      ok: true,
+      holdRef,
+      pinned: true,
+      couponDeadlineAt: deadlineFromEnvelope(env, now) ?? null,
+      alreadyPinned: true,
+    };
   }
 
-  const pinnedRows: { id: string; priorUntil: string }[] = [];
-  let alreadyPinned = marker?.state === "pinned";
+  if (env.phase === "pinning") {
+    if (!sameOwner(env.owner, orderId, attemptId, operationKey)) {
+      pinFailed("This hold is already being pinned by another checkout operation.");
+    }
+    if (env.leaseUntil && now < Date.parse(env.leaseUntil)) {
+      pinInProgress();
+    }
+    // Expired pinning lease takeover (D10, Blocker #4).
+    if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
+      // Past skew-adjusted deadline: fence abort -> idle + delete rows.
+      const abortNonce = newNonce();
+      const shortLease = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
+      gate.limit = BRIDGE_CAP;
+      const claimedAbort = await guesses.compareAndSet(pinState.cartKey, snap.revision, {
+        ...env,
+        phase: "aborting" as const,
+        nonce: abortNonce,
+        leaseUntil: shortLease,
+        abortTarget: "idle" as const,
+        until: shortLease,
+      });
+      if (claimedAbort.applied) {
+        const rows = envelopeRowIds(holdRef, env.couponSnapshot);
+        if (rows.length) await holds.deleteMany(rows);
+        await guesses.compareAndSet(pinState.cartKey, claimedAbort.revision, toIdleEnvelope(env, now));
+      }
+      pinFailed("This hold expired before it could be pinned.");
+    }
+  } else if (env.phase === "open") {
+    if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
+      pinFailed("This hold expired before it could be pinned.");
+    }
+  } else {
+    pinFailed("This hold cannot be pinned in its current state.");
+  }
+
+  const deadlineMs = Date.parse(env.holdDeadline!);
+  const couponDeadlineAt = deadlineFromEnvelope(env, now) ?? null;
+  const pinNonce = newNonce();
+  const leaseUntil = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
+  const pinningEnv: CartEnvelope = {
+    ...env,
+    phase: "pinning",
+    nonce: pinNonce,
+    leaseUntil,
+    owner: { orderId, attemptId, operationKey },
+    abortTarget: "idle",
+    until: leaseUntil,
+  };
+
+  const claimed = await guesses.compareAndSet(pinState.cartKey, snap.revision, pinningEnv);
+  if (!claimed.applied) pinFailed("This hold changed while pinning.");
+
+  pinState.claimed = true;
+  pinState.pinNonce = pinNonce;
+  pinState.pinRev = claimed.revision;
+  pinState.rowIds = envelopeRowIds(holdRef, env.couponSnapshot);
+
   try {
-    for (const { id } of page.items) {
-      const current = await holds.getVersioned(id);
-      if (!current || current.value.ref !== holdRef) {
-        throw new PluginRouteError("HOLD_PIN_FAILED", "Hold vanished before pinning completed.", 409);
+    // Freeze every expected capacity row to PINNED_UNTIL without recreating missing rows (D9, D10).
+    for (const coupon of env.couponSnapshot) {
+      const rowId = holdRowId(holdRef, coupon.id);
+      const rowSnap = await holds.getVersioned(rowId);
+      if (!rowSnap || rowSnap.value.ref !== holdRef || rowSnap.value.coupon !== coupon.id || rowSnap.value.cart !== parsed.cartHash) {
+        pinFailed("One or more capacity rows for this hold are missing.");
       }
-      if (current.value.pinned) {
-        if (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId || current.value.pinned.operationKey !== operationKey) {
-          throw new PluginRouteError("HOLD_PIN_FAILED", "This hold is already pinned to another checkout operation.", 409);
+      if (rowSnap.value.until === PINNED_UNTIL) continue;
+      if (Date.parse(rowSnap.value.until) <= Date.now()) {
+        pinFailed("This hold expired before it could be pinned.");
+      }
+      const froze = await holds.compareAndSet(rowId, rowSnap.revision, { ...rowSnap.value, until: PINNED_UNTIL });
+      if (!froze.applied) {
+        // Re-check once in case a concurrent matching takeover already froze it to PINNED_UNTIL.
+        const retrySnap = await holds.getVersioned(rowId);
+        if (!retrySnap || retrySnap.value.ref !== holdRef || retrySnap.value.until !== PINNED_UNTIL) {
+          pinFailed("This hold changed before pinning completed.");
         }
-        alreadyPinned = true;
-        continue;
       }
-      if (Date.parse(current.value.until) <= now) {
-        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold expired before it could be pinned.", 409);
-      }
-      const deadlineAt = deadlineFor(current.value.coupon, undefined, current.value.until);
-      const pin: HoldPin = {
-        orderId, attemptId, operationKey, pinnedAt: nowIso, holdUntil: current.value.until,
-        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
-      };
-      const updated = await holds.compareAndSet(id, current.revision, { ...current.value, until: PINNED_UNTIL, pinned: pin });
-      if (!updated.applied) {
-        throw new PluginRouteError("HOLD_PIN_FAILED", "This hold changed before pinning completed.", 409);
-      }
-      pinnedRows.push({ id, priorUntil: pin.holdUntil });
-      alreadyPinned = false;
     }
+
+    // Blocker #3: Exact 1:1 count and presence verification of frozen PINNED_UNTIL rows before committing pinned.
+    const verifiedPage = await holds.query({ where: { ref: holdRef }, limit: 20 });
+    const expectedIds = new Set(env.couponSnapshot.map(c => c.id));
+    if (verifiedPage.hasMore || verifiedPage.items.length !== expectedIds.size) {
+      pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
+    }
+    const seenCoupons = new Set<string>();
+    for (const item of verifiedPage.items) {
+      if (
+        item.id !== holdRowId(holdRef, item.data.coupon) ||
+        !expectedIds.has(item.data.coupon) ||
+        item.data.cart !== parsed.cartHash ||
+        item.data.ref !== holdRef ||
+        (item.data.email ?? null) !== env.emailHash ||
+        item.data.until !== PINNED_UNTIL ||
+        seenCoupons.has(item.data.coupon)
+      ) {
+        pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
+      }
+      seenCoupons.add(item.data.coupon);
+    }
+    if (seenCoupons.size !== expectedIds.size) {
+      pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
+    }
+
+    // D9: Fresh clock check right before committing pinned.
+    const freshNow = Date.now();
+    if (freshNow >= deadlineMs - CLOCK_SKEW_MARGIN_MS || freshNow >= Date.parse(leaseUntil)) {
+      pinFailed("This hold expired before pinning could commit.");
+    }
+
+    const committed = await guesses.compareAndSet(pinState.cartKey, pinState.pinRev, {
+      ...pinningEnv,
+      phase: "pinned" as const,
+      nonce: null,
+      leaseUntil: null,
+      abortTarget: undefined,
+      until: PINNED_UNTIL,
+    });
+    if (!committed.applied) {
+      pinFailed("This hold changed before pinning could commit.");
+    }
+    pinState.claimed = false;
+    return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: false };
   } catch (error) {
-    // Best-effort rollback of rows pinned by this failed call and release the marker if we created it.
-    for (const { id, priorUntil } of pinnedRows) {
-      const current = await holds.getVersioned(id);
-      if (current?.value.pinned?.operationKey === operationKey && current.value.ref === holdRef) {
-        const { pinned: _removed, ...rest } = current.value;
-        await holds.compareAndSet(id, current.revision, { ...rest, until: priorUntil });
-      }
+    // Blocker #4: Nonce-gated abort. CAS losers touch zero capacity rows.
+    if (pinState.claimed) {
+      aborting = true;
+      gate.limit = BRIDGE_CAP;
+      await abortPinningIfOwner(inner, pinState).catch(() => {});
     }
-    if (marker?.state !== "pinned") {
-      const currentMarker = await guesses.getVersioned(refKey);
-      const value = markerOf(currentMarker?.value);
-      if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
-        await guesses.compareAndDelete(refKey, currentMarker.revision);
-      }
-    }
+    if (error instanceof OverBudget) pinFailed("Pinning exceeded bridge call budget.");
     throw error;
   }
+}
 
-  return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned };
+async function abortPinningIfOwner(
+  ctx: PluginContext,
+  state: { cartKey: string; pinNonce: string; pinRev: string; rowIds: string[] },
+): Promise<void> {
+  const { guesses, holds } = db(ctx);
+  const nowMs = Date.now();
+  const snap = await guesses.getVersioned(state.cartKey);
+  if (!snap || !isCartEnvelope(snap.value)) return;
+  const env = snap.value;
+  if (env.phase !== "pinning" || env.nonce !== state.pinNonce) return;
+
+  const abortNonce = newNonce();
+  const shortLease = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+  const claimedAbort = await guesses.compareAndSet(state.cartKey, snap.revision, {
+    ...env,
+    phase: "aborting" as const,
+    nonce: abortNonce,
+    leaseUntil: shortLease,
+    abortTarget: "idle" as const,
+    until: shortLease,
+  });
+  if (!claimedAbort.applied) return; // CAS loser touches zero capacity rows.
+
+  if (state.rowIds.length) await holds.deleteMany(state.rowIds);
+  await guesses.compareAndSet(state.cartKey, claimedAbort.revision, toIdleEnvelope(env, nowMs));
 }
 
 /**
- * `POST holds/release`: idempotently releases a pinned (or unpinned) hold by exact `holdRef` and records
- * a bounded completion marker in `guesses` so delayed retries of `holds/pin` cannot resurrect it while the
- * 5-minute sweep cleans up finished markers. Does not reset the 60-minute lineage deadline for the cart epoch.
+ * `POST holds/release`: idempotently releases a hold by exact `holdRef` and matching owner via
+ * CartEnvelope `releasing -> idle` + `holds.deleteMany`, gated under `Gate(30)` (D11, D15).
  */
 export async function releaseHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
   ok: true;
@@ -1028,67 +1368,71 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
   settled?: boolean;
 }> {
   const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
-  const now = Date.now(), nowIso = new Date(now).toISOString();
-  const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
-  const guesses = db(ctx).guesses;
-  const refKey = await holdRefMarkerKey(holdRef);
+  const gate: Gate = { used: 0, limit: BRIDGE_CAP };
+  const inner = metered(ctx, gate);
+  const { guesses, holds } = db(inner);
 
-  const refRecord = await guesses.getVersioned(refKey);
-  const refMarker = markerOf(refRecord?.value);
-  const expireMarker = async (expectedRev: string, marker: HoldMarker) => {
-    if ((await guesses.compareAndSet(refKey, expectedRev, markerRow(marker, markerUntil))).applied) return;
-    const latest = await guesses.getVersioned(refKey);
-    const latestMarker = markerOf(latest?.value);
-    if (latest && latestMarker?.state === "released" && latest.value.until === PINNED_UNTIL) {
-      await guesses.compareAndSet(refKey, latest.revision, markerRow(latestMarker, markerUntil));
-    }
+  const checkReceiptSettled = async (): Promise<boolean> => {
+    const rKey = `receipt:${await sha256(`${orderId}\0${holdRef}`)}`;
+    const rec = await guesses.get(rKey);
+    return isReceiptRecord(rec) && rec.completed && rec.orderId === orderId && rec.ref === holdRef;
   };
-  if (refMarker?.state === "settled") {
-    return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-  }
-  if (refMarker?.state === "released" || refMarker?.state === "replaced") {
-    if (refMarker.state === "released" && (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId))) {
-      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
-    }
-    // Resume deleting any hold rows left behind if an earlier release/replace failed after persisting the marker.
-    const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
-    if (refRecord && refRecord.value.until === PINNED_UNTIL) await expireMarker(refRecord.revision, refMarker);
-    return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+
+  const parsed = parseHoldRef(holdRef);
+  if (!parsed) {
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true };
   }
 
-  const holds = db(ctx).holds;
-  const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
-  for (const { data } of page.items) {
-    if (data.pinned && (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId)) {
-      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
-    }
+  const cartKey = cartEnvelopeKey(parsed.cartHash);
+  const snap = await guesses.getVersioned(cartKey);
+  if (!snap || !isCartEnvelope(snap.value)) {
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true };
   }
-  if (refMarker?.state === "pinned" && (refMarker.orderId !== orderId || refMarker.attemptId !== attemptId)) {
+
+  const env = snap.value;
+  if (env.phase === "idle" || env.generation !== parsed.generation || env.currentRef !== holdRef) {
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true };
+  }
+
+  if (env.owner && (env.owner.orderId !== orderId || (env.owner.attemptId !== undefined && env.owner.attemptId !== attemptId))) {
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
   }
 
-  // Keep the release fence pinned (unswept) until matching hold rows are gone, then start the bounded retention TTL.
-  const marker: HoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
-  const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, markerRow(marker, PINNED_UNTIL));
-  if (!marked.applied) {
-    const latest = await guesses.getVersioned(refKey);
-    const latestMarker = markerOf(latest?.value);
-    if (latestMarker?.state === "settled") {
-      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-    }
-    if (latestMarker?.state === "released" || latestMarker?.state === "replaced") {
-      if (latestMarker.state === "released" && (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId))) {
-        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
-      }
-      const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
-      if (latest && latest.value.until === PINNED_UNTIL) await expireMarker(latest.revision, latestMarker);
-      return { ok: true, holdRef, released, alreadyReleased: released === 0 };
-    }
-    throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409);
+  if (env.phase === "settling") {
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
   }
 
-  const released = await deleteHoldRows(ctx, holdRef, orderId, attemptId, now);
-  await expireMarker(marked.revision, marker);
-  return { ok: true, holdRef, released, alreadyReleased: false };
-}
+  const nowMs = Date.now();
+  if (env.phase === "releasing" && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
+    throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold release is already in progress.", 409, { retryable: true });
+  }
 
+  const relNonce = newNonce();
+  const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+  const claimed = await guesses.compareAndSet(cartKey, snap.revision, {
+    ...env,
+    phase: "releasing" as const,
+    nonce: relNonce,
+    leaseUntil,
+    owner: env.owner ?? { orderId, attemptId, operationKey },
+    until: leaseUntil,
+  });
+  if (!claimed.applied) {
+    throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409, { retryable: true });
+  }
+
+  const rowIds = [...new Set([
+    ...envelopeRowIds(holdRef, env.couponSnapshot),
+    ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+  ])];
+  const released = rowIds.length ? await holds.deleteMany(rowIds) : 0;
+
+  const idleCas = await guesses.compareAndSet(cartKey, claimed.revision, toIdleEnvelope(env, nowMs));
+  if (!idleCas.applied) {
+    throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while finishing release.", 409, { retryable: true });
+  }
+  return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+}
