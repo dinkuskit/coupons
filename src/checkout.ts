@@ -28,7 +28,11 @@ export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_i
  */
 export class PluginRouteError extends Error {
   override name = "PluginRouteError";
-  constructor(readonly code: string, message: string, readonly status: number) { super(`${code}: ${message}`); }
+  readonly retryable?: boolean;
+  constructor(readonly code: string, message: string, readonly status: number, options?: { retryable?: boolean }) {
+    super(`${code}: ${message}`);
+    if (options?.retryable !== undefined) this.retryable = options.retryable;
+  }
 }
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -128,6 +132,12 @@ function contention(): never {
   throw new PluginRouteError("CONTENTION", "Check the codes again.", 409);
 }
 
+function budgetExceeded(): never {
+  // Deterministic 30-call bridge budget admission failure, distinct from transient CAS contention.
+  // Do not auto-retry the unchanged request; the condition can clear as active holds expire or with fewer codes.
+  throw new PluginRouteError("CHECKOUT_BUDGET_EXCEEDED", "Try fewer discount codes or check again later.", 409, { retryable: false });
+}
+
 // A cart-specific hold alone cannot exclude another cart between counting and writing. Claim the
 // limited use while deciding Pay. Empty fields cannot match a coupon id, cart hash or payment ref.
 // A stopped worker leaves only a short-lived row for the existing hold sweep, not a permanent lock.
@@ -137,9 +147,13 @@ async function claim(ctx: PluginContext, key: string, now: number): Promise<Clai
   const until = new Date(now + CLAIM_MS).toISOString();
   const result = await holds.compareAndSet(id, null, { coupon: "", cart: "", ref: "", until });
   if (result.applied) return { id, revision: result.revision };
-  // Clear an abandoned claim for the next try. Never spin or take another checkout's place.
-  const current = await holds.getVersioned(id);
-  if (current && Date.parse(current.value.until) <= now) await holds.compareAndDelete(id, current.revision);
+  // Clear an abandoned claim for the next try if budget allows. Never spin or take another checkout's place.
+  try {
+    const current = await holds.getVersioned(id);
+    if (current && Date.parse(current.value.until) <= now) await holds.compareAndDelete(id, current.revision);
+  } catch (error) {
+    if (!(error instanceof OverBudget)) throw error;
+  }
   contention();
 }
 
@@ -416,7 +430,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     const released = await Promise.all(claims.map(c => db(inner).holds.compareAndDelete(c.id, c.revision)));
     if (!overBudget && result?.answer && released.some(r => !r.applied)) contention();
   }
-  if (overBudget) contention();
+  if (overBudget) budgetExceeded();
   return result!;
 }
 

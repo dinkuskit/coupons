@@ -75,10 +75,22 @@ email. Without `hold`, it is shown as applying.
 If two checkouts try to hold the same limited code at once, one may need to
 retry even when uses remain. For a per-shopper limit alone, only checkouts
 with the same order email compete. A check in progress is not a refusal: on
-`CONTENTION` (a route error in the sandbox), keep the codes and check again
-before starting payment. The short claim covers only the check and write,
-not the time spent paying. If the worker stops, the claim expires after a
-minute and the next check or the hold sweep clears it.
+`CONTENTION` (HTTP 409, surfaced in the EmDash sandbox as `ROUTE_ERROR` with
+leading `CONTENTION:`), keep the codes and check again before starting payment.
+The short claim covers only the check and write, not the time spent paying. If
+the worker stops, the claim expires after a minute and the next check or the
+hold sweep clears it.
+
+When a `checkout/answer` invocation cannot finish within EmDash's 30-call
+storage and KV bridge budget — including claim cleanup and pre-mutation
+reservation — it fails closed with `CHECKOUT_BUDGET_EXCEEDED` (HTTP 409,
+`retryable: false`, message `"Try fewer discount codes or check again later."`,
+surfaced in the EmDash sandbox as `ROUTE_ERROR` with leading
+`CHECKOUT_BUDGET_EXCEEDED:`). Callers must not auto-retry the unchanged request
+and must preserve the shopper's cart codes. Prior cart holds, lineage deadlines,
+and fence markers remain untouched, zero claims are leaked, and the condition
+can clear as active holds expire or when fewer limited codes are submitted
+(`coupons-checkout-bridge-budget-20261229`).
 
 When a money code ends up taking $0 — a product code that lost every line it
 could discount to another product code, an order code fully covered by the
@@ -139,8 +151,49 @@ cron, while `pinned` markers stay until release or `order.paid` settlement),
 preserving bounded temporary history with zero new storage collections or KV
 growth. Reusing the cart's hold query, batching `oncePerShopper` and limit lookups,
 coalescing wrong-code guess writes, and using one optimistic CAS marker on hold
-replacement keep a full six-code replacement within the combined 30-call
-storage and KV bridge budget.
+replacement keep ordinary six-code checkouts and replacements within the
+combined 30-call storage and KV bridge budget.
+
+## Bridge-call budget and workload boundaries
+
+EmDash caps each sandboxed route invocation at 30 combined storage and KV
+bridge calls. `checkout/answer` meters every storage and KV call (including
+claim cleanup), reserves revision-checked release capacity for every acquired
+claim, and preflights the remaining mutation sequence before writing lineage,
+fencing outgoing references, deleting prior holds, or writing replacement holds
+(`coupons-checkout-bridge-budget-20261229`).
+
+Two operating properties apply to this initial-release boundary:
+
+- **Combined batch pagination (`>100` rows):** Active-hold and paid-use batch
+  queries cover all limited coupons in the request together. One popular coupon
+  with `>100` active holds and `>100` paid uses triggers both `hasMore`
+  fallbacks even alongside five quiet limited coupons.
+- **Preview vs. hold:** A successful `hold: false` preview does not guarantee
+  that `hold: true` fits within 30 calls, because reserving holds also acquires
+  and releases per-coupon claims and writes lineage and hold rows.
+
+Measured `checkout/answer` storage+KV call counts (all limited coupons also set
+`oncePerShopper: true`, single shared outgoing ref on ordinary replacement):
+
+| Workload | Mode | Measured calls | Outcome / boundary |
+| --- | --- | --- | --- |
+| 6 invalid codes | `hold: true` | 6 | Succeeds (`not_found` / `try_later`) |
+| 6 limited codes, normal (`<=100` holds, `<=100` uses) | retry / fresh / replace | 18 / 20 / 22 | Succeeds (verified) |
+| 6 limited codes, normal, 6 distinct outgoing refs | replace | 27 | Succeeds (verified) |
+| 1 unlimited `oncePerShopper` (`>100` holds & uses) + 5 limited | fresh / replace | 22 / 22 | Succeeds (email-filtered, does not poison limited batch) |
+| 6 limited codes, single overflow (`>100` holds **or** `>100` uses) | fresh / ordinary replace | 27 / 29 | Succeeds with 1 shared outgoing ref; multi-ref replacement (`>1` distinct outgoing refs) can exceed 30 calls and reject with `CHECKOUT_BUDGET_EXCEEDED` |
+| 1–6 limited codes, simultaneous double overflow (`>100` holds **and** `>100` uses) | preview (`hold: false`) | 9–19 (`19` for 6 codes) | Succeeds (verified) |
+| 1–4 limited codes, simultaneous double overflow | fresh / retry / ordinary replace | 14–26 / 12–24 / 16–28 | Best-effort within 30 calls with 1 shared outgoing ref (additional distinct outgoing refs or shopper-filtered `hasMore` fallbacks can still trigger `CHECKOUT_BUDGET_EXCEEDED`) |
+| 5 limited codes, simultaneous double overflow | fresh / retry | 30 / 28 | Best-effort within 30 calls on clean single-pass fresh/retry |
+| 5 limited codes, simultaneous double overflow | replace | 27 (rejected) | Fails closed with `CHECKOUT_BUDGET_EXCEEDED` before mutating lineage, markers, or prior holds (`0` claims leaked) |
+| 6 limited codes, simultaneous double overflow | fresh / retry / replace | 30 (rejected; ~34+ unbudgeted) | Fails closed with `CHECKOUT_BUDGET_EXCEEDED` (`0` claims leaked, prior holds intact) |
+
+Because single-overflow replacements with multiple distinct outgoing refs and
+5-code double-overflow replacements reject cleanly before mutating cart state,
+callers should treat simultaneous double-overflow holds as bounded by the
+30-call admission gate rather than assuming `<=5` limited codes or every
+single-overflow replacement always fits.
 
 ## The rules
 

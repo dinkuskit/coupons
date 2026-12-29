@@ -180,3 +180,5 @@
 {"action": "shared_understanding_confirmed", "at": "2026-11-24T15:45:26+00:00", "data": {"summary": "The owner approved building the coupons plugin rework on 24 Nov 2026: all 8 decisions, plus Shopify's three combines-with boxes. The plugin's contract is docs/plugin.md."}, "event_id": "48e69a12-8b7f-44dd-a23d-6e6d0dc5459f"}
 {"action": "decision_proposed", "at": "2026-12-28T13:24:01+00:00", "data": {"decision_id": "coupons-pinned-holds-lineage-20261228"}, "event_id": "62b70f01-83e8-4bdc-94ca-2eabb273e24e"}
 {"action": "decision_locked", "at": "2026-12-28T13:24:01+00:00", "data": {"decision_id": "coupons-pinned-holds-lineage-20261228"}, "event_id": "208736b5-e6ef-458e-a639-357c993b7fc4"}
+{"action": "decision_proposed", "at": "2026-12-29T10:21:52+00:00", "data": {"decision_id": "coupons-checkout-bridge-budget-20261229"}, "event_id": "1212940d-c96f-4d26-961b-a5f312f40299"}
+{"action": "decision_locked", "at": "2026-12-29T10:21:52+00:00", "data": {"decision_id": "coupons-checkout-bridge-budget-20261229"}, "event_id": "80d9b5da-284d-497c-8ab4-fec7a9f52eb6"}

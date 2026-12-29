@@ -15,6 +15,25 @@ const ask = (ctx, overrides = {}) => route(ctx, "checkout/answer", storeCode({
   cart: "original-cart", connection: "shopper-connection", email, codes: stack, lines, hold: true, ...overrides,
 }));
 
+const claimIds = ctx => [...ctx.storage.holds.rows.keys()].filter(id => id.startsWith("claim:"));
+const markerEntries = ctx => [...ctx.storage.guesses.rows.entries()].filter(([id]) => id.startsWith("marker:"));
+const lineageEntries = ctx => [...ctx.storage.guesses.rows.entries()]
+  .filter(([id]) => id.startsWith("lineage:"))
+  .map(([id, row]) => [id, structuredClone(row.data)]);
+const isBudgetExceeded = err =>
+  err?.name === "PluginRouteError" &&
+  err?.code === "CHECKOUT_BUDGET_EXCEEDED" &&
+  err?.status === 409 &&
+  err?.retryable === false &&
+  typeof err?.message === "string" &&
+  err.message.startsWith("CHECKOUT_BUDGET_EXCEEDED:");
+const isContention = err =>
+  err?.name === "PluginRouteError" &&
+  err?.code === "CONTENTION" &&
+  err?.status === 409 &&
+  typeof err?.message === "string" &&
+  err.message.startsWith("CONTENTION:");
+
 async function setup(limit = "1", extraCodes = []) {
   const ctx = store();
   const ids = new Map();
@@ -48,6 +67,25 @@ function measured(ctx, budget = 30) {
   } };
 }
 
+async function seedBulkHolds(ctx, couponIds, count, { email: holdEmail, prefix = "bulk-h" } = {}) {
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  for (let i = 0; i < count; i++) {
+    const coupon = couponIds[i % couponIds.length];
+    await ctx.storage.holds.put(`${prefix}-${i}`, {
+      coupon, cart: `${prefix}-c-${i}`, ref: `h_${prefix}_${i}`, until, ...(holdEmail ? { email: holdEmail } : {}),
+    });
+  }
+}
+
+async function seedBulkUses(ctx, couponIds, count, { email: useEmail, prefix = "bulk-u" } = {}) {
+  for (let i = 0; i < count; i++) {
+    const coupon = couponIds[i % couponIds.length];
+    await ctx.storage.uses.put(`${prefix}-${i}`, {
+      coupon, order: `${prefix}-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z", ...(useEmail ? { email: useEmail } : {}),
+    });
+  }
+}
+
 async function checkout(ctx, label, codes, budget = 30, target = 28) {
   const meter = measured(ctx, budget);
   const { answer } = await ask(meter.ctx, { codes });
@@ -64,17 +102,21 @@ test("five limited money codes and free shipping fit the 30-call bridge budget, 
     const { ctx } = await setup("2");
     // Seed a competing cart holding all 6 codes so otherHeld > 0 on every code.
     await ask(ctx, { cart: "competing-cart", email: "other@example.test", codes: stack });
-    const fresh = await checkout(ctx, "first hold", stack);
+    const fresh = await checkout(ctx, "first hold", stack, 30, 20);
+    assert.equal(fresh.calls, 20);
     t.diagnostic(`${fresh.label}: ${fresh.calls} storage calls`);
-    const again = await checkout(ctx, "same-cart retry", stack);
+    const again = await checkout(ctx, "same-cart retry", stack, 30, 18);
+    assert.equal(again.calls, 18);
     assert.equal(again.ref, fresh.ref);
     t.diagnostic(`${again.label}: ${again.calls} storage calls`);
   });
   await t.test("replace one code while the previous checkout is held", async () => {
     const { ctx, ids } = await setup();
-    const prior = await checkout(ctx, "prior checkout", stack);
+    const prior = await checkout(ctx, "prior checkout", stack, 30, 20);
+    assert.equal(prior.calls, 20);
     t.diagnostic(`${prior.label}: ${prior.calls} storage calls`);
-    const next = await checkout(ctx, "replacement", replacement);
+    const next = await checkout(ctx, "replacement", replacement, 30, 22);
+    assert.equal(next.calls, 22);
     assert.notEqual(next.ref, prior.ref);
     assert.equal(ctx.storage.holds.rows.size, 6);
     assert.equal([...ctx.storage.holds.rows.values()].some(row => row.data.coupon === ids.get("PASS")), false);
@@ -84,8 +126,9 @@ test("five limited money codes and free shipping fit the 30-call bridge budget, 
   });
   await t.test("replace all six held codes at once while the previous checkout is held", async () => {
     const { ctx, ids } = await setup("1", multiReplacement);
-    const prior = await checkout(ctx, "prior 6-code hold", stack);
-    const next = await checkout(ctx, "full 6-code replacement", multiReplacement);
+    const prior = await checkout(ctx, "prior 6-code hold", stack, 30, 20);
+    const next = await checkout(ctx, "full 6-code replacement", multiReplacement, 30, 22);
+    assert.equal(next.calls, 22);
     assert.notEqual(next.ref, prior.ref);
     assert.equal(ctx.storage.holds.rows.size, 6);
     for (const code of stack) {
@@ -128,42 +171,102 @@ test("six invalid codes fit well inside the 30-call bridge budget and preserve e
   assert.ok(m4.calls.length <= 28);
 });
 
-test("hasMore fallback in checkLimits stays under 30 calls across uses.hasMore, holds.hasMore, and mixed unlimited oncePerShopper", async t => {
+test("exact 100 vs 101 pagination boundaries across holds and uses", async t => {
+  await t.test("100 active holds + 100 paid uses stays on batched path (20 fresh, 22 replace)", async () => {
+    const { ctx, ids } = await setup("1000");
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 100);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 100);
+    const fresh = await checkout(ctx, "100/100 fresh", stack, 30, 20);
+    assert.equal(fresh.calls, 20);
+
+    // Replace with exactly 100 total active holds (94 other-cart + 6 own holds = 100) and 100 paid uses.
+    const { ctx: rCtx, ids: rIds } = await setup("1000");
+    await checkout(rCtx, "seed 6 holds", stack, 30, 20);
+    await seedBulkHolds(rCtx, [rIds.get("TRAIL")], 94);
+    await seedBulkUses(rCtx, [rIds.get("TRAIL")], 100);
+    const replaced = await checkout(rCtx, "100/100 replace", replacement, 30, 22);
+    assert.equal(replaced.calls, 22);
+    t.diagnostic(`boundary 100/100: fresh=${fresh.calls}, replace=${replaced.calls}`);
+  });
+
+  await t.test("101 active holds + 100 paid uses triggers holds.hasMore only (27 fresh, 29 replace)", async () => {
+    const { ctx, ids } = await setup("1000");
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 101);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 100);
+    const fresh = await checkout(ctx, "101/100 fresh", stack, 30, 27);
+    assert.equal(fresh.calls, 27);
+    const replaced = await checkout(ctx, "101/100 replace", replacement, 30, 29);
+    assert.equal(replaced.calls, 29);
+    t.diagnostic(`boundary 101/100: fresh=${fresh.calls}, replace=${replaced.calls}`);
+  });
+
+  await t.test("100 active holds + 101 paid uses triggers uses.hasMore only (27 fresh, 29 replace)", async () => {
+    const { ctx, ids } = await setup("1000");
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 100);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 101);
+    const fresh = await checkout(ctx, "100/101 fresh", stack, 30, 27);
+    assert.equal(fresh.calls, 27);
+
+    // Replace with exactly 100 total active holds (94 other-cart + 6 own = 100) + 101 paid uses.
+    const { ctx: rCtx, ids: rIds } = await setup("1000");
+    await checkout(rCtx, "seed 6 holds", stack, 30, 20);
+    await seedBulkHolds(rCtx, [rIds.get("TRAIL")], 94);
+    await seedBulkUses(rCtx, [rIds.get("TRAIL")], 101);
+    const replaced = await checkout(rCtx, "100/101 replace", replacement, 30, 29);
+    assert.equal(replaced.calls, 29);
+    t.diagnostic(`boundary 100/101: fresh=${fresh.calls}, replace=${replaced.calls}`);
+  });
+
+  await t.test("101 active holds + 101 paid uses triggers double overflow (preview 19, fresh/replace CHECKOUT_BUDGET_EXCEEDED <= 30)", async () => {
+    const { ctx, ids } = await setup("1000");
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 101);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 101);
+
+    const mPrev = measured(ctx, 30);
+    const preview = await ask(mPrev.ctx, { codes: stack, hold: false });
+    assert.deepEqual(preview.answer?.codes, stack);
+    assert.equal(mPrev.calls.length, 19);
+
+    const mFresh = measured(ctx, 30);
+    await assert.rejects(ask(mFresh.ctx, { codes: stack, hold: true }), isBudgetExceeded);
+    assert.ok(mFresh.calls.length <= 30);
+    assert.deepEqual(claimIds(ctx), []);
+    assert.equal(ctx.storage.holds.rows.size, 101);
+    assert.deepEqual(lineageEntries(ctx), []);
+    t.diagnostic(`boundary 101/101: preview=${mPrev.calls.length}, fresh=${mFresh.calls.length} (CHECKOUT_BUDGET_EXCEEDED)`);
+  });
+});
+
+test("hasMore fallback in checkLimits stays under 30 calls across uses.hasMore, holds.hasMore, mixed unlimited oncePerShopper, and shopper-filtered overflow", async t => {
   await t.test("uses.hasMore on 6 limited oncePerShopper codes stays within 29 calls (fresh and replace)", async () => {
     const { ctx, ids } = await setup("150");
-    const trailId = ids.get("TRAIL");
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
-    const fresh = await checkout(ctx, "uses.hasMore fresh", stack, 30, 29);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+    const fresh = await checkout(ctx, "uses.hasMore fresh", stack, 30, 27);
+    assert.equal(fresh.calls, 27);
     t.diagnostic(`uses.hasMore fresh: ${fresh.calls} storage calls`);
     const replaced = await checkout(ctx, "uses.hasMore replace", replacement, 30, 29);
+    assert.equal(replaced.calls, 29);
     t.diagnostic(`uses.hasMore replace: ${replaced.calls} storage calls`);
   });
 
   await t.test("holds.hasMore on 6 limited oncePerShopper codes stays within 29 calls and computes exact used_up", async () => {
     const { ctx, ids } = await setup("150");
-    const trailId = ids.get("TRAIL");
-    const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-    }
-    const fresh = await checkout(ctx, "holds.hasMore fresh", stack, 30, 29);
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 105);
+    const fresh = await checkout(ctx, "holds.hasMore fresh", stack, 30, 27);
+    assert.equal(fresh.calls, 27);
     t.diagnostic(`holds.hasMore fresh: ${fresh.calls} storage calls`);
     const replaced = await checkout(ctx, "holds.hasMore replace", replacement, 30, 29);
+    assert.equal(replaced.calls, 29);
     t.diagnostic(`holds.hasMore replace: ${replaced.calls} storage calls`);
 
-    for (let i = 0; i < 50; i++) {
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 50);
     const over = await ask(ctx, { codes: ["TRAIL"], hold: false });
     assert.equal(over.codes[0].reason, "used_up");
   });
 
-  await t.test("replacing 6 holds with 6 distinct oldRefs stays within 29 calls", async () => {
-    const { ctx, ids } = await setup("2", multiReplacement);
+  await t.test("replacing 6 holds with 6 distinct oldRefs stays within 29 calls without overflow, and fails closed under single overflow", async () => {
+    const { ctx, ids } = await setup("1000", multiReplacement);
     const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    // Seed 6 prior holds for original-cart with 6 distinct refs to exercise the worst-case fence loop.
     const prior = await checkout(ctx, "seed 6-code hold", stack);
     const ownCart = [...ctx.storage.holds.rows.values()].find(row => row.data.ref === prior.ref).data.cart;
     let idx = 0;
@@ -174,33 +277,353 @@ test("hasMore fallback in checkLimits stays under 30 calls across uses.hasMore, 
       }
     }
     assert.equal(idx, 6);
-    const replaced = await checkout(ctx, "6 distinct oldRefs replace", multiReplacement, 30, 29);
+    const replaced = await checkout(ctx, "6 distinct oldRefs replace", multiReplacement, 30, 27);
+    assert.equal(replaced.calls, 27);
     assert.equal(ctx.storage.holds.rows.size, 6);
     for (const code of stack) {
       assert.equal([...ctx.storage.holds.rows.values()].some(row => row.data.coupon === ids.get(code)), false);
     }
-    t.diagnostic(`6 distinct oldRefs replace: ${replaced.calls} storage calls`);
+    t.diagnostic(`6 distinct oldRefs replace (normal): ${replaced.calls} storage calls`);
+
+    // Now seed 6 distinct refs again + single overflow (>100 paid uses): replacement exceeds 30 calls and must abort cleanly.
+    idx = 0;
+    for (const [id, row] of ctx.storage.holds.rows.entries()) {
+      if (row.data.cart === ownCart) {
+        idx++;
+        await ctx.storage.holds.put(id, { ...row.data, ref: `h_distinct_b_${idx}.${row.data.coupon}`, until });
+      }
+    }
+    const priorRows = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+    const priorMarkers = markerEntries(ctx).length;
+    const priorLineage = lineageEntries(ctx);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+
+    const meter = measured(ctx, 30);
+    await assert.rejects(ask(meter.ctx, { codes: stack, hold: true }), isBudgetExceeded);
+    assert.ok(meter.calls.length <= 30, `single-overflow 6-distinct-ref replace used ${meter.calls.length} calls`);
+    assert.equal(meter.calls.includes("holds.deleteMany"), false);
+    assert.equal(meter.calls.includes("holds.putMany"), false);
+    assert.deepEqual(claimIds(ctx), []);
+    assert.equal(markerEntries(ctx).length, priorMarkers, "no new fence markers written on rejected replacement");
+    assert.deepEqual(lineageEntries(ctx), priorLineage, "lineage must not be mutated on rejected replacement");
+    for (const [id, data] of priorRows) {
+      assert.deepEqual(ctx.storage.holds.rows.get(id)?.data, data);
+    }
+    t.diagnostic(`6 distinct oldRefs replace (uses.hasMore): ${meter.calls.length} storage calls (CHECKOUT_BUDGET_EXCEEDED)`);
   });
 
-  await t.test("unlimited oncePerShopper coupon with >100 paid uses does not poison 5 limited codes", async () => {
-    const { ctx, ids } = await setup("10");
+  await t.test("unlimited oncePerShopper coupon with >100 paid uses and >100 active holds does not poison 5 limited codes", async () => {
+    const { ctx } = await setup("10");
     const welcome = await route(ctx, "tools/save", owner({
       code: "WELCOME", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
       discount: "percent", percent: "1",
     }));
     assert.equal(welcome.saved, true);
     const welcomeId = welcome.coupon.id;
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.uses.put(`w-u-${i}`, {
-        coupon: welcomeId, order: `w-o-${i}`, email: `user${i}`, test: false, at: "2026-01-01T00:00:00.000Z",
+    await seedBulkUses(ctx, [welcomeId], 105, { email: "other-shopper-hash", prefix: "w-u" });
+    await seedBulkHolds(ctx, [welcomeId], 105, { email: "other-shopper-hash", prefix: "w-h" });
+    const mixed = [...money.slice(0, 4), "WELCOME", shipping];
+    const fresh = await checkout(ctx, "mixed unlimited+limited fresh", mixed, 30, 24);
+    t.diagnostic(`mixed unlimited+limited (>100 uses + >100 holds) fresh: ${fresh.calls} storage calls`);
+    const replaced = await checkout(ctx, "mixed unlimited+limited replace", [...money.slice(0, 5), shipping], 30, 24);
+    t.diagnostic(`mixed unlimited+limited (>100 uses + >100 holds) replace: ${replaced.calls} storage calls`);
+  });
+
+  await t.test("shopper-filtered overflow (>100 active holds and >100 uses for same shopper) stays exact and within 30 calls", async () => {
+    const { ctx, ids } = await setup("1000");
+    // Capture the exact hashed email used by checkout for shopper@example.test.
+    const probe = await ask(ctx, { cart: "probe-cart", codes: ["TRAIL"], hold: true });
+    assert.ok(probe.answer?.ref);
+    const hashedEmail = [...ctx.storage.holds.rows.values()].find(row => row.data.ref === probe.answer.ref).data.email;
+    await route(ctx, "checkout/release", storeCode({ cart: "probe-cart" }));
+
+    const welcome = await route(ctx, "tools/save", owner({
+      code: "WELCOME", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
+      discount: "percent", percent: "1",
+    }));
+    assert.equal(welcome.saved, true);
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 105, { email: hashedEmail, prefix: "sh-h" });
+    await seedBulkUses(ctx, [welcome.coupon.id], 105, { email: hashedEmail, prefix: "sh-u" });
+
+    const m1 = measured(ctx, 30);
+    const res = await ask(m1.ctx, { codes: ["TRAIL", "WELCOME"], hold: true });
+    assert.equal(res.answer, null);
+    assert.deepEqual(res.codes.map(c => c.reason), ["used_by_you", "used_by_you"]);
+    assert.ok(m1.calls.length <= 30, `shopper-filtered overflow used ${m1.calls.length} calls`);
+    assert.deepEqual(claimIds(ctx), []);
+    t.diagnostic(`shopper-filtered overflow (2 codes): ${m1.calls.length} storage calls`);
+  });
+});
+
+test("1..6 limited codes matrix across no overflow, single overflow, and simultaneous double overflow (concentrated and distributed)", async t => {
+  const codeSets = [
+    ["TRAIL"],
+    ["TRAIL", "CAMP"],
+    ["TRAIL", "CAMP", "LAKE"],
+    ["TRAIL", "CAMP", "LAKE", "PINE"],
+    ["TRAIL", "CAMP", "LAKE", "PINE", "FREIGHT"],
+    stack,
+  ];
+  const replaceSets = [
+    ["RIDGE"],
+    ["TRAIL", "RIDGE"],
+    ["TRAIL", "CAMP", "RIDGE"],
+    ["TRAIL", "CAMP", "LAKE", "RIDGE"],
+    ["TRAIL", "CAMP", "LAKE", "PINE", "RIDGE"],
+    replacement,
+  ];
+
+  await t.test("1..6 limited codes under no overflow and single overflow (holds.hasMore / uses.hasMore)", async () => {
+    for (const mode of ["none", "holds", "uses"]) {
+      for (let count = 1; count <= 6; count++) {
+        const codes = codeSets[count - 1];
+        const nextCodes = replaceSets[count - 1];
+        const { ctx, ids } = await setup("1000");
+        if (mode === "holds") await seedBulkHolds(ctx, [ids.get(codes[0])], 105);
+        if (mode === "uses") await seedBulkUses(ctx, [ids.get(codes[0])], 105);
+
+        const mFresh = measured(ctx, 30);
+        const fresh = await ask(mFresh.ctx, { codes, hold: true });
+        assert.deepEqual(fresh.answer?.codes, codes);
+        assert.ok(fresh.answer?.ref);
+        assert.ok(mFresh.calls.length <= 27);
+        assert.deepEqual(claimIds(ctx), []);
+
+        const mRetry = measured(ctx, 30);
+        const retry = await ask(mRetry.ctx, { codes, hold: true });
+        assert.equal(retry.answer?.ref, fresh.answer.ref);
+        assert.ok(mRetry.calls.length <= 25);
+        assert.deepEqual(claimIds(ctx), []);
+
+        // Ensure replacement itself exercises the exact same overflow mode.
+        if (mode === "holds" && count === 1) await seedBulkHolds(ctx, [ids.get(nextCodes[0])], 105, { prefix: "rep-h" });
+        if (mode === "uses" && count === 1) await seedBulkUses(ctx, [ids.get(nextCodes[0])], 105, { prefix: "rep-u" });
+        const mRep = measured(ctx, 30);
+        const rep = await ask(mRep.ctx, { codes: nextCodes, hold: true });
+        assert.deepEqual(rep.answer?.codes, nextCodes);
+        assert.notEqual(rep.answer?.ref, fresh.answer.ref);
+        assert.ok(mRep.calls.length <= 29);
+        assert.deepEqual(claimIds(ctx), []);
+      }
+    }
+  });
+
+  await t.test("1..6 limited codes under simultaneous double overflow: preview, fresh hold, same-cart retry, and replacement", async () => {
+    for (const distribution of ["concentrated", "distributed"]) {
+      for (let count = 1; count <= 6; count++) {
+        const codes = codeSets[count - 1];
+        const nextCodes = replaceSets[count - 1];
+
+        // 1) Preview + fresh hold + same-cart retry on fresh cart
+        const { ctx, ids } = await setup("1000");
+        const targetIds = distribution === "concentrated" ? [ids.get("TRAIL")] : codes.map(c => ids.get(c));
+        await seedBulkHolds(ctx, targetIds, 105);
+        await seedBulkUses(ctx, targetIds, 105);
+
+        const mPrev = measured(ctx, 30);
+        const prev = await ask(mPrev.ctx, { codes, hold: false });
+        assert.deepEqual(prev.answer?.codes, codes);
+        assert.ok(mPrev.calls.length <= 30);
+        if (count === 6) assert.equal(mPrev.calls.length, 19);
+
+        const mFresh = measured(ctx, 30);
+        let freshOutcome;
+        if (count <= 5) {
+          const fresh = await ask(mFresh.ctx, { codes, hold: true });
+          assert.deepEqual(fresh.answer?.codes, codes);
+          assert.ok(fresh.answer?.ref);
+          assert.ok(mFresh.calls.length <= 30);
+          assert.deepEqual(claimIds(ctx), []);
+          freshOutcome = `ok(${mFresh.calls.length})`;
+
+          // Same-cart retry under double overflow
+          const mRetry = measured(ctx, 30);
+          const retry = await ask(mRetry.ctx, { codes, hold: true });
+          assert.equal(retry.answer?.ref, fresh.answer.ref);
+          assert.ok(mRetry.calls.length <= 30);
+          assert.deepEqual(claimIds(ctx), []);
+          freshOutcome += ` retry=ok(${mRetry.calls.length})`;
+        } else {
+          await assert.rejects(ask(mFresh.ctx, { codes, hold: true }), isBudgetExceeded);
+          assert.ok(mFresh.calls.length <= 30);
+          assert.deepEqual(claimIds(ctx), []);
+          assert.equal(ctx.storage.holds.rows.size, 105, "no holds written on fresh double-overflow rejection");
+          assert.deepEqual(lineageEntries(ctx), [], "no lineage written on fresh double-overflow rejection");
+          freshOutcome = `CHECKOUT_BUDGET_EXCEEDED(${mFresh.calls.length})`;
+        }
+
+        // 2) Replacement from an existing held checkout (seeded prior to overflow)
+        const { ctx: rCtx, ids: rIds } = await setup("1000");
+        const prior = await ask(rCtx, { codes, hold: true });
+        assert.ok(prior.answer?.ref);
+        const priorRows = [...rCtx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+        const priorLineage = lineageEntries(rCtx);
+        const priorMarkers = markerEntries(rCtx).length;
+
+        const rTargetIds = distribution === "concentrated" ? [rIds.get(nextCodes[0])] : nextCodes.map(c => rIds.get(c));
+        await seedBulkHolds(rCtx, rTargetIds, 105);
+        await seedBulkUses(rCtx, rTargetIds, 105);
+
+        const mRep = measured(rCtx, 30);
+        let repOutcome;
+        if (count <= 4) {
+          const rep = await ask(mRep.ctx, { codes: nextCodes, hold: true });
+          assert.deepEqual(rep.answer?.codes, nextCodes);
+          assert.notEqual(rep.answer?.ref, prior.answer.ref);
+          assert.ok(mRep.calls.length <= 30);
+          assert.deepEqual(claimIds(rCtx), []);
+          repOutcome = `ok(${mRep.calls.length})`;
+        } else {
+          await assert.rejects(ask(mRep.ctx, { codes: nextCodes, hold: true }), isBudgetExceeded);
+          assert.ok(mRep.calls.length <= 30);
+          if (count === 5) assert.equal(mRep.calls.length, 27);
+          assert.equal(mRep.calls.includes("holds.deleteMany"), false);
+          assert.equal(mRep.calls.includes("holds.putMany"), false);
+          assert.deepEqual(claimIds(rCtx), []);
+          assert.equal(markerEntries(rCtx).length, priorMarkers, "no fence markers written on rejected replacement");
+          assert.deepEqual(lineageEntries(rCtx), priorLineage, "lineage must remain unchanged on rejected replacement");
+          assert.equal(rCtx.storage.holds.rows.size, 105 + priorRows.length);
+          for (const [id, data] of priorRows) {
+            assert.deepEqual(rCtx.storage.holds.rows.get(id)?.data, data);
+          }
+          repOutcome = `CHECKOUT_BUDGET_EXCEEDED(${mRep.calls.length})`;
+        }
+
+        t.diagnostic(`double-overflow [${distribution}] ${count} codes: preview=${mPrev.calls.length}, fresh=${freshOutcome}, replace=${repOutcome}`);
+      }
+    }
+  });
+
+  await t.test("6-code same-cart retry under double overflow rejects cleanly within 30 calls and leaves prior hold intact", async () => {
+    const { ctx, ids } = await setup("1000");
+    const prior = await checkout(ctx, "seed 6-code hold", stack);
+    const priorRows = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+    const priorLineage = lineageEntries(ctx);
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 105);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+
+    const meter = measured(ctx, 30);
+    await assert.rejects(ask(meter.ctx, { codes: stack, hold: true }), isBudgetExceeded);
+    assert.ok(meter.calls.length <= 30);
+    assert.deepEqual(claimIds(ctx), []);
+    assert.deepEqual(lineageEntries(ctx), priorLineage);
+    for (const [id, data] of priorRows) {
+      assert.deepEqual(ctx.storage.holds.rows.get(id)?.data, data);
+    }
+    t.diagnostic(`double-overflow 6-code same-cart retry: ${meter.calls.length} calls (CHECKOUT_BUDGET_EXCEEDED)`);
+  });
+});
+
+test("budget exhaustion at claim acquisition and each pre-mutation admission point rejects with CHECKOUT_BUDGET_EXCEEDED and zero mutations", async t => {
+  await t.test("claim acquisition exhaustion releases already-acquired claims and preserves prior holds", async () => {
+    const { ctx, ids } = await setup("1000");
+    const big = await route(ctx, "tools/save", owner({
+      code: "BIG", limit: "1", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
+      discount: "percent", percent: "50", appliesTo: "products", ids: ["daypack"],
+    }));
+    const small = await route(ctx, "tools/save", owner({
+      code: "SMALL", limit: "1000", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
+      discount: "percent", percent: "10", appliesTo: "products", ids: ["daypack"],
+    }));
+    assert.equal(big.saved && small.saved, true);
+    // Use up BIG via a paid use so pass 1 refuses BIG in Phase 2 (after all 5 Phase 1 + Phase 2 counts) and revives SMALL on pass 2.
+    await ctx.storage.uses.put("big-paid-use", {
+      coupon: big.coupon.id, order: "big-order", test: false, at: "2026-01-01T00:00:00.000Z",
+    });
+    // Seed 21 expired own holds so ownCache.hasMore triggers during pass 1, leaving insufficient
+    // budget for pass 2 claim acquisition on SMALL while keeping all 5 pass-1 claim releases reserved.
+    const probe = await ask(ctx, { cart: "original-cart", codes: ["TRAIL"], hold: true });
+    assert.ok(probe.answer?.ref);
+    const ownCartHash = [...ctx.storage.holds.rows.values()].find(row => row.data.ref === probe.answer.ref).data.cart;
+    await route(ctx, "checkout/release", storeCode({ cart: "original-cart" }));
+    for (let i = 0; i < 21; i++) {
+      await ctx.storage.holds.put(`exp-own-${i}`, {
+        coupon: ids.get("TRAIL"), cart: ownCartHash, ref: `h_exp_${i}`, until: "2000-01-01T00:00:00.000Z",
       });
     }
-    const mixed = [...money.slice(0, 4), "WELCOME", shipping];
-    const fresh = await checkout(ctx, "mixed unlimited+limited fresh", mixed);
-    t.diagnostic(`mixed unlimited+limited fresh: ${fresh.calls} storage calls`);
-    const replaced = await checkout(ctx, "mixed unlimited+limited replace", [...money.slice(0, 5), shipping]);
-    t.diagnostic(`mixed unlimited+limited replace: ${replaced.calls} storage calls`);
-    void ids;
+    await seedBulkHolds(ctx, [ids.get("CAMP"), ids.get("LAKE")], 105);
+    await seedBulkUses(ctx, [ids.get("CAMP")], 105);
+
+    const meter = measured(ctx, 30);
+    await assert.rejects(
+      ask(meter.ctx, { codes: ["BIG", "SMALL", "CAMP", "LAKE", "PINE", "FREIGHT"], hold: true }),
+      isBudgetExceeded,
+    );
+    assert.ok(meter.calls.length <= 30, `claim exhaustion used ${meter.calls.length} calls`);
+    // Verify pass-2 claim loop was reached (5 claims acquired in pass 1, 5 released in finally, 0 for SMALL).
+    const casCount = meter.calls.filter(c => c === "holds.compareAndSet").length;
+    const delCount = meter.calls.filter(c => c === "holds.compareAndDelete").length;
+    assert.equal(casCount, 5, `expected 5 pass-1 claims before pass-2 claim exhaustion, saw ${casCount}`);
+    assert.equal(delCount, 5, `expected all 5 claims released in finally, saw ${delCount}`);
+    assert.deepEqual(claimIds(ctx), [], "all acquired claims must be released");
+    assert.equal(markerEntries(ctx).length, 0, "no markers written");
+    t.diagnostic(`pass-2 claim acquisition exhaustion: ${meter.calls.length} storage calls (CHECKOUT_BUDGET_EXCEEDED)`);
+  });
+
+  await t.test("pre-fence admission guard aborts before writing any fence marker when lineage is already clean", async () => {
+    const { ctx, ids } = await setup("1000");
+    const fiveCodes = [...money.slice(0, 4), shipping];
+    const fiveReplacement = [...money.slice(0, 3), "RIDGE", shipping];
+    // Pre-seed live lineage for RIDGE on original-cart by holding RIDGE first, then replacing with fiveCodes.
+    const seed = await ask(ctx, { codes: ["RIDGE"], hold: true });
+    assert.ok(seed.answer?.ref);
+    const prior = await ask(ctx, { codes: fiveCodes, hold: true });
+    assert.ok(prior.answer?.ref);
+    const priorRows = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+    const priorMarkers = markerEntries(ctx).length;
+    const priorLineage = lineageEntries(ctx);
+
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 105);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+
+    // Now all 5 incoming codes already have live lineage, so ensureLineage is clean, and hold() hits the pre-fence guard.
+    const meter = measured(ctx, 30);
+    await assert.rejects(ask(meter.ctx, { codes: fiveReplacement, hold: true }), isBudgetExceeded);
+    assert.ok(meter.calls.length <= 30, `pre-fence guard used ${meter.calls.length} calls`);
+    assert.equal(meter.calls.includes("holds.deleteMany"), false);
+    assert.equal(meter.calls.includes("holds.putMany"), false);
+    assert.equal(markerEntries(ctx).length, priorMarkers, "no fence marker may be written when replacement cannot fit");
+    assert.deepEqual(lineageEntries(ctx), priorLineage);
+    assert.deepEqual(claimIds(ctx), []);
+    for (const [id, data] of priorRows) {
+      assert.deepEqual(ctx.storage.holds.rows.get(id)?.data, data);
+    }
+    t.diagnostic(`pre-fence guard (clean lineage, 5-code replace): ${meter.calls.length} storage calls (CHECKOUT_BUDGET_EXCEEDED)`);
+  });
+
+  await t.test("genuine CAS collision still returns CONTENTION (not CHECKOUT_BUDGET_EXCEEDED) and preserves successor claims", async () => {
+    const { ctx, ids } = await setup("1000");
+    // Seed an active foreign claim on TRAIL.
+    const trailClaimId = `claim:${ids.get("TRAIL")}`;
+    const foreignUntil = new Date(Date.now() + 60_000).toISOString();
+    await ctx.storage.holds.put(trailClaimId, { coupon: "", cart: "", ref: "", until: foreignUntil });
+
+    const meter = measured(ctx, 30);
+    await assert.rejects(ask(meter.ctx, { codes: stack, hold: true }), isContention);
+    assert.ok(meter.calls.length <= 30);
+    // Foreign claim must still be intact; any other claims acquired by this request must be released.
+    assert.deepEqual(claimIds(ctx), [trailClaimId]);
+    assert.equal(ctx.storage.holds.rows.get(trailClaimId)?.data.until, foreignUntil);
+
+    // Also verify revision-checked release during budget exhaustion never deletes a successor claim.
+    await ctx.storage.holds.delete(trailClaimId);
+    await seedBulkHolds(ctx, [ids.get("TRAIL")], 105);
+    await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+    const origDelete = ctx.storage.holds.compareAndDelete;
+    const successorUntil = "2099-01-01T00:00:00.000Z";
+    ctx.storage.holds.compareAndDelete = async (id, revision) => {
+      if (id === trailClaimId) {
+        // Simulate a successor replacing the claim right before our finally release runs.
+        await ctx.storage.holds.put(id, { coupon: "", cart: "", ref: "", until: successorUntil });
+      }
+      return origDelete.call(ctx.storage.holds, id, revision);
+    };
+    const m2 = measured(ctx, 30);
+    await assert.rejects(ask(m2.ctx, { codes: stack, hold: true }), isBudgetExceeded);
+    ctx.storage.holds.compareAndDelete = origDelete;
+    assert.ok(m2.calls.length <= 30);
+    assert.equal(ctx.storage.holds.rows.get(trailClaimId)?.data.until, successorUntil, "revision-checked release must protect successor claim");
+    assert.deepEqual(claimIds(ctx), [trailClaimId], "all other claims released");
   });
 });
 
@@ -252,10 +675,7 @@ test("an extra stored hold on this cart still uses the exact counts", async () =
 test("holds.hasMore fallback still completes every hold read before any uses read so a mid-fallback settlement never undercounts", async () => {
   const { ctx, ids } = await setup("105");
   const trailId = ids.get("TRAIL");
-  const until = new Date(Date.now() + 60 * 60_000).toISOString();
-  for (let i = 0; i < 105; i++) {
-    await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-  }
+  await seedBulkHolds(ctx, [trailId], 105);
 
   // Intercept holds.count: right before the fallback counts holds, simulate the courier settling bulk-h-0
   // in inbox.ts order (write paid use FIRST, then delete the hold). Because Phase 2 uses reads must not start
@@ -285,103 +705,4 @@ test("holds.hasMore fallback still completes every hold read before any uses rea
   const lastHold = meter.calls.findLastIndex(call => call.startsWith("holds."));
   assert.ok(firstUse !== -1, "expected uses.* read in Phase 2");
   assert.ok(lastHold < firstUse, `expected all holds reads before uses reads, saw: ${meter.calls.join(", ")}`);
-});
-
-test("combined holds.hasMore + uses.hasMore stays strictly within the 30-call cap and releases all claims cleanly", async t => {
-  const claimIds = ctx => [...ctx.storage.holds.rows.keys()].filter(id => id.startsWith("claim:"));
-
-  await t.test("preview (hold: false) on 6 limited oncePerShopper codes succeeds within 30 calls", async () => {
-    const { ctx, ids } = await setup("1000");
-    const trailId = ids.get("TRAIL");
-    const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
-    const meter = measured(ctx, 30);
-    const res = await ask(meter.ctx, { codes: stack, hold: false });
-    assert.deepEqual(res.answer?.codes, stack);
-    assert.equal(res.answer.ship, "free");
-    assert.equal(res.answer.ref, undefined);
-    assert.ok(meter.calls.length <= 30, `preview used ${meter.calls.length} calls`);
-    assert.deepEqual(claimIds(ctx), []);
-    t.diagnostic(`combined hasMore preview (6 codes): ${meter.calls.length} storage calls`);
-  });
-
-  await t.test("fresh hold (hold: true) on 6 limited oncePerShopper codes returns CONTENTION within 30 calls with 0 claims and 0 new holds", async () => {
-    const { ctx, ids } = await setup("1000");
-    const trailId = ids.get("TRAIL");
-    const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
-    const meter = measured(ctx, 30);
-    await assert.rejects(
-      ask(meter.ctx, { codes: stack, hold: true }),
-      err => err?.code === "CONTENTION" && err?.status === 409,
-    );
-    assert.ok(meter.calls.length <= 30, `fresh hold used ${meter.calls.length} calls`);
-    assert.deepEqual(claimIds(ctx), []);
-    assert.equal(ctx.storage.holds.rows.size, 105, "no new holds should be written");
-    t.diagnostic(`combined hasMore fresh hold (6 codes): ${meter.calls.length} storage calls (CONTENTION)`);
-  });
-
-  await t.test("replacing an existing hold (hold: true) under combined holds.hasMore + uses.hasMore returns CONTENTION within 30 calls and preserves prior holds", async () => {
-    const { ctx, ids } = await setup("1000");
-    const prior = await checkout(ctx, "prior hold before combined overflow", stack);
-    const priorRows = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, { ...row.data }]);
-    assert.equal(priorRows.length, 6);
-
-    const trailId = ids.get("TRAIL");
-    const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
-
-    const meter = measured(ctx, 30);
-    await assert.rejects(
-      ask(meter.ctx, { codes: replacement, hold: true }),
-      err => err?.code === "CONTENTION" && err?.status === 409,
-    );
-    assert.ok(meter.calls.length <= 30, `replace hold used ${meter.calls.length} calls`);
-    assert.deepEqual(claimIds(ctx), []);
-    assert.equal(ctx.storage.holds.rows.size, 105 + 6, "no new holds written and none deleted");
-    for (const [id, data] of priorRows) {
-      assert.deepEqual(ctx.storage.holds.rows.get(id)?.data, data, `prior hold ${id} must remain intact`);
-    }
-    t.diagnostic(`combined hasMore replace hold (6 codes): ${meter.calls.length} storage calls (CONTENTION)`);
-  });
-
-  await t.test("hold() pre-mutation budget guard aborts before fencing/deleting when checkLimits succeeds but full replacement would exceed 30 calls", async () => {
-    const { ctx, ids } = await setup("1000");
-    const fiveCodes = [...money.slice(0, 4), shipping];
-    const fiveReplacement = [...money.slice(0, 3), "RIDGE", shipping];
-    const prior = await ask(ctx, { codes: fiveCodes, hold: true });
-    assert.ok(prior.answer?.ref);
-    const priorRows = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, { ...row.data }]);
-    assert.equal(priorRows.length, 5);
-
-    const trailId = ids.get("TRAIL");
-    const until = new Date(Date.now() + 60 * 60_000).toISOString();
-    for (let i = 0; i < 105; i++) {
-      await ctx.storage.holds.put(`bulk-h-${i}`, { coupon: trailId, cart: `bulk-c-${i}`, ref: `h_bulk_${i}`, until });
-      await ctx.storage.uses.put(`bulk-u-${i}`, { coupon: trailId, order: `bulk-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
-    }
-
-    const meter = measured(ctx, 30);
-    await assert.rejects(
-      ask(meter.ctx, { codes: fiveReplacement, hold: true }),
-      err => err?.code === "CONTENTION" && err?.status === 409,
-    );
-    assert.ok(meter.calls.length <= 30, `5-code replace used ${meter.calls.length} calls`);
-    assert.equal(meter.calls.includes("holds.deleteMany"), false, "must not delete prior holds when replacement cannot fit");
-    assert.equal(meter.calls.includes("holds.putMany"), false, "must not write partial holds");
-    assert.deepEqual(claimIds(ctx), []);
-    for (const [id, data] of priorRows) {
-      assert.deepEqual(ctx.storage.holds.rows.get(id)?.data, data, `prior hold ${id} must remain intact`);
-    }
-    t.diagnostic(`combined hasMore 5-code replace pre-mutation guard: ${meter.calls.length} storage calls (CONTENTION)`);
-  });
 });
