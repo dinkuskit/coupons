@@ -146,7 +146,7 @@ test("a hold keeps a use for one cart; the same codes again keep its ref, and re
   const ctx = store();
   const coupon = await save(ctx, { code: "ONE", limit: "1" });
   const first = await ask(ctx, { codes: ["ONE"], hold: true });
-  assert.match(first.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${coupon.id}$`));
+  assert.match(first.answer.ref, /^h1\.[0-9a-f]{64}\.1\.[0-9a-f]{16}$/);
   assert.equal((await ask(ctx, { codes: ["ONE"], hold: true })).answer.ref, first.answer.ref);
   // Another cart finds the last use held.
   const other = await ask(ctx, { codes: ["ONE"], cart: "cart-2" });
@@ -222,8 +222,14 @@ test("10 wrong codes on one cart, or 50 from one connection, then an hour's wait
   assert.equal(fresh.codes[0].reason, "try_later");
   assert.equal((await ask(ctx, { codes: ["REAL"], cart: "cart-9", connection: "198.51.100.1" })).codes[0].ok, true);
   // After the hour the timer clears them.
-  for (const row of ctx.storage.guesses.rows.values()) row.data.until = new Date(Date.now() - 1).toISOString();
-  await plugin.hooks.cron({ name: "sweep" }, ctx);
+  const past = new Date(Date.now() - 1).toISOString();
+  for (const row of ctx.storage.guesses.rows.values()) {
+    row.data.until = past;
+    if ("guessUntil" in row.data) row.data.guessUntil = past;
+  }
+  for (let tick = 0; tick < 5 && ctx.storage.guesses.rows.size > 0; tick++) {
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+  }
   assert.equal(ctx.storage.guesses.rows.size, 0);
   assert.equal((await ask(ctx, { codes: ["REAL"] })).codes[0].ok, true);
 });
@@ -271,7 +277,7 @@ test("a product code wholly displaced by a better one stays non-blocking (ok: tr
   assert.equal(held.codes.reduce((sum, code) => sum + BigInt(code.off), 0n), 960n);
   assert.notEqual(held.answer, null);
   assert.deepEqual(held.answer.codes, ["MUG40"]);
-  assert.match(held.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
+  assert.match(held.answer.ref, /^h1\.[0-9a-f]{64}\.1\.[0-9a-f]{16}$/);
   assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
   assert.equal((await counts(ctx, mug40.id)).held, 1);
   assert.equal((await counts(ctx, mug10.id)).held, 0);
@@ -302,7 +308,7 @@ test("a product code wholly displaced by a better one stays non-blocking (ok: tr
   const mug10After = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-6", hold: true });
   assert.deepEqual(mug10After.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
   assert.deepEqual(mug10After.answer.codes, ["MUG10"]);
-  assert.match(mug10After.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug10.id}$`));
+  assert.match(mug10After.answer.ref, /^h1\.[0-9a-f]{64}\.1\.[0-9a-f]{16}$/);
 });
 
 test("adding a better product code releases a cart's prior hold on the displaced code regardless of entry order", async () => {
@@ -318,7 +324,7 @@ test("adding a better product code releases a cart's prior hold on the displaced
     { code: "MUG40", ok: true, off: "960", freeShipping: false },
   ]);
   assert.deepEqual(upgraded.answer.codes, ["MUG40"]);
-  assert.match(upgraded.answer.ref, new RegExp(`^h_[0-9a-f]{20}\\.${mug40.id}$`));
+  assert.match(upgraded.answer.ref, /^h1\.[0-9a-f]{64}\.2\.[0-9a-f]{16}$/);
   assert.deepEqual([...ctx.storage.holds.rows.values()].map(row => row.data.coupon), [mug40.id]);
   const otherShopper = await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-2", hold: true });
   assert.deepEqual(otherShopper.codes, [{ code: "MUG10", ok: true, off: "240", freeShipping: false }]);
@@ -493,11 +499,19 @@ test("oncePerShopper email probing is throttled per cart and connection without 
   assert.doesNotMatch(serializedGuesses, /example\.test|203\.0\.113\.77/);
 
   // Expired probe rows sweep cleanly across bounded cron ticks and restore normal checking.
-  for (const row of ctx.storage.guesses.rows.values()) row.data.until = new Date(Date.now() - 1).toISOString();
-  for (let tick = 0; tick < 8 && ctx.storage.guesses.rows.size > 0; tick++) {
+  const past = new Date(Date.now() - 1).toISOString();
+  for (const row of ctx.storage.guesses.rows.values()) {
+    if (row.data.kind === "receipt" || row.data.kind === "snap") continue;
+    row.data.until = past;
+    if ("guessUntil" in row.data) row.data.guessUntil = past;
+    if ("holdDeadline" in row.data && row.data.holdDeadline) row.data.holdDeadline = past;
+    if ("lineage" in row.data && row.data.lineage) row.data.lineage = {};
+  }
+  const isProtected = k => k.startsWith("receipt:") || k.startsWith("snap:");
+  for (let tick = 0; tick < 12 && [...ctx.storage.guesses.rows.keys()].some(k => !isProtected(k)); tick++) {
     await plugin.hooks.cron({ name: "sweep" }, ctx);
   }
-  assert.equal(ctx.storage.guesses.rows.size, 0);
+  assert.equal([...ctx.storage.guesses.rows.keys()].some(k => !isProtected(k)), false);
   assert.equal((await ask(ctx, { cart: "probe-cart", connection: "203.0.113.77", codes: ["REAL"] })).codes[0].ok, true);
 });
 

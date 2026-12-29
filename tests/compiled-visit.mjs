@@ -5,6 +5,7 @@
 // Usage: node tests/compiled-visit.mjs <state-file> <bundle-path>   (request JSON on stdin)
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { assertPlainPrototypes } from "./store.mjs";
 
 const CAP = 30;
 
@@ -53,14 +54,23 @@ function collection(name) {
       for (const id of ids) if (id in rows) out.set(id, structuredClone(rows[id].data));
       return out;
     },
-    async put(id, data) { rows[id] = { data: structuredClone(data), revision: String(++state.clock) }; },
+    async put(id, data) {
+      assertPlainPrototypes(data);
+      rows[id] = { data: structuredClone(data), revision: String(++state.clock) };
+    },
     async putMany(items) {
+      for (const item of items) assertPlainPrototypes(item.data);
       for (const item of items) rows[item.id] = { data: structuredClone(item.data), revision: String(++state.clock) };
     },
     async delete(id) { const hit = id in rows; delete rows[id]; return hit; },
     async deleteMany(ids) { let gone = 0; for (const id of ids) if (id in rows) { delete rows[id]; gone++; } return gone; },
-    async count(where) { return Object.values(rows).filter(row => matches(row.data, where)).length; },
-    async query({ where, orderBy, limit = 50, cursor } = {}) {
+    async count(where) {
+      assertPlainPrototypes(where);
+      return Object.values(rows).filter(row => matches(row.data, where)).length;
+    },
+    async query(options = {}) {
+      assertPlainPrototypes(options);
+      const { where, orderBy, limit = 50, cursor } = options;
       let all = Object.entries(rows).filter(([, row]) => matches(row.data, where));
       const [[field, direction] = []] = Object.entries(orderBy ?? {});
       if (field) all.sort(([, a], [, b]) => String(a.data[field]).localeCompare(String(b.data[field])) * (direction === "desc" ? -1 : 1));
@@ -71,6 +81,7 @@ function collection(name) {
     },
     async getVersioned(id) { const row = rows[id]; return row ? { value: structuredClone(row.data), revision: row.revision } : null; },
     async compareAndSet(id, expected, data) {
+      assertPlainPrototypes(data);
       if ((rows[id]?.revision ?? null) !== expected) return { applied: false };
       rows[id] = { data: structuredClone(data), revision: String(++state.clock) };
       return { applied: true, revision: String(state.clock) };
@@ -90,10 +101,14 @@ function collection(name) {
 
 const kvRaw = {
   async get(key) { return structuredClone(state.kv[key]?.value ?? null); },
-  async set(key, value) { state.kv[key] = { value: structuredClone(value), revision: String(++state.clock) }; },
+  async set(key, value) {
+    assertPlainPrototypes(value);
+    state.kv[key] = { value: structuredClone(value), revision: String(++state.clock) };
+  },
   async delete(key) { const hit = key in state.kv; delete state.kv[key]; return hit; },
   async getVersioned(key) { const row = state.kv[key]; return row ? { value: structuredClone(row.value), revision: row.revision } : null; },
   async compareAndSet(key, expected, value) {
+    assertPlainPrototypes(value);
     if ((state.kv[key]?.revision ?? null) !== expected) return { applied: false };
     state.kv[key] = { value: structuredClone(value), revision: String(++state.clock) };
     return { applied: true };
@@ -147,6 +162,14 @@ try {
     result = await route("tools/get")(owner({ id: request.id }), ctx);
   } else if (request.op === "checkout") {
     result = await route("checkout/answer")(storeCode(request.input), ctx);
+  } else if (request.op === "pin") {
+    result = await route("holds/pin")(storeCode(request.input), ctx);
+  } else if (request.op === "releaseHold") {
+    result = await route("holds/release")(storeCode(request.input), ctx);
+  } else if (request.op === "releaseCheckout") {
+    result = await route("checkout/release")(storeCode(request.input), ctx);
+  } else if (request.op === "sweep") {
+    result = await plugin.hooks.cron({ name: "sweep" }, ctx);
   } else {
     throw new Error(`unknown visit op ${request.op}`);
   }

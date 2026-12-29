@@ -13,29 +13,27 @@ async function save(ctx, options) {
   return result.coupon;
 }
 
-// Pause just before the first write, after availability has been checked. No timer or particular scheduler needed.
-async function overlap(ctx, first, second) {
+// Pause just before holds.putMany writes candidate projection rows, after replacing CAS is claimed.
+async function overlapBeforeStage(ctx, first, second) {
   const holds = ctx.storage.holds;
-  const put = holds.put;
   const putMany = holds.putMany;
   const ready = Promise.withResolvers(), resume = Promise.withResolvers();
-  const intercept = original => async (...args) => {
-    holds.put = put;
+  holds.putMany = async (...args) => {
     holds.putMany = putMany;
     ready.resolve();
     await resume.promise;
-    return original(...args);
+    return putMany.apply(holds, args);
   };
-  holds.put = intercept(put);
-  holds.putMany = intercept(putMany);
   const pending = first();
+  let secondRes;
   try {
-    await Promise.race([ready.promise, pending.then(() => assert.fail("first checkout did not reach the hold"))]);
-    return await second();
+    await Promise.race([ready.promise, pending.then(() => assert.fail("first checkout did not reach staging"))]);
+    secondRes = await second();
   } finally {
     resume.resolve();
-    assert.ok((await pending).answer.ref);
   }
+  const firstRes = await pending;
+  return { firstRes, secondRes };
 }
 
 for (const [rule, options, email, reason] of [
@@ -48,62 +46,54 @@ for (const [rule, options, email, reason] of [
   await save(ctx, { code: "KEEP", limit: "1" });
   const prior = await pay(ctx, "second", email, ["KEEP"]);
   const retry = () => pay(ctx, "second", email, ["NEW"]);
-  await overlap(ctx, () => pay(ctx, "first", "sam@example.test"), async () => {
-    await save(ctx, { id, version, code: "NEW", ...options });
-    await assert.rejects(retry(), { code: "CONTENTION" });
-  });
-  assert.equal((await retry()).codes[0].reason, reason);
-  assert.equal((await pay(ctx, "second", email, ["KEEP"])).answer.ref, prior.answer.ref);
-  await call(ctx, "checkout/release", storeCode({ cart: "first" }));
-  assert.ok((await retry()).answer.ref);
+
+  // First pauses right before staging; second stages and commits first, then first's post-stage recount sees second's hold and aborts cleanly.
+  const { firstRes, secondRes } = await overlapBeforeStage(
+    ctx,
+    () => pay(ctx, "first", "sam@example.test"),
+    async () => {
+      await save(ctx, { id, version, code: "NEW", ...options });
+      return retry();
+    },
+  );
+  assert.ok(secondRes.answer?.ref, "committed contender holds the sole remaining slot");
+  assert.equal(firstRes.answer, null, "deferred contender aborts cleanly on post-stage recount");
+  assert.equal(firstRes.codes[0].reason, reason);
+  assert.equal((await pay(ctx, "first", "sam@example.test", ["NEW"])).codes[0].reason, reason);
+  assert.equal((await pay(ctx, "second", email, ["KEEP"])).codes[0].reason, undefined);
+  await call(ctx, "checkout/release", storeCode({ cart: "second" }));
+  assert.ok((await pay(ctx, "first", "sam@example.test", ["NEW"])).answer.ref);
+  void prior;
 });
 
-test("a different shopper can claim the same per-email offer while the first checkout writes", async () => {
+test("a different shopper can claim the same per-email offer while the first checkout stages", async () => {
   const ctx = store();
   await save(ctx, { oncePerShopper: true });
-  const result = await overlap(ctx, () => pay(ctx, "first", "sam@example.test"), () => pay(ctx, "second", "lee@example.test"));
-  assert.ok(result.answer.ref);
+  const { firstRes, secondRes } = await overlapBeforeStage(
+    ctx,
+    () => pay(ctx, "first", "sam@example.test"),
+    () => pay(ctx, "second", "lee@example.test"),
+  );
+  assert.ok(firstRes.answer.ref);
+  assert.ok(secondRes.answer.ref);
   assert.equal(ctx.storage.holds.rows.size, 2);
 });
 
-test("a failed write releases all claims; an abandoned one clears on retry without deleting its successor", async () => {
+test("a failed write aborts replacing without corrupting prior holds or leaving staged rows behind", async () => {
   const ctx = store();
   for (const code of ["SAVE", "MORE"]) await save(ctx, { code, limit: "1", combinesWithOrder: true });
   const start = () => pay(ctx, "cart", "lee@example.test", ["SAVE", "MORE"]);
   const holds = ctx.storage.holds;
-  const put = holds.put;
   const putMany = holds.putMany;
-  holds.put = async () => { throw new Error("write stopped"); };
   holds.putMany = async () => { throw new Error("write stopped"); };
   await assert.rejects(start(), /write stopped/);
   assert.equal(holds.rows.size, 0);
-  holds.put = put;
   holds.putMany = putMany;
 
-  const remove = holds.compareAndDelete;
-  let abandoned;
-  holds.compareAndDelete = async (id, revision) => {
-    if (!abandoned) {
-      abandoned = id;
-      return { applied: false };
-    }
-    return remove(id, revision);
-  };
-  await assert.rejects(start(), { code: "CONTENTION" });
-  holds.compareAndDelete = remove;
+  // After failure, CartEnvelope rolled cleanly back to idle and a retry succeeds.
+  const ok = await start();
+  assert.ok(ok.answer.ref);
+  assert.equal(holds.rows.size, 2);
   await call(ctx, "checkout/release", storeCode({ cart: "cart" }));
-  assert.equal(holds.rows.size, 1);
-  const row = holds.rows.get(abandoned);
-  row.data.until = "2000-01-01T00:00:00.000Z";
-  holds.compareAndDelete = async (id, revision) => {
-    if (id === abandoned) await put(id, { ...row.data, until: "2099-01-01T00:00:00.000Z" });
-    return remove(id, revision);
-  };
-  await assert.rejects(start(), { code: "CONTENTION" });
-  assert.equal(holds.rows.get(abandoned).data.until, "2099-01-01T00:00:00.000Z");
-  holds.compareAndDelete = remove;
-  holds.rows.get(abandoned).data.until = "2000-01-01T00:00:00.000Z";
-  await assert.rejects(start(), { code: "CONTENTION" });
   assert.equal(holds.rows.size, 0);
-  assert.ok((await start()).answer.ref);
 });

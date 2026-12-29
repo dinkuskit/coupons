@@ -3,43 +3,178 @@ import type { PluginContext } from "emdash/plugin";
 import { DEFAULT_ZONE, validZone } from "./dates.js";
 import { isCoupon, keyOf, type Coupon, type Terms } from "./terms.js";
 
-/** Sentinel `until` value for pinned holds so limit checks, counts, and sweeps keep them until explicit release or settlement. */
+/** Sentinel `until` value for pinned holds, receipts, and quarantine records so TTL sweeps retain them. */
 export const PINNED_UNTIL = "9999-12-31T23:59:59.999Z";
-/** Pin metadata attached to a hold backing an unresolved checkout liability (D10). */
-export interface HoldPin {
+/** Positive inter-worker clock-skew margin (ms) enforced before committing a pin (D9). */
+export const CLOCK_SKEW_MARGIN_MS = 5_000;
+/** Lease duration (ms) for transitional CartEnvelope states (`replacing`, `pinning`, `releasing`, `settling`, `aborting`). */
+export const TRANSITIONAL_LEASE_MS = 30_000;
+
+/** Snapshot of one held coupon captured on CartEnvelope so settlement never loses renamed/deleted coupons. */
+export interface CouponSnapshot {
+  id: string;
+  code: string;
+  version: number;
+  limit?: number;
+  oncePerShopper: boolean;
+}
+
+export interface EnvelopeOwner {
+  orderId: string;
+  attemptId?: string;
+  operationKey?: string;
+}
+
+export type EnvelopePhase =
+  | "idle"
+  | "replacing"
+  | "open"
+  | "pinning"
+  | "pinned"
+  | "releasing"
+  | "settling"
+  | "aborting";
+
+/** Authoritative revisioned checkout lifecycle, ownership, and lineage document stored in `guesses['cart:' + cartHash]`. */
+export interface CartEnvelope {
+  kind: "cart";
+  cart: string;
+  generation: number;
+  lastGen?: number;
+  /** True only after pre-upgrade legacy `h_` holds and `lineage:` state have been checked/imported for this cart. */
+  legacyImported?: boolean;
+  phase: EnvelopePhase;
+  nonce: string | null;
+  currentRef: string | null;
+  pendingRef: string | null;
+  emailHash: string | null;
+  pendingEmailHash?: string | null;
+  holdDeadline: string | null;
+  pendingHoldDeadline?: string | null;
+  leaseUntil: string | null;
+  couponSnapshot: CouponSnapshot[];
+  pendingSnapshot?: CouponSnapshot[];
+  /** Fixed 60-minute coupon lineage deadlines (Unix seconds) for this cart, mutated only on commit. */
+  lineage: Record<string, number>;
+  owner: EnvelopeOwner | null;
+  abortTarget?: "open" | "idle";
+  /** Obsolete hold row IDs awaiting physical deletion after commit or idle transition. */
+  pendingCleanup?: string[];
+  /** Embedded per-cart wrong-code / email-probe throttling counters. */
+  wrong: number;
+  blocked: boolean;
+  guessUntil?: string;
+  emailProbes?: number;
+  emails?: string[];
+  /** Indexed TTL field for bounded sweep scanning. */
+  until: string;
+}
+
+/** Legacy pin metadata attached to pre-upgrade `h_` hold rows. */
+export interface LegacyHoldPin {
   orderId: string;
   attemptId: string;
   operationKey: string;
   pinnedAt: string;
   holdUntil: string;
-  /** Fixed 60-minute lineage deadline in Unix seconds for the first claim in this cart epoch. */
   deadlineAt?: number;
 }
-/** A use held for one cart's checkout until it is paid, or at most 60 minutes (coupons-hold-20261124). */
-export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string; pinned?: HoldPin }
-/** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
-export interface Use { coupon: string; order: string; email?: string; test: boolean; at: string }
-/** Hold lifecycle marker stored with `guesses` so the 5-minute sweep cleans finished markers while keeping pinned ones. */
-export interface HoldMarker {
+
+/** Legacy hold lifecycle marker stored in `guesses['marker:' + sha256(ref)]` for pre-upgrade `h_` holds. */
+export interface LegacyHoldMarker {
   state: "pinned" | "released" | "settled" | "replaced";
   orderId: string;
   attemptId?: string;
   operationKey?: string;
   at: string;
 }
-/** Wrong codes and email probes from one cart or connection, counted for an hour (coupons-guessing-20261124). */
-export interface Guess {
+
+/** Per-connection wrong-code and email-probe throttling document (and legacy lineage/marker rows). */
+export interface ConnectionGuess {
+  kind?: "connection";
   wrong: number;
-  until: string;
   blocked: boolean;
-  /** Distinct hashed emails that hit `used_by_you` within the current window. */
+  until: string;
   emailProbes?: number;
-  /** Bounded list of hashed emails already counted on this cart so same-email retries are not penalized. */
   emails?: string[];
-  /** Fixed 60-minute coupon lineage deadlines (Unix seconds) for a cart, swept once all epochs expire. */
   lineage?: Record<string, number>;
-  /** Hold pin/completion marker, swept after its TTL once no longer pinned. */
-  marker?: HoldMarker;
+  marker?: LegacyHoldMarker;
+}
+
+/** Immutable per-ref coupon snapshot persisted on hold commit so late payments survive expiry, sweep, replacement, or release. */
+export interface HoldSnapshotRecord {
+  kind: "snap";
+  ref: string;
+  cartHash: string;
+  generation: number;
+  emailHash: string | null;
+  couponSnapshot: CouponSnapshot[];
+  until: string;
+}
+
+/** Bounded per-coupon checkpoint persisted inside an in-flight ref-less receipt when reconciliation queries overflow. */
+export interface ReceiptReconcileState {
+  idx: number;
+  overLimit: string[];
+}
+
+/** Durable settlement completion (or in-flight ref-less snapshot) receipt stored in `guesses['receipt:' + hash]`. */
+export interface ReceiptRecord {
+  kind: "receipt";
+  completed: boolean;
+  reconciled?: boolean;
+  reconcile?: ReceiptReconcileState;
+  orderId: string;
+  ref: string | null;
+  emailHash?: string;
+  test: boolean;
+  couponIds: string[];
+  couponSnapshot?: CouponSnapshot[];
+  at: string;
+  until: string;
+}
+
+export type QuarantineReason =
+  | "owner_mismatch"
+  | "email_mismatch"
+  | "missing_hold"
+  | "unresolvable_refless"
+  | "receipt_conflict"
+  | "refless_over_limit";
+
+/** Durable quarantine/anomaly record stored in `guesses['quarantine:' + hash]`. */
+export interface QuarantineRecord {
+  kind: "quarantine";
+  orderId: string;
+  ref: string | null;
+  reason: QuarantineReason;
+  detail: string;
+  couponIds?: string[];
+  emailHash?: string;
+  test: boolean;
+  at: string;
+  until: string;
+}
+
+export type GuessDoc = CartEnvelope | ConnectionGuess | HoldSnapshotRecord | ReceiptRecord | QuarantineRecord;
+
+/** Generation-scoped capacity projection row in `holds['${ref}:${couponId}']` (D5), or legacy pre-upgrade `holds['${cart}:${couponId}']`. */
+export interface Hold {
+  coupon: string;
+  cart: string;
+  ref: string;
+  email?: string;
+  until: string;
+  pinned?: LegacyHoldPin;
+}
+
+/** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
+export interface Use {
+  coupon: string;
+  order: string;
+  email?: string;
+  test: boolean;
+  at: string;
 }
 
 interface Collection<T> {
@@ -56,7 +191,12 @@ interface Collection<T> {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number; cursor?: string }):
     Promise<{ items: { id: string; data: T }[]; cursor?: string; hasMore: boolean }>;
 }
-interface Collections { coupons: Collection<Coupon>; holds: Collection<Hold>; uses: Collection<Use>; guesses: Collection<Guess> }
+interface Collections {
+  coupons: Collection<Coupon>;
+  holds: Collection<Hold>;
+  uses: Collection<Use>;
+  guesses: Collection<GuessDoc>;
+}
 export const db = (ctx: PluginContext) => ctx.storage as unknown as Collections;
 
 /** Every call under one invocation counts against its bridge budget, and the call past it stops cleanly. */
@@ -124,8 +264,202 @@ export async function sha256(text: string): Promise<string> {
 /** An order email as a one-way hash, so one use per shopper is checked without keeping the address. */
 export const emailKey = (email: string) => sha256(`email:${email.trim().toLowerCase()}`);
 
-const newId = (prefix: string) => `${prefix}_${[...crypto.getRandomValues(new Uint8Array(10))].map(b => b.toString(16).padStart(2, "0")).join("")}`;
-export const newRef = () => newId("h");
+const hexBytes = (n: number) => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, "0")).join("");
+const newId = (prefix: string) => `${prefix}_${hexBytes(10)}`;
+export const newNonce = () => hexBytes(10);
+
+/** Opaque holdRef encoding `(cartHash, generation)` for zero-lookup addressing (D4). Locator only, never authorization. */
+export function makeHoldRef(cartHash: string, generation: number): string {
+  return `h1.${cartHash}.${generation}.${hexBytes(8)}`;
+}
+
+const HOLD_REF_RE = /^h1\.([0-9a-f]{64})\.([1-9]\d{0,11})\.([0-9a-f]{16})$/;
+
+export function parseHoldRef(ref: string): { cartHash: string; generation: number } | null {
+  const match = HOLD_REF_RE.exec(ref);
+  if (!match) return null;
+  const generation = Number(match[2]);
+  if (!Number.isSafeInteger(generation) || generation < 1) return null;
+  return { cartHash: match[1]!, generation };
+}
+
+export const cartEnvelopeKey = (cartHash: string) => `cart:${cartHash}`;
+export const holdSnapshotKey = (ref: string) => `snap:${ref}`;
+export const holdRowId = (ref: string, couponId: string) => `${ref}:${couponId}`;
+export const legacyLineageKey = (cartHash: string) => `lineage:${cartHash}`;
+export const legacyMarkerKey = async (holdRef: string) => `marker:${await sha256(holdRef)}`;
+
+/** Parses pre-upgrade `h_<id>.<couponId>[.<couponId>...]` hold references, returning unique coupon IDs or null. */
+export function parseLegacyHoldRef(ref: string): string[] | null {
+  if (!ref.startsWith("h_")) return null;
+  const parts = ref.split(".");
+  if (parts.length < 2 || !parts[0]) return null;
+  const coupons = parts.slice(1);
+  if (!coupons.every(id => id.length > 0 && id.length <= 64)) return null;
+  return [...new Set(coupons)];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const VALID_PHASES = new Set<EnvelopePhase>(["idle", "replacing", "open", "pinning", "pinned", "releasing", "settling", "aborting"]);
+
+export function isCartEnvelope(value: unknown): value is CartEnvelope {
+  if (!isRecord(value) || value.kind !== "cart") return false;
+  if (typeof value.cart !== "string" || typeof value.generation !== "number" || !Number.isSafeInteger(value.generation) || value.generation < 0) return false;
+  if (typeof value.phase !== "string" || !VALID_PHASES.has(value.phase as EnvelopePhase)) return false;
+  if (!Array.isArray(value.couponSnapshot) || !isRecord(value.lineage)) return false;
+  return typeof value.wrong === "number" && typeof value.blocked === "boolean" && typeof value.until === "string";
+}
+
+export function isHoldSnapshotRecord(value: unknown): value is HoldSnapshotRecord {
+  return isRecord(value) && value.kind === "snap" &&
+    typeof value.ref === "string" &&
+    typeof value.cartHash === "string" &&
+    typeof value.generation === "number" &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation >= 1 &&
+    (value.emailHash === null || typeof value.emailHash === "string") &&
+    Array.isArray(value.couponSnapshot);
+}
+
+export function legacyMarkerOf(doc: unknown): LegacyHoldMarker | null {
+  if (!doc || !isRecord(doc) || !isRecord(doc.marker)) return null;
+  const m = doc.marker;
+  if ((m.state === "pinned" || m.state === "released" || m.state === "settled" || m.state === "replaced") && typeof m.orderId === "string") {
+    return m as unknown as LegacyHoldMarker;
+  }
+  return null;
+}
+
+export function isReceiptRecord(value: unknown): value is ReceiptRecord {
+  return isRecord(value) && value.kind === "receipt" && typeof value.completed === "boolean" &&
+    typeof value.orderId === "string" && typeof value.test === "boolean" && Array.isArray(value.couponIds);
+}
+
+export function isQuarantineRecord(value: unknown): value is QuarantineRecord {
+  return isRecord(value) && value.kind === "quarantine" && typeof value.orderId === "string" && typeof value.reason === "string";
+}
+
+const UNSAFE_LINEAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function pruneLineage(lineage: Record<string, number> | undefined, nowSec: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!lineage || !isRecord(lineage)) return out;
+  for (const [id, deadline] of Object.entries(lineage)) {
+    if (UNSAFE_LINEAGE_KEYS.has(id)) continue;
+    if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec) out[id] = deadline;
+  }
+  return out;
+}
+
+export function maxLineageUntilIso(lineage: Record<string, number>, nowMs: number): string | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  let maxSec = 0;
+  for (const deadline of Object.values(lineage)) {
+    if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec && deadline > maxSec) maxSec = deadline;
+  }
+  return maxSec > 0 ? new Date(maxSec * 1000).toISOString() : null;
+}
+
+export function computeEnvelopeUntil(env: Pick<CartEnvelope, "phase" | "holdDeadline" | "leaseUntil" | "lineage" | "guessUntil">, nowMs = Date.now()): string {
+  if (env.phase === "pinned") return PINNED_UNTIL;
+  if (env.phase === "replacing" || env.phase === "pinning" || env.phase === "releasing" || env.phase === "settling" || env.phase === "aborting") {
+    return env.leaseUntil ?? PINNED_UNTIL;
+  }
+  if (env.phase === "open") return env.holdDeadline ?? new Date(nowMs).toISOString();
+  const lineageIso = maxLineageUntilIso(env.lineage, nowMs);
+  const guessLive = env.guessUntil && Date.parse(env.guessUntil) > nowMs ? env.guessUntil : null;
+  if (lineageIso && guessLive) return Date.parse(lineageIso) >= Date.parse(guessLive) ? lineageIso : guessLive;
+  return lineageIso ?? guessLive ?? "1970-01-01T00:00:00.000Z";
+}
+
+export function emptyCartEnvelope(cartHash: string, nowMs = Date.now()): CartEnvelope {
+  return {
+    kind: "cart",
+    cart: cartHash,
+    generation: 0,
+    legacyImported: false,
+    phase: "idle",
+    nonce: null,
+    currentRef: null,
+    pendingRef: null,
+    emailHash: null,
+    holdDeadline: null,
+    leaseUntil: null,
+    couponSnapshot: [],
+    lineage: {},
+    owner: null,
+    wrong: 0,
+    blocked: false,
+    until: new Date(nowMs).toISOString(),
+  };
+}
+
+export function pendingCleanupOf(env: Pick<CartEnvelope, "pendingCleanup"> | null | undefined): string[] {
+  if (!env || !Array.isArray(env.pendingCleanup)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of env.pendingCleanup) {
+    if (typeof id === "string" && id.length > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function withoutPendingCleanup(env: CartEnvelope): CartEnvelope {
+  if (!Object.hasOwn(env, "pendingCleanup")) return env;
+  const next: CartEnvelope = { ...env };
+  delete next.pendingCleanup;
+  return next;
+}
+
+export function toIdleEnvelope(env: CartEnvelope, nowMs = Date.now(), pendingCleanup?: readonly string[]): CartEnvelope {
+  const nowSec = Math.floor(nowMs / 1000);
+  const lineage = pruneLineage(env.lineage, nowSec);
+  const guessLive = env.guessUntil && Date.parse(env.guessUntil) > nowMs ? env.guessUntil : undefined;
+  const pending = pendingCleanup ? pendingCleanupOf({ pendingCleanup: [...pendingCleanup] }) : [];
+  const next: CartEnvelope = {
+    kind: "cart",
+    cart: env.cart,
+    generation: env.generation,
+    ...(env.lastGen !== undefined ? { lastGen: env.lastGen } : {}),
+    legacyImported: Boolean(env.legacyImported),
+    phase: "idle",
+    nonce: null,
+    currentRef: null,
+    pendingRef: null,
+    emailHash: null,
+    holdDeadline: null,
+    leaseUntil: null,
+    couponSnapshot: [],
+    lineage,
+    owner: null,
+    ...(pending.length ? { pendingCleanup: pending } : {}),
+    wrong: guessLive ? env.wrong : 0,
+    blocked: guessLive ? env.blocked : false,
+    ...(guessLive ? { guessUntil: guessLive } : {}),
+    ...(guessLive && env.emailProbes !== undefined ? { emailProbes: env.emailProbes } : {}),
+    ...(guessLive && env.emails !== undefined ? { emails: env.emails } : {}),
+    until: "1970-01-01T00:00:00.000Z",
+  };
+  next.until = computeEnvelopeUntil(next, nowMs);
+  return next;
+}
+
+export function hasLiveIdleState(env: CartEnvelope, nowMs = Date.now()): boolean {
+  const nowSec = Math.floor(nowMs / 1000);
+  const hasLineage = Object.keys(pruneLineage(env.lineage, nowSec)).length > 0;
+  const hasGuess = Boolean(env.guessUntil && Date.parse(env.guessUntil) > nowMs);
+  return hasLineage || hasGuess;
+}
+
+export function envelopeRowIds(ref: string | null, snapshot?: CouponSnapshot[]): string[] {
+  if (!ref || !snapshot?.length) return [];
+  return [...new Set(snapshot.map(item => holdRowId(ref, item.id)))];
+}
 
 export async function readCoupon(ctx: PluginContext, id: string): Promise<Coupon | null> {
   const found = id.length <= 64 ? await db(ctx).coupons.get(id) : null;
@@ -231,44 +565,227 @@ export async function countsOf(ctx: PluginContext, id: string, now = new Date().
   return { used, held };
 }
 
-const SWEEP_ROWS_PER_ROUND = 6;
+const SWEEP_ROWS_PER_ROUND = 5;
 const SWEEP_CALL_BUDGET = 28;
+const SWEEP_CURSOR_KEYS = {
+  holds: "sweep:cursor:holds",
+  guesses: "sweep:cursor:guesses",
+} as const;
+
+async function sweepEnvelope(
+  ctx: PluginContext,
+  id: string,
+  revision: string,
+  env: CartEnvelope,
+  nowMs: number,
+): Promise<number> {
+  const { holds, guesses } = db(ctx);
+  // Never touch pinned or settling envelopes (D16).
+  if (env.phase === "pinned" || env.phase === "settling") return 0;
+
+  if (env.phase === "idle") {
+    const pending = pendingCleanupOf(env);
+    let gone = 0;
+    if (pending.length) gone += await holds.deleteMany(pending);
+    if (!hasLiveIdleState(env, nowMs)) {
+      return gone + ((await guesses.compareAndDelete(id, revision)).applied ? 1 : 0);
+    }
+    const next = toIdleEnvelope(env, nowMs);
+    if (pending.length || next.until !== env.until || Object.keys(next.lineage).length !== Object.keys(env.lineage).length) {
+      await guesses.compareAndSet(id, revision, next);
+    }
+    return gone;
+  }
+
+  if (env.phase === "open") {
+    if (!env.holdDeadline || Date.parse(env.holdDeadline) > nowMs) return 0;
+    const sweepNonce = newNonce();
+    const shortLease = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+    const claimed = await guesses.compareAndSet(id, revision, {
+      ...env,
+      phase: "aborting" as const,
+      nonce: sweepNonce,
+      leaseUntil: shortLease,
+      abortTarget: "idle" as const,
+      until: shortLease,
+    });
+    if (!claimed.applied) return 0;
+    const rowIds = [...new Set([...envelopeRowIds(env.currentRef, env.couponSnapshot), ...pendingCleanupOf(env)])];
+    let gone = 0;
+    if (rowIds.length) gone += await holds.deleteMany(rowIds);
+    if (!hasLiveIdleState(env, nowMs)) {
+      if ((await guesses.compareAndDelete(id, claimed.revision)).applied) gone++;
+    } else {
+      await guesses.compareAndSet(id, claimed.revision, toIdleEnvelope(env, nowMs));
+    }
+    return gone;
+  }
+
+  // Transitional phases require an expired lease before sweep intervenes.
+  if (!env.leaseUntil || Date.parse(env.leaseUntil) > nowMs) return 0;
+
+  if (env.phase === "pinning") {
+    // D10 + D16 alignment (Blocker #4): preserve pinning for matching-owner takeover until holdDeadline - M,
+    // then take a named aborting nonce, delete all ref rows, and transition to idle.
+    if (env.holdDeadline && nowMs < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) return 0;
+  }
+
+  const sweepNonce = newNonce();
+  const shortLease = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+  const canRestoreOpen =
+    env.phase === "replacing" || (env.phase === "aborting" && env.abortTarget === "open")
+      ? Boolean(env.currentRef && env.holdDeadline && Date.parse(env.holdDeadline) > nowMs)
+      : false;
+  const target: "open" | "idle" = canRestoreOpen ? "open" : "idle";
+
+  const claimed = await guesses.compareAndSet(id, revision, {
+    ...env,
+    phase: "aborting" as const,
+    nonce: sweepNonce,
+    leaseUntil: shortLease,
+    abortTarget: target,
+    until: shortLease,
+  });
+  if (!claimed.applied) return 0;
+
+  let gone = 0;
+  const keepRows = target === "open" ? new Set(envelopeRowIds(env.currentRef, env.couponSnapshot)) : new Set<string>();
+  const toDelete = [...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot), ...pendingCleanupOf(env)];
+  if (target === "idle") toDelete.push(...envelopeRowIds(env.currentRef, env.couponSnapshot));
+  const uniqueDelete = [...new Set(toDelete)].filter(rowId => !keepRows.has(rowId));
+  if (uniqueDelete.length) gone += await holds.deleteMany(uniqueDelete);
+
+  if (target === "open" && env.currentRef && env.holdDeadline) {
+    await guesses.compareAndSet(id, claimed.revision, withoutPendingCleanup({
+      ...env,
+      phase: "open" as const,
+      nonce: null,
+      pendingRef: null,
+      pendingEmailHash: null,
+      pendingHoldDeadline: null,
+      pendingSnapshot: undefined,
+      leaseUntil: null,
+      owner: null,
+      abortTarget: undefined,
+      until: env.holdDeadline,
+    }));
+  } else if (!hasLiveIdleState(env, nowMs)) {
+    if ((await guesses.compareAndDelete(id, claimed.revision)).applied) gone++;
+  } else {
+    await guesses.compareAndSet(id, claimed.revision, toIdleEnvelope(env, nowMs));
+  }
+  return gone;
+}
 
 /**
- * Deletes up to `rounds` bounded pages of rows whose time has passed from each table: ended holds and finished
- * guess counts. Defaults to one 6-row page per table (at most 26 storage calls total, capped at 28) so each
- * cron tick stays under EmDash's 30-call sandbox bridge cap and neither table starves the other.
+ * Scans expired `until <= nowIso` rows ascending across `holds` and `guesses` using CAS-protected persisted
+ * cursors with wraparound, bounded by `Gate(30)` (target <= 28 calls). Discriminates `guesses` prefixes so
+ * receipts, quarantines, pinned holds, and settling envelopes are never deleted or corrupted.
  */
 export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
-  const now = new Date().toISOString();
+  const gate: Gate = { used: 0, limit: SWEEP_CALL_BUDGET };
+  const inner = metered(ctx, gate);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   let gone = 0;
-  let calls = 0;
   const exhausted = new Set<"holds" | "guesses">();
-  for (let round = 0; round < rounds; round++) {
-    for (const name of ["holds", "guesses"] as const) {
-      if (exhausted.has(name)) continue;
-      if (calls + 1 > SWEEP_CALL_BUDGET) return gone;
-      const collection = db(ctx)[name];
-      calls++;
-      const page = await collection.query({ where: { until: { lte: now } }, limit: SWEEP_ROWS_PER_ROUND });
-      if (!page.items.length) {
-        exhausted.add(name);
-        continue;
+  const cursorState = new Map<"holds" | "guesses", { value: string | null; revision: string | null; needsRev?: boolean }>();
+
+  const loadCursor = async (name: "holds" | "guesses") => {
+    const cached = cursorState.get(name);
+    if (cached && !cached.needsRev) return cached;
+    const snap = await inner.kv.getVersioned<unknown>(SWEEP_CURSOR_KEYS[name]);
+    const entry = { value: typeof snap?.value === "string" ? snap.value : null, revision: snap?.revision ?? null, needsRev: false };
+    cursorState.set(name, entry);
+    return entry;
+  };
+
+  const saveCursor = async (name: "holds" | "guesses", nextValue: string | null) => {
+    const state = cursorState.get(name);
+    if (!state || state.value === nextValue) return;
+    if (gate.used + 1 > SWEEP_CALL_BUDGET) return;
+    const key = SWEEP_CURSOR_KEYS[name];
+    if (nextValue === null) {
+      if (state.revision !== null) {
+        const res = await inner.kv.compareAndDelete(key, state.revision);
+        if (res.applied) { state.value = null; state.revision = null; state.needsRev = false; }
+      } else {
+        state.value = null;
       }
-      for (const { id } of page.items) {
-        if (calls + 2 > SWEEP_CALL_BUDGET) return gone;
-        // A checkout can reuse or pin an expired row before the sweep finishes.
-        calls++;
-        const current = await collection.getVersioned(id);
-        if (!current || current.value.until > now) continue;
-        if ("pinned" in current.value && current.value.pinned) continue;
-        if ("marker" in current.value && current.value.marker?.state === "pinned") continue;
-        calls++;
-        if ((await collection.compareAndDelete(id, current.revision)).applied) gone++;
-      }
-      if (!page.hasMore) exhausted.add(name);
+      return;
     }
-    if (exhausted.size === 2) break;
+    const res = await inner.kv.compareAndSet(key, state.revision, nextValue) as { applied: boolean; revision?: string };
+    if (res.applied) {
+      state.value = nextValue;
+      state.revision = res.revision ?? null;
+      state.needsRev = res.revision === undefined;
+    }
+  };
+
+  try {
+    for (let round = 0; round < rounds; round++) {
+      for (const name of ["holds", "guesses"] as const) {
+        if (exhausted.has(name)) continue;
+        requireBudget(gate, 2);
+        const cur = await loadCursor(name);
+        const collection = db(inner)[name];
+        let page: { items: { id: string; data: Hold | GuessDoc }[]; cursor?: string; hasMore: boolean };
+        try {
+          page = await collection.query({
+            where: { until: { lte: now } },
+            orderBy: { until: "asc" },
+            limit: SWEEP_ROWS_PER_ROUND,
+            ...(cur.value ? { cursor: cur.value } : {}),
+          });
+        } catch (error) {
+          if (error instanceof OverBudget) throw error;
+          // Invalid or stale cursor wraps cleanly back to the start.
+          await saveCursor(name, null);
+          exhausted.add(name);
+          continue;
+        }
+        if (!page.items.length) {
+          if (cur.value !== null) {
+            await saveCursor(name, null);
+          } else {
+            exhausted.add(name);
+          }
+          continue;
+        }
+        for (const { id } of page.items) {
+          // Reserve room to complete row handling (<=5 for guesses envelope, <=2 for holds) plus 1 for cursor save.
+          requireBudget(gate, name === "guesses" ? 6 : 3);
+          const current = await collection.getVersioned(id);
+          if (!current) continue;
+          if (name === "holds") {
+            const hold = current.value as Hold;
+            if (hold.until > now || hold.until === PINNED_UNTIL || hold.pinned) continue;
+            if ((await db(inner).holds.compareAndDelete(id, current.revision)).applied) gone++;
+            continue;
+          }
+          // Discriminate guesses prefixes (D4, D16, immutable per-ref snapshots, and legacy pinned markers).
+          if (id.startsWith("receipt:") || id.startsWith("quarantine:") || id.startsWith("snap:")) continue;
+          if (legacyMarkerOf(current.value)?.state === "pinned") continue;
+          if (id.startsWith("cart:") && isCartEnvelope(current.value)) {
+            if (current.value.until > now) continue;
+            gone += await sweepEnvelope(inner, id, current.revision, current.value, nowMs);
+            continue;
+          }
+          if (current.value.until > now) continue;
+          // Plain guess rows (e.g. `connection:` or legacy test fixtures) with expired `until`.
+          if ((await db(inner).guesses.compareAndDelete(id, current.revision)).applied) gone++;
+        }
+        if (page.hasMore && page.cursor) {
+          await saveCursor(name, page.cursor);
+        } else {
+          if (cur.value !== null) await saveCursor(name, null);
+          exhausted.add(name);
+        }
+      }
+      if (exhausted.size === 2) break;
+    }
+  } catch (error) {
+    if (!(error instanceof OverBudget)) throw error;
   }
   return gone;
 }
