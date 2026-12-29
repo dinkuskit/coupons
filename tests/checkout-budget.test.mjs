@@ -251,3 +251,148 @@ test("holds.hasMore fallback completes every hold read before any uses read so m
   assert.ok(firstUse !== -1);
   assert.ok(lastHold < firstUse);
 });
+
+// ============================================================================
+// Regression: Reserve complete legacy fence sequence before writing first marker
+// ============================================================================
+test("legacy fence preflight regression: 6-code legacy replacement reserves full fence sequence and leaves 0 orphan replaced: markers on OverBudget", async () => {
+  const { ctx, ids } = await setup("1000");
+  const cart = "legacy-6-overbudget-cart";
+  const cartHash = createHash("sha256").update(`cart:${cart}`).digest("hex");
+  const until = new Date(Date.now() + 45 * 60_000).toISOString();
+
+  // Seed 6 distinct pre-upgrade legacy h_ refs for this cart (so legacyOldRefs.length === 6).
+  const legacyRefs = [];
+  for (let i = 0; i < stack.length; i++) {
+    const couponId = ids.get(stack[i]);
+    const ref = `h_${(i + 1).toString(16).padStart(20, "0")}.${couponId}`;
+    legacyRefs.push(ref);
+    await ctx.storage.holds.put(`${cartHash}:${couponId}`, { coupon: couponId, cart: cartHash, ref, until });
+  }
+
+  // Trigger double overflow (>100 bulk holds + >100 bulk uses) so checkLimits consumes ~22 calls,
+  // leaving insufficient room for 6 legacy fence writes + 1 marker read + 3 finalization calls.
+  await seedBulkHolds(ctx, [ids.get("TRAIL")], 105);
+  await seedBulkUses(ctx, [ids.get("TRAIL")], 105);
+
+  const m = measured(ctx, 30);
+  await assert.rejects(ask(m.ctx, { cart, codes: stack, hold: true }), isBudgetExceeded);
+  assert.ok(m.calls.length <= 30, `6-code legacy OverBudget abort used ${m.calls.length} calls`);
+
+  // Zero orphan replaced: markers may be written on OverBudget.
+  const markers = [...ctx.storage.guesses.rows.entries()].filter(([k]) => k.startsWith("marker:"));
+  assert.equal(markers.length, 0, "budget preflight must leave 0 orphan legacy replaced: markers on OverBudget");
+
+  // All 6 surviving legacy h_ holds stay intact, zero leaked staged h1. rows, and legacy holds remain pinnable.
+  for (const code of stack) {
+    assert.equal(ctx.storage.holds.rows.has(`${cartHash}:${ids.get(code)}`), true, `surviving legacy hold for ${code} intact`);
+  }
+  const stagedH1 = [...ctx.storage.holds.rows.keys()].filter(k => k.startsWith(`h1.${cartHash}.`));
+  assert.equal(stagedH1.length, 0, "staged h1. candidate rows cleaned up on OverBudget abort");
+
+  const pinSurviving = await route(ctx, "holds/pin", storeCode({
+    orderId: "ord-surviving-leg",
+    attemptId: "att-1",
+    operationKey: "op-1",
+    holdRef: legacyRefs[0],
+  }));
+  assert.equal(pinSurviving.ok, true, "unfenced surviving legacy hold remains pinnable after OverBudget abort");
+
+  // Positive case: without double overflow, 6-code legacy replacement with 6 distinct refs succeeds within 28 calls.
+  const { ctx: okCtx, ids: okIds } = await setup("1000");
+  const okCart = "legacy-6-ok-cart";
+  const okHash = createHash("sha256").update(`cart:${okCart}`).digest("hex");
+  const okRefs = [];
+  for (let i = 0; i < stack.length; i++) {
+    const couponId = okIds.get(stack[i]);
+    const ref = `h_${(i + 0x10).toString(16).padStart(20, "0")}.${couponId}`;
+    okRefs.push(ref);
+    await okCtx.storage.holds.put(`${okHash}:${couponId}`, { coupon: couponId, cart: okHash, ref, until });
+  }
+  const mOk = measured(okCtx, 30);
+  const replaced = await ask(mOk.ctx, { cart: okCart, codes: stack, hold: true });
+  assert.ok(replaced.answer?.ref);
+  assert.ok(mOk.calls.length <= 28, `6-code legacy replacement used ${mOk.calls.length} calls`);
+  assert.equal(okCtx.storage.guesses.rows.has(`snap:${replaced.answer.ref}`), true);
+  assert.equal(okCtx.storage.guesses.rows.get(`cart:${okHash}`)?.data.legacyImported, true);
+  for (const ref of okRefs) {
+    const mKey = `marker:${createHash("sha256").update(ref).digest("hex")}`;
+    assert.equal(okCtx.storage.guesses.rows.get(mKey)?.data.marker?.state, "replaced");
+  }
+});
+
+// ============================================================================
+// Regression: Preserve own reservation credit in saturated hold:false previews
+// ============================================================================
+test("saturated preview regression: hold:false preview (105 other + 1 own = limit 106) and shopper-scope overflow preserve own reservation credit", async () => {
+  // 1. Global limit = 106: 105 other holds + 1 own live hold = 106.
+  const { ctx, ids } = await setup("106");
+  const trailId = ids.get("TRAIL");
+  const prior = await ask(ctx, { codes: ["TRAIL"], hold: true });
+  assert.ok(prior.answer?.ref);
+  await seedBulkHolds(ctx, [trailId], 105);
+
+  // Own hold:false preview MUST succeed (not falsely used_up) within 28 calls.
+  const mPrev = measured(ctx, 30);
+  const preview = await ask(mPrev.ctx, { codes: ["TRAIL"], hold: false });
+  assert.equal(preview.codes[0].ok, true, "cart holding 1 of 106 must not get used_up on saturated hold:false preview");
+  assert.deepEqual(preview.answer?.codes, ["TRAIL"]);
+  assert.ok(mPrev.calls.length <= 28, `saturated hold:false preview used ${mPrev.calls.length} calls`);
+
+  // Preview alongside a wrong code (willHold === false) MUST also preserve own reservation credit for TRAIL.
+  const mixedPreview = await ask(ctx, { codes: ["TRAIL", "BOGUS"], hold: false });
+  assert.equal(mixedPreview.codes[0].ok, true);
+  assert.equal(mixedPreview.codes[1].reason, "not_found");
+
+  // Another cart without a hold MUST still get used_up on preview.
+  const otherPreview = await ask(ctx, { cart: "other-cart", email: "other@example.test", codes: ["TRAIL"], hold: false });
+  assert.equal(otherPreview.codes[0].ok, false);
+  assert.equal(otherPreview.codes[0].reason, "used_up");
+
+  // Pinned hold also preserves own credit on hold:false preview.
+  const pinned = await route(ctx, "holds/pin", storeCode({
+    orderId: "ord-sat-pin",
+    attemptId: "att-1",
+    operationKey: "op-1",
+    holdRef: prior.answer.ref,
+  }));
+  assert.equal(pinned.ok, true);
+  const pinnedPreview = await ask(ctx, { codes: ["TRAIL"], hold: false });
+  assert.equal(pinnedPreview.codes[0].ok, true, "pinned cart must keep own reservation credit on saturated hold:false preview");
+
+  // 2. Matching-email shopper scope under shopperHoldsPage overflow (>100 holds for same email across coupons).
+  const { ctx: sCtx, ids: sIds } = await setup("1000");
+  const trailS = sIds.get("TRAIL");
+  const campS = sIds.get("CAMP");
+  const emailHash = createHash("sha256").update(`email:${email}`).digest("hex");
+  const otherEmail = "other@example.test";
+  const otherEmailHash = createHash("sha256").update(`email:${otherEmail}`).digest("hex");
+
+  const campHold = await ask(sCtx, { codes: ["CAMP"], hold: true });
+  assert.ok(campHold.answer?.ref);
+  // Overflow shopperHoldsPage for `email` using 105 holds on TRAIL so CAMP falls back to holds.count({ coupon, email }).
+  await seedBulkHolds(sCtx, [trailS], 105, { email: emailHash, prefix: "shop-ovf" });
+
+  const sameEmailPreview = await ask(sCtx, { codes: ["TRAIL", "CAMP"], email, hold: false });
+  assert.equal(sameEmailPreview.codes[0].reason, "used_by_you");
+  assert.equal(sameEmailPreview.codes[1].ok, true, "matching-email shopper scope must credit own open hold on overflow preview");
+
+  // Mismatched email must NOT receive own shopper credit when another cart holds CAMP for otherEmail.
+  await seedBulkHolds(sCtx, [trailS], 105, { email: otherEmailHash, prefix: "other-ovf" });
+  await seedBulkHolds(sCtx, [campS], 1, { email: otherEmailHash, prefix: "other-camp" });
+  const diffEmailPreview = await ask(sCtx, { codes: ["TRAIL", "CAMP"], email: otherEmail, hold: false });
+  assert.equal(diffEmailPreview.codes[0].reason, "used_by_you");
+  assert.equal(diffEmailPreview.codes[1].reason, "used_by_you", "non-matching email must not subtract priorOpenEnv shopper credit");
+
+  // 3. Expired open envelope fails closed (used_up) on saturated hold:false preview.
+  const { ctx: eCtx, ids: eIds } = await setup("106");
+  await ask(eCtx, { codes: ["TRAIL"], hold: true });
+  const eCartKey = `cart:${createHash("sha256").update("cart:original-cart").digest("hex")}`;
+  const past = new Date(Date.now() - 1000).toISOString();
+  eCtx.storage.guesses.rows.get(eCartKey).data.holdDeadline = past;
+  eCtx.storage.guesses.rows.get(eCartKey).data.until = past;
+  await seedBulkHolds(eCtx, [eIds.get("TRAIL")], 105);
+  const expiredPreview = await ask(eCtx, { codes: ["TRAIL"], hold: false });
+  assert.equal(expiredPreview.codes[0].ok, false);
+  assert.equal(expiredPreview.codes[0].reason, "used_up");
+});

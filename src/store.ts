@@ -41,6 +41,8 @@ export interface CartEnvelope {
   cart: string;
   generation: number;
   lastGen?: number;
+  /** True only after pre-upgrade legacy `h_` holds and `lineage:` state have been checked/imported for this cart. */
+  legacyImported?: boolean;
   phase: EnvelopePhase;
   nonce: string | null;
   currentRef: string | null;
@@ -375,6 +377,7 @@ export function emptyCartEnvelope(cartHash: string, nowMs = Date.now()): CartEnv
     kind: "cart",
     cart: cartHash,
     generation: 0,
+    legacyImported: false,
     phase: "idle",
     nonce: null,
     currentRef: null,
@@ -400,6 +403,7 @@ export function toIdleEnvelope(env: CartEnvelope, nowMs = Date.now()): CartEnvel
     cart: env.cart,
     generation: env.generation,
     ...(env.lastGen !== undefined ? { lastGen: env.lastGen } : {}),
+    legacyImported: Boolean(env.legacyImported),
     phase: "idle",
     nonce: null,
     currentRef: null,

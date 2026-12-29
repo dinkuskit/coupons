@@ -940,3 +940,201 @@ test("workerd RPC safety: persisted storage/kv writes reject null/non-plain prot
   assert.equal(Object.getPrototypeOf(afterSettle), Object.prototype);
   assert.equal(Object.getPrototypeOf(afterSettle.lineage), Object.prototype);
 });
+
+// ============================================================================
+// Regression: legacyImported tracked independently of guess envelope creation
+// ============================================================================
+test("legacy import regression: upgraded cart with pre-upgrade h_ hold (unpinned & pinned) preserves import, guards, and lineage after wrong-code preview", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async () => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "LEGIMP1", limit: "1" });
+    const c2 = await save(ctx, { code: "LEGIMP2", limit: "1" });
+
+    // --- Case A: Unpinned pre-upgrade h_ hold + pre-upgrade lineage + wrong-code preview -> hold replacement ---
+    const cartA = "cart-leg-unpinned-hold";
+    const hashA = sha256(`cart:${cartA}`);
+    const refA = `h_${"1".repeat(20)}.${c1.id}`;
+    const untilA = new Date(t0 + 35 * 60_000).toISOString();
+    const expectedDeadlineA = Math.floor(Date.parse(untilA) / 1000);
+    const lineageDeadlineC2 = Math.floor((t0 + 25 * 60_000) / 1000);
+    await ctx.storage.holds.put(`${hashA}:${c1.id}`, { coupon: c1.id, cart: hashA, ref: refA, until: untilA });
+    await ctx.storage.guesses.put(`lineage:${hashA}`, {
+      wrong: 0,
+      blocked: false,
+      until: new Date(lineageDeadlineC2 * 1000).toISOString(),
+      lineage: { [c2.id]: lineageDeadlineC2 },
+    });
+
+    // Wrong-code preview creates CartEnvelope via updateCartGuess with legacyImported: false.
+    const badA = await ask(ctx, { cart: cartA, connection: "conn-leg-a", codes: ["NOPE"], hold: false });
+    assert.equal(badA.codes[0].reason, "not_found");
+    const envAfterGuessA = ctx.storage.guesses.rows.get(`cart:${hashA}`)?.data;
+    assert.equal(envAfterGuessA?.phase, "idle");
+    assert.equal(envAfterGuessA?.legacyImported, false);
+
+    // Subsequent hold MUST still import/fence/delete the pre-upgrade h_ hold and inherit both deadlines.
+    const mA = measured(ctx, 30);
+    const heldA = await ask(mA.ctx, { cart: cartA, connection: "conn-leg-a", codes: ["LEGIMP1"], hold: true });
+    assert.ok(mA.calls.length <= 28, `legacy import hold used ${mA.calls.length} calls`);
+    assert.match(heldA.answer?.ref ?? "", new RegExp(`^h1\\.${hashA}\\.1\\.[0-9a-f]{16}$`));
+    assert.equal(heldA.couponDeadlineAt, expectedDeadlineA, "pre-upgrade h_ hold deadline preserved after wrong-code preview");
+    assert.equal(ctx.storage.holds.rows.has(`${hashA}:${c1.id}`), false, "pre-upgrade h_ hold row deleted on upgrade");
+    assert.equal(ctx.storage.guesses.rows.get(`marker:${sha256(refA)}`)?.data.marker?.state, "replaced", "old h_ ref fenced");
+    const envAfterHoldA = ctx.storage.guesses.rows.get(`cart:${hashA}`)?.data;
+    assert.equal(envAfterHoldA?.legacyImported, true);
+    assert.equal(envAfterHoldA?.lineage[c2.id], lineageDeadlineC2, "pre-upgrade lineage: doc imported after wrong-code preview");
+
+    // --- Case B: Unpinned pre-upgrade h_ hold + wrong-code preview -> checkout/release ---
+    const cartB = "cart-leg-unpinned-rel";
+    const hashB = sha256(`cart:${cartB}`);
+    const refB = `h_${"2".repeat(20)}.${c2.id}`;
+    const untilB = new Date(t0 + 30 * 60_000).toISOString();
+    const expectedDeadlineB = Math.floor(Date.parse(untilB) / 1000);
+    await ctx.storage.holds.put(`${hashB}:${c2.id}`, { coupon: c2.id, cart: hashB, ref: refB, until: untilB });
+
+    const badB = await ask(ctx, { cart: cartB, codes: ["NOPE"], hold: false });
+    assert.equal(badB.codes[0].reason, "not_found");
+    assert.equal(ctx.storage.guesses.rows.get(`cart:${hashB}`)?.data.legacyImported, false);
+
+    const relB = await releaseCheckout(ctx, cartB);
+    assert.equal(relB.released, 1, "releaseCart must release unpinned h_ hold even after guess envelope creation");
+    assert.equal(ctx.storage.holds.rows.has(`${hashB}:${c2.id}`), false);
+
+    // Reclaiming after release must still inherit the seeded legacy lineage deadline.
+    const reclaimB = await ask(ctx, { cart: cartB, codes: ["LEGIMP2"], hold: true });
+    assert.ok(reclaimB.answer?.ref);
+    assert.equal(reclaimB.couponDeadlineAt, expectedDeadlineB, "released h_ hold lineage preserved across guess envelope");
+    assert.equal(ctx.storage.guesses.rows.get(`cart:${hashB}`)?.data.legacyImported, true);
+
+    // --- Case C: Pinned pre-upgrade h_ hold + wrong-code preview -> guards preserved on swap/release, same-code retry reuses ---
+    const cartC = "cart-leg-pinned";
+    const hashC = sha256(`cart:${cartC}`);
+    const c3 = await save(ctx, { code: "LEGIMP3", limit: "1" });
+    const c4 = await save(ctx, { code: "LEGIMP4", limit: "1" });
+    const refC = `h_${"3".repeat(20)}.${c3.id}`;
+    const untilC = new Date(t0 + 40 * 60_000).toISOString();
+    const expectedDeadlineC = Math.floor(Date.parse(untilC) / 1000);
+    await ctx.storage.holds.put(`${hashC}:${c3.id}`, { coupon: c3.id, cart: hashC, ref: refC, until: untilC });
+    const pinnedC = await pin(ctx, { orderId: "ord-leg-c", attemptId: "att-c", operationKey: "op-c", holdRef: refC });
+    assert.equal(pinnedC.ok, true);
+    assert.equal(pinnedC.couponDeadlineAt, expectedDeadlineC);
+
+    // Wrong-code preview creates idle CartEnvelope with legacyImported: false.
+    const badC = await ask(ctx, { cart: cartC, codes: ["NOPE"], hold: false });
+    assert.equal(badC.codes[0].reason, "not_found");
+    assert.equal(ctx.storage.guesses.rows.get(`cart:${hashC}`)?.data.legacyImported, false);
+
+    // Swap attempt and checkout/release MUST both refuse with HOLD_PINNED and leave the pinned h_ row intact.
+    await assert.rejects(ask(ctx, { cart: cartC, codes: ["LEGIMP4"], hold: true }), /HOLD_PINNED/);
+    await assert.rejects(releaseCheckout(ctx, cartC), /HOLD_PINNED/);
+    assert.equal(ctx.storage.holds.rows.has(`${hashC}:${c3.id}`), true, "pinned legacy h_ row must survive");
+
+    // Matching same-code hold retry reuses pinned legacy ref and preserves deadline.
+    const retryC = await ask(ctx, { cart: cartC, codes: ["LEGIMP3"], hold: true });
+    assert.equal(retryC.answer?.ref, refC);
+    assert.equal(retryC.couponDeadlineAt, expectedDeadlineC);
+    assert.equal(ctx.storage.guesses.rows.get(`cart:${hashC}`)?.data.legacyImported, false);
+  });
+});
+
+// ============================================================================
+// Regression: Persist snap:<ref> BEFORE committing open CartEnvelope CAS
+// ============================================================================
+test("snap ordering regression: interrupted snap:<ref> write aborts replacing before open CAS so no reusable/pinnable hold lacks snap:<ref>", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const s1 = await save(ctx, { code: "SNAPORD1", limit: "1" });
+    const s2 = await save(ctx, { code: "SNAPORD2", limit: "1" });
+
+    // --- Case A: Fresh hold fails on snap:<ref> write before open CAS ---
+    const cartFresh = "cart-snap-abort-fresh";
+    const hashFresh = sha256(`cart:${cartFresh}`);
+    const cartKeyFresh = `cart:${hashFresh}`;
+    const origCas = ctx.storage.guesses.compareAndSet;
+    let sawSnapBeforeOpen = false;
+    ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+      if (id.startsWith("snap:")) {
+        const curEnv = ctx.storage.guesses.rows.get(cartKeyFresh)?.data;
+        assert.equal(curEnv?.phase, "replacing", "CartEnvelope must still be in replacing phase when snap:<ref> is written");
+        assert.equal(curEnv?.currentRef, null, "currentRef must not be published before snap:<ref> succeeds");
+        sawSnapBeforeOpen = true;
+        ctx.storage.guesses.compareAndSet = origCas;
+        throw new Error("SIMULATED_SNAP_WRITE_FAILURE");
+      }
+      return origCas.call(ctx.storage.guesses, id, expected, data);
+    };
+
+    await assert.rejects(
+      ask(ctx, { cart: cartFresh, codes: ["SNAPORD1"], hold: true }),
+      /SIMULATED_SNAP_WRITE_FAILURE/,
+    );
+    assert.equal(sawSnapBeforeOpen, true);
+    const afterAbortFresh = ctx.storage.guesses.rows.get(cartKeyFresh)?.data;
+    assert.equal(afterAbortFresh?.phase, "idle", "aborted snap write must roll CartEnvelope back to idle");
+    assert.equal(afterAbortFresh?.currentRef, null, "no reusable/pinnable ref published when snap write fails");
+    assert.equal(ctx.storage.holds.rows.size, 0, "staged candidate rows cleaned up on snap abort");
+    assert.equal([...ctx.storage.guesses.rows.keys()].some(k => k.startsWith("snap:")), false);
+
+    // Retry succeeds cleanly with gen 2 and durable snap:<ref2>, surviving expiry+sweep for late payment.
+    const retried = await ask(ctx, { cart: cartFresh, codes: ["SNAPORD1"], hold: true });
+    const ref2 = retried.answer?.ref;
+    assert.match(ref2 ?? "", new RegExp(`^h1\\.${hashFresh}\\.2\\.[0-9a-f]{16}$`));
+    assert.equal(ctx.storage.guesses.rows.has(`snap:${ref2}`), true, "committed open generation has durable snap:<ref>");
+
+    // --- Case B: Replacement hold fails on snap:<ref3> write -> prior open ref2 restored intact ---
+    let sawReplaceSnapBeforeOpen = false;
+    ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+      if (id.startsWith("snap:")) {
+        const curEnv = ctx.storage.guesses.rows.get(cartKeyFresh)?.data;
+        assert.equal(curEnv?.phase, "replacing");
+        assert.equal(curEnv?.currentRef, ref2, "prior generation ref2 remains currentRef until snap:<ref3> lands");
+        sawReplaceSnapBeforeOpen = true;
+        ctx.storage.guesses.compareAndSet = origCas;
+        throw new Error("SIMULATED_REPLACE_SNAP_FAILURE");
+      }
+      return origCas.call(ctx.storage.guesses, id, expected, data);
+    };
+
+    await assert.rejects(
+      ask(ctx, { cart: cartFresh, codes: ["SNAPORD2"], hold: true }),
+      /SIMULATED_REPLACE_SNAP_FAILURE/,
+    );
+    assert.equal(sawReplaceSnapBeforeOpen, true);
+    const afterAbortRep = ctx.storage.guesses.rows.get(cartKeyFresh)?.data;
+    assert.equal(afterAbortRep?.phase, "open", "prior open hold restored on snap failure");
+    assert.equal(afterAbortRep?.currentRef, ref2);
+    assert.equal(ctx.storage.holds.rows.has(`${ref2}:${s1.id}`), true, "prior generation row intact");
+    assert.equal([...ctx.storage.holds.rows.values()].some(r => r.data.coupon === s2.id), false, "failed replacement candidate row deleted");
+
+    // --- Case C: Open CAS loses after snap:<ref> wrote -> abort cleans up staged rows and orphan snap:<ref> ---
+    let injectedOpenFail = false;
+    let abortedSnapKey = null;
+    ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+      if (id.startsWith("snap:")) abortedSnapKey = id;
+      if (!injectedOpenFail && id === cartKeyFresh && data.phase === "open") {
+        injectedOpenFail = true;
+        ctx.storage.guesses.compareAndSet = origCas;
+        return { applied: false };
+      }
+      return origCas.call(ctx.storage.guesses, id, expected, data);
+    };
+    await assert.rejects(
+      ask(ctx, { cart: cartFresh, codes: ["SNAPORD2"], hold: true }),
+      /CONTENTION/,
+    );
+    assert.equal(injectedOpenFail, true);
+    assert.ok(abortedSnapKey);
+    assert.equal(ctx.storage.guesses.rows.has(abortedSnapKey), false, "aborted open CAS cleans up unused snap:<ref>");
+    assert.equal(ctx.storage.guesses.rows.get(cartKeyFresh)?.data.currentRef, ref2);
+
+    // Confirm ref2 settles cleanly late after expiry + sweep using its durable snap:<ref2>.
+    setNow(t0 + 61 * 60_000);
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+    const lateSettled = await deliver(ctx, [
+      paid("ord-snap-late", { from: "dinkus-coupons", ref: ref2, codes: ["SNAPORD1"] }),
+    ]);
+    assert.deepEqual(lateSettled, { courier: 1, saved: 1, moved: true });
+  });
+});

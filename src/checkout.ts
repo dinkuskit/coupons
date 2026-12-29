@@ -364,8 +364,12 @@ async function recordEmailProbe(
 interface Entry { id: string; coupon: Coupon; at: number }
 
 function priorOpenHoldsGlobal(prior: CartEnvelope | null, couponId: string, nowMs: number): boolean {
-  if (!prior || prior.phase !== "open" || !prior.currentRef || !prior.holdDeadline) return false;
-  if (Date.parse(prior.holdDeadline) <= nowMs) return false;
+  if (!prior || !prior.currentRef) return false;
+  if (prior.phase === "open") {
+    if (!prior.holdDeadline || Date.parse(prior.holdDeadline) <= nowMs) return false;
+  } else if (prior.phase !== "pinned") {
+    return false;
+  }
   return prior.couponSnapshot.some(c => c.id === couponId);
 }
 
@@ -556,6 +560,7 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     restoreOpen: null,
     latestRev: null,
     latestEnv: null,
+    writtenSnapKey: null,
   };
   const gate: Gate = {
     used: 0,
@@ -598,6 +603,7 @@ interface ActiveReplaceState {
   restoreOpen: CartEnvelope | null;
   latestRev: string | null;
   latestEnv: CartEnvelope | null;
+  writtenSnapKey: string | null;
 }
 
 async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceState): Promise<void> {
@@ -646,6 +652,9 @@ async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceSta
   if (toDelete.length > 0) {
     await holds.deleteMany(toDelete);
   }
+  if (state.writtenSnapKey) {
+    await guesses.delete(state.writtenSnapKey).catch(() => {});
+  }
 }
 
 async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: ActiveReplaceState) {
@@ -663,7 +672,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   if (input.hold || !connKey) {
     cartInitial = await db(ctx).guesses.getVersioned(cartKey);
     cartDoc = cartInitial?.value ?? null;
-    const needsLegacyLineage = input.hold && !isCartEnvelope(cartDoc);
+    const needsLegacyLineage = input.hold && (!isCartEnvelope(cartDoc) || !cartDoc.legacyImported);
     if (connKey && needsLegacyLineage) {
       const extra = await db(ctx).guesses.getMany([connKey, legacyLineageKey(cartHash)]);
       connDoc = extra.get(connKey) ?? null;
@@ -681,7 +690,6 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
 
   let env = normalizeCartEnvelope(cartDoc, cartHash, now);
   let envRev = cartInitial?.revision ?? null;
-  const isNewEnvelope = !isCartEnvelope(cartDoc);
 
   let waiting = isGuessBlocked(cartDoc, now) || isGuessBlocked(connDoc, now);
   const cartWrong = guessWrongCount(cartDoc, now);
@@ -762,12 +770,19 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   let pendingRef = "";
   let newGen = env.generation;
   const stagedIds = new Set<string>();
-  let priorOpenEnv: CartEnvelope | null = null;
+  // Supply verified own-reservation state independently of `willHold` so saturated `hold: false` previews
+  // preserve this cart's own reservation credit (both global limit and matching-email shopper scope).
+  let priorOpenEnv: CartEnvelope | null =
+    (env.phase === "open" && Boolean(env.currentRef && env.holdDeadline && Date.parse(env.holdDeadline) > now)) ||
+    (env.phase === "pinned" && Boolean(env.currentRef))
+      ? env
+      : null;
   let restoreOpenEnv: CartEnvelope | null = null;
 
   if (willHold && pool.length > 0) {
-    // One-time upgrade transition: check pre-upgrade legacy `h_` holds on carts without a CartEnvelope yet.
-    if (isNewEnvelope) {
+    // One-time upgrade transition: check pre-upgrade legacy `h_` holds independently of whether a guess
+    // envelope was already created by `updateCartGuess` / wrong-code preview.
+    if (!env.legacyImported) {
       const legacyPage = await db(ctx).holds.query({ where: { cart: cartHash }, limit: 20 });
       const legacyRows = legacyPage.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
       if (legacyRows.length) {
@@ -1100,6 +1115,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     ...env,
     generation: newGen,
     lastGen: newGen,
+    legacyImported: true,
     phase: "open",
     nonce: null,
     currentRef: pendingRef,
@@ -1117,14 +1133,25 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     until: holdDeadline,
   };
 
+  // Compute cleanup list up front so budget preflight reserves exact finalization calls (snap CAS + commit CAS + deleteMany).
+  const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
+  const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
+  const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
+  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds, ...legacyRowIds])];
+  const finalizationCalls = 2 + (toDelete.length ? 1 : 0);
+
   // Fence any outgoing pre-upgrade legacy `h_` refs before committing so a concurrent holds/pin cannot pin rows we delete.
   if (legacyOldRefs.length) {
+    // Preflight every outgoing legacy fence write + potential batched marker read + finalization calls
+    // BEFORE writing the first irreversible `replaced:` marker so OverBudget never partially fences legacy holds.
+    const reservedNow = gate.reserve ? gate.reserve() : 0;
+    requireBudget(gate, legacyOldRefs.length + 1 + Math.max(0, finalizationCalls - reservedNow));
     const guesses = db(ctx).guesses;
     const nowIso = new Date(now).toISOString();
     const markerUntil = new Date(now + LEGACY_MARKER_TTL_MS).toISOString();
+    const markerKeys = await Promise.all(legacyOldRefs.map(oldRef => legacyMarkerKey(oldRef)));
     const unapplied: string[] = [];
-    for (const oldRef of legacyOldRefs) {
-      const mKey = await legacyMarkerKey(oldRef);
+    for (const mKey of markerKeys) {
       const fenced = await guesses.compareAndSet(mKey, null, legacyMarkerRow({ state: "replaced", orderId: cartHash, at: nowIso }, markerUntil));
       if (!fenced.applied) unapplied.push(mKey);
     }
@@ -1136,17 +1163,14 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     }
   }
 
-  // Switch gate to finalization mode (limit = 30) for the reserved finalization calls (commit CAS + snap CAS + deleteMany).
+  // Switch gate to finalization mode (limit = 30) for the reserved finalization calls (snap CAS + commit CAS + deleteMany).
+  if (gate.used + finalizationCalls > BRIDGE_CAP) throw new OverBudget();
   activeState.finalizing = true;
   gate.limit = BRIDGE_CAP;
-  const cas = await db(ctx).guesses.compareAndSet(cartKey, envRev, committedEnv);
-  if (!cas.applied) {
-    activeState.latestRev = null;
-    contention();
-  }
-  activeState.claimedReplacing = false;
 
-  // Persist immutable per-ref coupon snapshot so legitimate late payments survive expiry, sweep, replacement, or release.
+  // Persist immutable per-ref coupon snapshot BEFORE committing the open CartEnvelope so a reusable/pinnable
+  // generation can never be published without a durable snap:<ref> record.
+  const snapKey = holdSnapshotKey(pendingRef);
   const snapDoc: HoldSnapshotRecord = {
     kind: "snap",
     ref: pendingRef,
@@ -1156,13 +1180,20 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     couponSnapshot: committedEnv.couponSnapshot,
     until: PINNED_UNTIL,
   };
-  await db(ctx).guesses.compareAndSet(holdSnapshotKey(pendingRef), null, snapDoc);
+  const snapCas = await db(ctx).guesses.compareAndSet(snapKey, null, snapDoc);
+  if (!snapCas.applied) {
+    contention();
+  }
+  activeState.writtenSnapKey = snapKey;
+
+  const cas = await db(ctx).guesses.compareAndSet(cartKey, envRev, committedEnv);
+  if (!cas.applied) {
+    activeState.latestRev = null;
+    contention();
+  }
+  activeState.claimedReplacing = false;
 
   // Delete prior generation rows + any stale expired-lease rows + staged-then-refused rows + replaced legacy rows in one deleteMany call.
-  const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
-  const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
-  const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
-  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds, ...legacyRowIds])];
   if (toDelete.length) await db(ctx).holds.deleteMany(toDelete);
 
   answer.ref = pendingRef;
@@ -1464,28 +1495,32 @@ async function releaseLegacyHold(
   }
 }
 
+async function releaseLegacyCartHolds(ctx: PluginContext, cartHash: string, nowMs: number): Promise<number> {
+  const { holds } = db(ctx);
+  const page = await holds.query({ where: { cart: cartHash }, limit: 20 });
+  const legacyRows = page.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
+  if (!legacyRows.length) return 0;
+  if (legacyRows.some(item => item.data.pinned)) holdPinnedError();
+  await seedLegacyHoldLineage(ctx, legacyRows, nowMs);
+  let released = 0;
+  for (const { id } of legacyRows) {
+    const current = await holds.getVersioned(id);
+    if (!current) continue;
+    if (current.value.pinned) holdPinnedError();
+    if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+  }
+  return released;
+}
+
 async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number> {
   const nowMs = Date.now();
   const cartKey = cartEnvelopeKey(cartHash);
   const { guesses, holds } = db(ctx);
   const snap = await guesses.getVersioned(cartKey);
   if (!snap || !isCartEnvelope(snap.value)) {
-    const page = await holds.query({ where: { cart: cartHash }, limit: 20 });
-    const legacyRows = page.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
-    if (!legacyRows.length) return 0;
-    if (legacyRows.some(item => item.data.pinned)) holdPinnedError();
-    await seedLegacyHoldLineage(ctx, legacyRows, nowMs);
-    let released = 0;
-    for (const { id } of legacyRows) {
-      const current = await holds.getVersioned(id);
-      if (!current) continue;
-      if (current.value.pinned) holdPinnedError();
-      if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
-    }
-    return released;
+    return releaseLegacyCartHolds(ctx, cartHash, nowMs);
   }
   const env = snap.value;
-  if (env.phase === "idle") return 0;
   if (env.phase === "pinned" || env.phase === "settling") holdPinnedError();
   if (env.phase === "pinning") {
     if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil) || (env.holdDeadline && nowMs < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS)) {
@@ -1495,6 +1530,11 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
   if ((env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
     contention();
   }
+  let legacyReleased = 0;
+  if (!env.legacyImported) {
+    legacyReleased = await releaseLegacyCartHolds(ctx, cartHash, nowMs);
+  }
+  if (env.phase === "idle") return legacyReleased;
 
   const relNonce = newNonce();
   const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
@@ -1520,7 +1560,7 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
     const idleCas = await guesses.compareAndSet(cartKey, claimed.revision, toIdleEnvelope(env, nowMs));
     if (!idleCas.applied) contention();
   }
-  return released;
+  return released + legacyReleased;
 }
 
 /** `POST checkout/release`: the payment page closed without a payment, so the cart's unpinned held uses go back. */
