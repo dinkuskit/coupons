@@ -3,6 +3,29 @@
 // each other, so the store carries the answer; Commerce checks every price again and does the totals itself.
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
+import {
+  buildNotHeldReceipt,
+  buildPinReceipt,
+  buildReleaseReceipt,
+  deterministicHoldKey,
+  findDeterministicSlot,
+  isDeterministicHoldInput,
+  isDeterministicHoldRecord,
+  markDeterministicHoldConsumed,
+  negotiateCheckoutHoldCapabilities,
+  normalizePinDeterministicHoldInput,
+  normalizeReleaseDeterministicHoldInput,
+  PluginRouteError,
+  upsertDeterministicSlot,
+  withoutPendingLink,
+  type CheckoutHoldCapabilitiesResponse,
+  type CheckoutHoldNotHeldReceipt,
+  type CheckoutHoldPinReceipt,
+  type CheckoutHoldReleaseReceipt,
+  type DeterministicHoldRecord,
+  type DeterministicHoldSlot,
+  type NormalizedDeterministicHoldInput,
+} from "./holds.js";
 import { price, unmet, type Line } from "./pricing.js";
 import {
   cartEnvelopeKey,
@@ -16,6 +39,7 @@ import {
   holdRowId,
   holdSnapshotKey,
   isCartEnvelope,
+  isHoldSnapshotRecord,
   isReceiptRecord,
   legacyLineageKey,
   legacyMarkerKey,
@@ -70,18 +94,7 @@ const PIN_WORK_LIMIT = 26;
 
 export type Reason = "not_found" | "not_started" | "expired" | "minimum" | "no_items" | "used_up" | "used_by_you" | "not_combinable" | "needs_email" | "try_later" | "unsupported";
 
-/**
- * A refusal, in the shape of EmDash's own route error. EmDash's sandbox passes only the words of a thrown error back
- * to the caller (as ROUTE_ERROR, status 400), so the code leads the words as well.
- */
-export class PluginRouteError extends Error {
-  override name = "PluginRouteError";
-  readonly retryable?: boolean;
-  constructor(readonly code: string, message: string, readonly status: number, options?: { retryable?: boolean }) {
-    super(`${code}: ${message}`);
-    if (options?.retryable !== undefined) this.retryable = options.retryable;
-  }
-}
+export { PluginRouteError };
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown, max: number): value is string =>
@@ -1667,23 +1680,27 @@ async function deleteLegacyHoldRows(
   holdRef: string,
   items: { id: string; data: Hold }[],
   orderId: string,
-  attemptId: string,
+  attemptId: string | null,
   nowMs: number,
-): Promise<number> {
+): Promise<string[]> {
   const holds = db(ctx).holds;
   await seedLegacyHoldLineage(ctx, items, nowMs);
-  let released = 0;
+  const deletedRowIds: string[] = [];
   for (const { id } of items) {
     let settled = false;
     for (let tries = 0; tries < 3; tries++) {
       const current = await holds.getVersioned(id);
       if (current?.value.ref !== holdRef) { settled = true; break; }
-      if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) {
+      if (
+        current.value.pinned &&
+        (current.value.pinned.orderId !== orderId ||
+          (attemptId !== null && current.value.pinned.attemptId !== "" && current.value.pinned.attemptId !== attemptId))
+      ) {
         settled = true;
         break;
       }
       if ((await holds.compareAndDelete(id, current.revision)).applied) {
-        released++;
+        deletedRowIds.push(id);
         settled = true;
         break;
       }
@@ -1692,45 +1709,72 @@ async function deleteLegacyHoldRows(
       throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while releasing; retry cleanup.", 409, { retryable: true });
     }
   }
-  return released;
+  return deletedRowIds;
 }
+
+interface DeterministicMeta { holdRef: string; generation: number; strictPart2: boolean }
 
 async function pinLegacyHold(
   ctx: PluginContext,
-  input: HoldControlInput,
+  input: { orderId: string; attemptId: string | null; operationKey: string; holdRef: string },
   legacyCoupons: string[],
+  deterministicMeta?: DeterministicMeta,
+  sharedGate?: Gate,
+  extraReserve = 0,
 ): Promise<{ ok: true; holdRef: string; pinned: true; couponDeadlineAt: number | null; alreadyPinned: boolean }> {
   const { orderId, attemptId, operationKey, holdRef } = input;
-  const gate: Gate = { used: 0, limit: BRIDGE_CAP };
-  const inner = metered(ctx, gate);
+  const strictPart2 = Boolean(deterministicMeta?.strictPart2);
+  const effectiveAttemptId = attemptId ?? "";
+  let aborting = false;
+  let claimedMarkerRev: string | null = null;
+  const pinnedRows: { id: string; priorRow: Hold; newRevision: string }[] = [];
+  const prevReserve = sharedGate?.reserve;
+  const gate: Gate = sharedGate ?? { used: 0, limit: BRIDGE_CAP };
+  gate.reserve = () => (aborting ? 0 : pinnedRows.length + (claimedMarkerRev ? 1 : 0) + extraReserve);
+  const inner = sharedGate ? ctx : metered(ctx, gate);
   const { guesses, holds } = db(inner);
   const expectedSet = new Set(legacyCoupons);
   const now = Date.now(), nowIso = new Date(now).toISOString();
+  const reject: (code: string, message: string) => never = (code, message) => {
+    if (strictPart2) throw new PluginRouteError(code, message, 409);
+    pinFailed(message);
+  };
 
   try {
     const refKey = await legacyMarkerKey(holdRef);
     const markerRecord = await guesses.getVersioned(refKey);
     const marker = legacyMarkerOf(markerRecord?.value);
-    if (marker?.state === "released" || marker?.state === "settled" || marker?.state === "replaced") {
-      pinFailed("This hold has already ended.");
+    if (marker?.state === "settled") {
+      reject("ALREADY_CONSUMED", "This hold has already been consumed.");
     }
-    if (marker?.state === "pinned" && (marker.orderId !== orderId || marker.attemptId !== attemptId || marker.operationKey !== operationKey)) {
-      pinFailed("This hold is already pinned to another checkout operation.");
+    if (marker?.state === "released" || marker?.state === "replaced") {
+      reject("HOLD_FENCED_RELEASED", "This hold has already ended.");
+    }
+    if (
+      marker?.state === "pinned" &&
+      (marker.orderId !== orderId || (marker.attemptId ?? "") !== effectiveAttemptId || marker.operationKey !== operationKey)
+    ) {
+      reject("HOLD_CONFLICT", "This hold is already pinned to another checkout operation.");
     }
 
     const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
-    if (!page.items.length || page.hasMore) pinFailed();
+    if (!page.items.length || page.hasMore) reject("HOLD_CONFLICT", "No matching hold found to pin.");
     const presentCoupons = new Set(page.items.map(({ data }) => data.coupon));
     if (legacyCoupons.some(id => !presentCoupons.has(id)) || page.items.some(({ data }) => !expectedSet.has(data.coupon))) {
-      pinFailed("One or more coupons in this hold reference are no longer held.");
+      reject("HOLD_CONFLICT", "One or more coupons in this hold reference are no longer held.");
     }
     for (const { data } of page.items) {
       if (data.pinned) {
-        if (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId || data.pinned.operationKey !== operationKey) {
-          pinFailed("This hold is already pinned to another checkout operation.");
+        if (
+          data.pinned.orderId !== orderId ||
+          data.pinned.attemptId !== effectiveAttemptId ||
+          data.pinned.operationKey !== operationKey ||
+          (strictPart2 && data.pinned.deterministicRef !== undefined && data.pinned.deterministicRef !== deterministicMeta?.holdRef)
+        ) {
+          reject("HOLD_CONFLICT", "This hold is already pinned to another checkout operation.");
         }
       } else if (Date.parse(data.until) <= now) {
-        pinFailed("This hold expired before it could be pinned.");
+        reject("HOLD_CONFLICT", "This hold expired before it could be pinned.");
       }
     }
 
@@ -1760,60 +1804,97 @@ async function pinLegacyHold(
     ) ?? null;
 
     if (allAlreadyPinned) {
+      if (strictPart2 && deterministicMeta) {
+        for (const { id, data } of page.items) {
+          if (data.pinned && !data.pinned.deterministicRef) {
+            const current = await holds.getVersioned(id);
+            if (current?.value.pinned && !current.value.pinned.deterministicRef) {
+              await holds.compareAndSet(id, current.revision, {
+                ...current.value,
+                pinned: {
+                  ...current.value.pinned,
+                  deterministicRef: deterministicMeta.holdRef,
+                  deterministicGeneration: deterministicMeta.generation,
+                },
+              });
+            }
+          }
+        }
+      }
       return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: true };
     }
 
     const markerRev = markerRecord?.revision ?? null;
     if (marker?.state !== "pinned") {
       const claimed = await guesses.compareAndSet(refKey, markerRev, legacyMarkerRow({
-        state: "pinned", orderId, attemptId, operationKey, at: nowIso,
+        state: "pinned", orderId, attemptId: effectiveAttemptId, operationKey, at: nowIso,
       }, PINNED_UNTIL));
       if (!claimed.applied) {
         const latest = await guesses.getVersioned(refKey);
         const latestMarker = legacyMarkerOf(latest?.value);
-        if (!(latestMarker?.state === "pinned" && latestMarker.orderId === orderId && latestMarker.attemptId === attemptId && latestMarker.operationKey === operationKey)) {
-          pinFailed("This hold changed while pinning.");
+        if (!(latestMarker?.state === "pinned" && latestMarker.orderId === orderId && (latestMarker.attemptId ?? "") === effectiveAttemptId && latestMarker.operationKey === operationKey)) {
+          reject("HOLD_CONFLICT", "This hold changed while pinning.");
         }
+      } else {
+        claimedMarkerRev = claimed.revision;
       }
     }
 
-    const pinnedRows: { id: string; priorUntil: string }[] = [];
     let alreadyPinned = marker?.state === "pinned";
     try {
       for (const { id } of page.items) {
         const current = await holds.getVersioned(id);
-        if (!current || current.value.ref !== holdRef) pinFailed("Hold vanished before pinning completed.");
+        if (!current || current.value.ref !== holdRef) return reject("HOLD_CONFLICT", "Hold vanished before pinning completed.");
         if (current.value.pinned) {
-          if (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId || current.value.pinned.operationKey !== operationKey) {
-            pinFailed("This hold is already pinned to another checkout operation.");
+          if (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== effectiveAttemptId || current.value.pinned.operationKey !== operationKey) {
+            reject("HOLD_CONFLICT", "This hold is already pinned to another checkout operation.");
+          }
+          if (strictPart2 && deterministicMeta && !current.value.pinned.deterministicRef) {
+            const attached = await holds.compareAndSet(id, current.revision, {
+              ...current.value,
+              pinned: {
+                ...current.value.pinned,
+                deterministicRef: deterministicMeta.holdRef,
+                deterministicGeneration: deterministicMeta.generation,
+              },
+            });
+            if (!attached.applied) return reject("HOLD_CONFLICT", "This hold changed before pinning completed.");
           }
           alreadyPinned = true;
           continue;
         }
-        if (Date.parse(current.value.until) <= now) pinFailed("This hold expired before it could be pinned.");
+        if (Date.parse(current.value.until) <= now) reject("HOLD_CONFLICT", "This hold expired before it could be pinned.");
         const deadlineAt = deadlineFor(current.value.coupon, undefined, current.value.until);
         const pinMeta: LegacyHoldPin = {
-          orderId, attemptId, operationKey, pinnedAt: nowIso, holdUntil: current.value.until,
+          orderId, attemptId: effectiveAttemptId, operationKey, pinnedAt: nowIso, holdUntil: current.value.until,
           ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+          ...(deterministicMeta ? { deterministicRef: deterministicMeta.holdRef, deterministicGeneration: deterministicMeta.generation } : {}),
         };
         const updated = await holds.compareAndSet(id, current.revision, { ...current.value, until: PINNED_UNTIL, pinned: pinMeta });
-        if (!updated.applied) pinFailed("This hold changed before pinning completed.");
-        pinnedRows.push({ id, priorUntil: pinMeta.holdUntil });
+        if (!updated.applied) return reject("HOLD_CONFLICT", "This hold changed before pinning completed.");
+        pinnedRows.push({ id, priorRow: current.value, newRevision: updated.revision });
         alreadyPinned = false;
       }
     } catch (error) {
-      for (const { id, priorUntil } of pinnedRows) {
-        const current = await holds.getVersioned(id).catch(() => null);
-        if (current?.value.pinned?.operationKey === operationKey && current.value.ref === holdRef) {
-          const { pinned: _removed, ...rest } = current.value;
-          await holds.compareAndSet(id, current.revision, { ...rest, until: priorUntil }).catch(() => {});
+      aborting = true;
+      for (const { id, priorRow, newRevision } of pinnedRows) {
+        const res = await holds.compareAndSet(id, newRevision, priorRow).catch(() => ({ applied: false }));
+        if (!res.applied) {
+          const current = await holds.getVersioned(id).catch(() => null);
+          if (current?.value.pinned?.operationKey === operationKey && current.value.ref === holdRef) {
+            const { pinned: _removed, ...rest } = current.value;
+            await holds.compareAndSet(id, current.revision, { ...rest, until: priorRow.until }).catch(() => {});
+          }
         }
       }
-      if (marker?.state !== "pinned") {
-        const currentMarker = await guesses.getVersioned(refKey).catch(() => null);
-        const value = legacyMarkerOf(currentMarker?.value);
-        if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
-          await guesses.compareAndDelete(refKey, currentMarker.revision).catch(() => {});
+      if (claimedMarkerRev !== null) {
+        const del = await guesses.compareAndDelete(refKey, claimedMarkerRev).catch(() => ({ applied: false }));
+        if (!del.applied) {
+          const currentMarker = await guesses.getVersioned(refKey).catch(() => null);
+          const value = legacyMarkerOf(currentMarker?.value);
+          if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
+            await guesses.compareAndDelete(refKey, currentMarker.revision).catch(() => {});
+          }
         }
       }
       throw error;
@@ -1821,21 +1902,32 @@ async function pinLegacyHold(
 
     return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned };
   } catch (error) {
-    if (error instanceof OverBudget) pinFailed("Pinning exceeded bridge call budget.");
+    if (error instanceof OverBudget) {
+      if (strictPart2) throw new PluginRouteError("HOLD_PIN_IN_PROGRESS", "Pinning exceeded bridge call budget.", 409, { retryable: true });
+      pinFailed("Pinning exceeded bridge call budget.");
+    }
     throw error;
+  } finally {
+    if (sharedGate) gate.reserve = prevReserve;
   }
 }
 
 async function releaseLegacyHold(
   ctx: PluginContext,
-  input: HoldControlInput,
+  input: { orderId: string; attemptId: string | null; operationKey: string; holdRef: string },
   checkReceiptSettled: () => Promise<boolean>,
-): Promise<{ ok: true; holdRef: string; released: number; alreadyReleased: boolean; settled?: boolean }> {
+  strictPart2 = false,
+  onBeforeDeletePinned?: () => Promise<void>,
+): Promise<{ ok: true; holdRef: string; released: number; alreadyReleased: boolean; settled?: boolean; releasedRowIds?: string[] }> {
   const { orderId, attemptId, operationKey, holdRef } = input;
+  const effectiveAttemptId = attemptId ?? "";
   const now = Date.now(), nowIso = new Date(now).toISOString();
   const markerUntil = new Date(now + LEGACY_MARKER_TTL_MS).toISOString();
   const { guesses, holds } = db(ctx);
   const refKey = await legacyMarkerKey(holdRef);
+  const conflictCode = strictPart2 ? "HOLD_CONFLICT" : "HOLD_RELEASE_FAILED";
+  const ownerMismatch = (pinnedOrder: string, pinnedAttempt?: string) =>
+    pinnedOrder !== orderId || (attemptId !== null && pinnedAttempt !== undefined && pinnedAttempt !== "" && pinnedAttempt !== attemptId);
 
   const expireMarker = async (expectedRev: string, marker: LegacyHoldMarker) => {
     if ((await guesses.compareAndSet(refKey, expectedRev, legacyMarkerRow(marker, markerUntil))).applied) return;
@@ -1850,53 +1942,57 @@ async function releaseLegacyHold(
     const refRecord = await guesses.getVersioned(refKey);
     const refMarker = legacyMarkerOf(refRecord?.value);
     if (refMarker?.state === "settled") {
-      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
     }
     if (refMarker?.state === "released" || refMarker?.state === "replaced") {
-      if (refMarker.state === "released" && (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId))) {
-        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+      if (refMarker.state === "released" && ownerMismatch(refMarker.orderId, refMarker.attemptId)) {
+        throw new PluginRouteError(conflictCode, "This hold belongs to a different checkout.", 409);
       }
       const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
-      const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+      if (page.items.some(({ data }) => data.pinned)) await onBeforeDeletePinned?.();
+      const deletedIds = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : [];
       if (refRecord && refRecord.value.until === PINNED_UNTIL) await expireMarker(refRecord.revision, refMarker);
-      return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+      return { ok: true, holdRef, released: deletedIds.length, alreadyReleased: deletedIds.length === 0, releasedRowIds: deletedIds };
     }
 
     const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
     if (!page.items.length && !refMarker && await checkReceiptSettled()) {
-      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
     }
     for (const { data } of page.items) {
-      if (data.pinned && (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId)) {
-        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+      if (data.pinned && ownerMismatch(data.pinned.orderId, data.pinned.attemptId)) {
+        throw new PluginRouteError(conflictCode, "This hold belongs to a different checkout.", 409);
       }
     }
-    if (refMarker?.state === "pinned" && (refMarker.orderId !== orderId || refMarker.attemptId !== attemptId)) {
-      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+    if (refMarker?.state === "pinned" && ownerMismatch(refMarker.orderId, refMarker.attemptId)) {
+      throw new PluginRouteError(conflictCode, "This hold belongs to a different checkout.", 409);
     }
 
-    const marker: LegacyHoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
+    const hasPinned = refMarker?.state === "pinned" || page.items.some(({ data }) => Boolean(data.pinned));
+    if (hasPinned) await onBeforeDeletePinned?.();
+
+    const marker: LegacyHoldMarker = { state: "released", orderId, attemptId: effectiveAttemptId, operationKey, at: nowIso };
     const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, legacyMarkerRow(marker, PINNED_UNTIL));
     if (!marked.applied) {
       const latest = await guesses.getVersioned(refKey);
       const latestMarker = legacyMarkerOf(latest?.value);
       if (latestMarker?.state === "settled") {
-        return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+        return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
       }
       if (latestMarker?.state === "released" || latestMarker?.state === "replaced") {
-        if (latestMarker.state === "released" && (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId))) {
-          throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+        if (latestMarker.state === "released" && ownerMismatch(latestMarker.orderId, latestMarker.attemptId)) {
+          throw new PluginRouteError(conflictCode, "This hold belongs to a different checkout.", 409);
         }
-        const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+        const deletedIds = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : [];
         if (latest && latest.value.until === PINNED_UNTIL) await expireMarker(latest.revision, latestMarker);
-        return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+        return { ok: true, holdRef, released: deletedIds.length, alreadyReleased: deletedIds.length === 0, releasedRowIds: deletedIds };
       }
       throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409, { retryable: true });
     }
 
-    const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+    const deletedIds = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : [];
     await expireMarker(marked.revision, marker);
-    return { ok: true, holdRef, released, alreadyReleased: false };
+    return { ok: true, holdRef, released: deletedIds.length, alreadyReleased: false, releasedRowIds: deletedIds };
   } catch (error) {
     if (error instanceof OverBudget) {
       throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold release exceeded bridge call budget.", 409, { retryable: true });
@@ -2026,8 +2122,20 @@ function parseHoldControl(route: SandboxedRouteContext): HoldControlInput {
   return { orderId, attemptId, operationKey, holdRef };
 }
 
-const sameOwner = (owner: CartEnvelope["owner"], orderId: string, attemptId: string, operationKey: string): boolean =>
-  Boolean(owner && owner.orderId === orderId && owner.attemptId === attemptId && owner.operationKey === operationKey);
+const sameOwner = (
+  owner: CartEnvelope["owner"],
+  orderId: string,
+  attemptId: string | null,
+  operationKey: string,
+  deterministicRef?: string,
+): boolean =>
+  Boolean(
+    owner &&
+      owner.orderId === orderId &&
+      (owner.attemptId ?? null) === attemptId &&
+      owner.operationKey === operationKey &&
+      (deterministicRef === undefined || owner.deterministicRef === undefined || owner.deterministicRef === deterministicRef),
+  );
 
 function pinFailed(message = "No matching hold found to pin."): never {
   throw new PluginRouteError("HOLD_PIN_FAILED", message, 409);
@@ -2037,25 +2145,35 @@ function pinInProgress(): never {
   throw new PluginRouteError("HOLD_PIN_IN_PROGRESS", "Pinning is already in progress for this hold.", 409, { retryable: true });
 }
 
-/**
- * `POST holds/pin`: claims `pinning` on CartEnvelope, freezes every capacity row to `PINNED_UNTIL`,
- * verifies 1:1 frozen rows + fresh clock check `Date.now() < holdDeadline - M`, and commits `pinned`.
- * Any failure inside `pinning` takes a nonce-gated abort (`pinning -> aborting -> deleteMany -> idle`),
- * never leaving `open` with `PINNED_UNTIL` rows.
- */
-export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
-  ok: true;
-  holdRef: string;
-  pinned: true;
-  couponDeadlineAt: number | null;
-  alreadyPinned: boolean;
-}> {
-  const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
+/** `POST holds/capabilities`: negotiates versioned Part 2 checkout hold capabilities and schemas (D5). */
+export async function capabilitiesHold(route: SandboxedRouteContext): Promise<CheckoutHoldCapabilitiesResponse> {
+  if (route.user) throw new PluginRouteError("STORE_ONLY", "Only the store's own code may use this door.", 403);
+  return negotiateCheckoutHoldCapabilities(route.input);
+}
+
+async function checkLinkedReceiptSettled(ctx: PluginContext, orderId: string, holdRef: string): Promise<boolean> {
+  const rKey = `receipt:${await sha256(`${orderId}${String.fromCharCode(0)}${holdRef}`)}`;
+  const rec = await db(ctx).guesses.get(rKey);
+  return isReceiptRecord(rec) && rec.completed && rec.orderId === orderId && rec.ref === holdRef;
+}
+
+async function pinCartHoldCore(
+  ctx: PluginContext,
+  input: { orderId: string; attemptId: string | null; operationKey: string; holdRef: string },
+  deterministicMeta?: DeterministicMeta,
+  sharedGate?: Gate,
+  extraReserve = 0,
+): Promise<{ ok: true; holdRef: string; pinned: true; couponDeadlineAt: number | null; alreadyPinned: boolean }> {
+  const { orderId, attemptId, operationKey, holdRef } = input;
+  const strictPart2 = Boolean(deterministicMeta?.strictPart2);
   const parsed = parseHoldRef(holdRef);
   if (!parsed) {
     const legacyCoupons = parseLegacyHoldRef(holdRef);
-    if (!legacyCoupons) pinFailed("Invalid hold reference.");
-    return pinLegacyHold(ctx, { orderId, attemptId, operationKey, holdRef }, legacyCoupons);
+    if (!legacyCoupons) {
+      if (strictPart2) throw new PluginRouteError("HOLD_CONFLICT", "Invalid linked hold reference.", 409);
+      pinFailed("Invalid hold reference.");
+    }
+    return pinLegacyHold(ctx, input, legacyCoupons, deterministicMeta, sharedGate, extraReserve);
   }
 
   let aborting = false;
@@ -2066,168 +2184,217 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
     cartKey: cartEnvelopeKey(parsed.cartHash),
     rowIds: [] as string[],
   };
-  const gate: Gate = {
+  const prevReserve = sharedGate?.reserve;
+  const gate: Gate = sharedGate ?? {
     used: 0,
     limit: PIN_WORK_LIMIT,
-    reserve: () => (aborting ? 0 : pinState.claimed ? 4 : 0),
   };
-  const inner = metered(ctx, gate);
+  gate.reserve = () => (aborting ? 0 : (pinState.claimed ? 4 : 0) + extraReserve);
+  const inner = sharedGate ? ctx : metered(ctx, gate);
   const { guesses, holds } = db(inner);
   const now = Date.now();
-  const snap = await guesses.getVersioned(pinState.cartKey);
-  if (!snap || !isCartEnvelope(snap.value)) pinFailed();
-  const env = snap.value;
-
-  if (env.generation !== parsed.generation || env.currentRef !== holdRef || !env.couponSnapshot.length) {
-    pinFailed("This hold is no longer active.");
-  }
-
-  if (env.phase === "pinned") {
-    if (!sameOwner(env.owner, orderId, attemptId, operationKey)) {
-      pinFailed("This hold is already pinned to another checkout operation.");
-    }
-    return {
-      ok: true,
-      holdRef,
-      pinned: true,
-      couponDeadlineAt: deadlineFromEnvelope(env, now) ?? null,
-      alreadyPinned: true,
-    };
-  }
-
-  if (env.phase === "pinning") {
-    if (!sameOwner(env.owner, orderId, attemptId, operationKey)) {
-      pinFailed("This hold is already being pinned by another checkout operation.");
-    }
-    if (env.leaseUntil && now < Date.parse(env.leaseUntil)) {
-      pinInProgress();
-    }
-    // Expired pinning lease takeover (D10, Blocker #4).
-    if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
-      // Past skew-adjusted deadline: fence abort -> idle + delete rows.
-      const abortNonce = newNonce();
-      const shortLease = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
-      gate.limit = BRIDGE_CAP;
-      const claimedAbort = await guesses.compareAndSet(pinState.cartKey, snap.revision, {
-        ...env,
-        phase: "aborting" as const,
-        nonce: abortNonce,
-        leaseUntil: shortLease,
-        abortTarget: "idle" as const,
-        until: shortLease,
-      });
-      if (claimedAbort.applied) {
-        const rows = [...new Set([...envelopeRowIds(holdRef, env.couponSnapshot), ...pendingCleanupOf(env)])];
-        if (rows.length) await holds.deleteMany(rows);
-        await guesses.compareAndSet(pinState.cartKey, claimedAbort.revision, toIdleEnvelope(env, now));
-      }
-      pinFailed("This hold expired before it could be pinned.");
-    }
-  } else if (env.phase === "open") {
-    if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
-      pinFailed("This hold expired before it could be pinned.");
-    }
-  } else {
-    pinFailed("This hold cannot be pinned in its current state.");
-  }
-
-  const deadlineMs = Date.parse(env.holdDeadline!);
-  const couponDeadlineAt = deadlineFromEnvelope(env, now) ?? null;
-  const pinNonce = newNonce();
-  const leaseUntil = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
-  const pinningEnv: CartEnvelope = {
-    ...env,
-    phase: "pinning",
-    nonce: pinNonce,
-    leaseUntil,
-    owner: { orderId, attemptId, operationKey },
-    abortTarget: "idle",
-    until: leaseUntil,
+  const reject: (code: string, message: string) => never = (code, message) => {
+    if (strictPart2) throw new PluginRouteError(code, message, 409);
+    pinFailed(message);
   };
-
-  const claimed = await guesses.compareAndSet(pinState.cartKey, snap.revision, pinningEnv);
-  if (!claimed.applied) pinFailed("This hold changed while pinning.");
-
-  pinState.claimed = true;
-  pinState.pinNonce = pinNonce;
-  pinState.pinRev = claimed.revision;
-  pinState.rowIds = envelopeRowIds(holdRef, env.couponSnapshot);
-
   try {
-    // Freeze every expected capacity row to PINNED_UNTIL without recreating missing rows (D9, D10).
-    for (const coupon of env.couponSnapshot) {
-      const rowId = holdRowId(holdRef, coupon.id);
-      const rowSnap = await holds.getVersioned(rowId);
-      if (!rowSnap || rowSnap.value.ref !== holdRef || rowSnap.value.coupon !== coupon.id || rowSnap.value.cart !== parsed.cartHash) {
-        pinFailed("One or more capacity rows for this hold are missing.");
+    const snap = await guesses.getVersioned(pinState.cartKey);
+    if (!snap || !isCartEnvelope(snap.value)) {
+      if (strictPart2) {
+        if (await checkLinkedReceiptSettled(inner, orderId, holdRef)) return reject("ALREADY_CONSUMED", "The linked hold has already been consumed.");
+        const snapDoc = await guesses.get(holdSnapshotKey(holdRef));
+        if (isHoldSnapshotRecord(snapDoc)) return reject("HOLD_FENCED_RELEASED", "The linked hold has already been released.");
       }
-      if (rowSnap.value.until === PINNED_UNTIL) continue;
-      if (Date.parse(rowSnap.value.until) <= Date.now()) {
-        pinFailed("This hold expired before it could be pinned.");
+      return reject("HOLD_CONFLICT", "No matching hold found to pin.");
+    }
+    const env = snap.value;
+
+    if (env.generation !== parsed.generation || env.currentRef !== holdRef || !env.couponSnapshot.length) {
+      if (strictPart2) {
+        if (await checkLinkedReceiptSettled(inner, orderId, holdRef)) return reject("ALREADY_CONSUMED", "The linked hold has already been consumed.");
+        const snapDoc = await guesses.get(holdSnapshotKey(holdRef));
+        if (isHoldSnapshotRecord(snapDoc)) return reject("HOLD_FENCED_RELEASED", "This hold is no longer active.");
       }
-      const froze = await holds.compareAndSet(rowId, rowSnap.revision, { ...rowSnap.value, until: PINNED_UNTIL });
-      if (!froze.applied) {
-        // Re-check once in case a concurrent matching takeover already froze it to PINNED_UNTIL.
-        const retrySnap = await holds.getVersioned(rowId);
-        if (!retrySnap || retrySnap.value.ref !== holdRef || retrySnap.value.until !== PINNED_UNTIL) {
-          pinFailed("This hold changed before pinning completed.");
+      return reject("HOLD_CONFLICT", "This hold is no longer active.");
+    }
+
+    if (env.phase === "settling") {
+      if (strictPart2 && env.owner?.orderId === orderId) {
+        return reject("ALREADY_CONSUMED", "The linked hold is already settling payment.");
+      }
+      return reject("HOLD_CONFLICT", "This hold cannot be pinned in its current state.");
+    }
+
+    if (env.phase === "pinned") {
+      if (!sameOwner(env.owner, orderId, attemptId, operationKey, deterministicMeta?.holdRef)) {
+        return reject("HOLD_CONFLICT", "This hold is already pinned to another checkout operation.");
+      }
+      if (strictPart2 && deterministicMeta && env.owner && !env.owner.deterministicRef) {
+        const attached = await guesses.compareAndSet(pinState.cartKey, snap.revision, {
+          ...env,
+          owner: {
+            ...env.owner,
+            deterministicRef: deterministicMeta.holdRef,
+            deterministicGeneration: deterministicMeta.generation,
+          },
+        });
+        if (!attached.applied) {
+          return reject("HOLD_CONFLICT", "This hold changed while attaching deterministic ownership.");
         }
       }
+      return {
+        ok: true,
+        holdRef,
+        pinned: true,
+        couponDeadlineAt: deadlineFromEnvelope(env, now) ?? null,
+        alreadyPinned: true,
+      };
     }
 
-    // Blocker #3: Exact 1:1 count and presence verification of frozen PINNED_UNTIL rows before committing pinned.
-    const verifiedPage = await holds.query({ where: { ref: holdRef }, limit: 20 });
-    const expectedIds = new Set(env.couponSnapshot.map(c => c.id));
-    if (verifiedPage.hasMore || verifiedPage.items.length !== expectedIds.size) {
-      pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
-    }
-    const seenCoupons = new Set<string>();
-    for (const item of verifiedPage.items) {
-      if (
-        item.id !== holdRowId(holdRef, item.data.coupon) ||
-        !expectedIds.has(item.data.coupon) ||
-        item.data.cart !== parsed.cartHash ||
-        item.data.ref !== holdRef ||
-        (item.data.email ?? null) !== env.emailHash ||
-        item.data.until !== PINNED_UNTIL ||
-        seenCoupons.has(item.data.coupon)
-      ) {
-        pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
+    if (env.phase === "pinning") {
+      if (!sameOwner(env.owner, orderId, attemptId, operationKey, deterministicMeta?.holdRef)) {
+        return reject("HOLD_CONFLICT", "This hold is already being pinned by another checkout operation.");
       }
-      seenCoupons.add(item.data.coupon);
-    }
-    if (seenCoupons.size !== expectedIds.size) {
-      pinFailed("Hold capacity rows failed 1:1 verification before pin commit.");
+      if (env.leaseUntil && now < Date.parse(env.leaseUntil)) {
+        pinInProgress();
+      }
+      // Expired pinning lease takeover (D10, Blocker #4).
+      if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
+        // Past skew-adjusted deadline: fence abort -> idle + delete rows.
+        const abortNonce = newNonce();
+        const shortLease = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
+        if (!sharedGate) gate.limit = BRIDGE_CAP;
+        const claimedAbort = await guesses.compareAndSet(pinState.cartKey, snap.revision, {
+          ...env,
+          phase: "aborting" as const,
+          nonce: abortNonce,
+          leaseUntil: shortLease,
+          abortTarget: "idle" as const,
+          until: shortLease,
+        });
+        if (claimedAbort.applied) {
+          const rows = [...new Set([...envelopeRowIds(holdRef, env.couponSnapshot), ...pendingCleanupOf(env)])];
+          if (rows.length) await holds.deleteMany(rows);
+          await guesses.compareAndSet(pinState.cartKey, claimedAbort.revision, toIdleEnvelope(env, now));
+        }
+        return reject("HOLD_CONFLICT", "This hold expired before it could be pinned.");
+      }
+    } else if (env.phase === "open") {
+      if (!env.holdDeadline || now >= Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS) {
+        return reject("HOLD_CONFLICT", "This hold expired before it could be pinned.");
+      }
+    } else {
+      return reject("HOLD_CONFLICT", "This hold cannot be pinned in its current state.");
     }
 
-    // D9: Fresh clock check right before committing pinned.
-    const freshNow = Date.now();
-    if (freshNow >= deadlineMs - CLOCK_SKEW_MARGIN_MS || freshNow >= Date.parse(leaseUntil)) {
-      pinFailed("This hold expired before pinning could commit.");
-    }
+    const deadlineMs = Date.parse(env.holdDeadline!);
+    const couponDeadlineAt = deadlineFromEnvelope(env, now) ?? null;
+    const pinNonce = newNonce();
+    const leaseUntil = new Date(now + TRANSITIONAL_LEASE_MS).toISOString();
+    const pinningEnv: CartEnvelope = {
+      ...env,
+      phase: "pinning",
+      nonce: pinNonce,
+      leaseUntil,
+      owner: {
+        orderId,
+        ...(attemptId !== null ? { attemptId } : {}),
+        operationKey,
+        ...(deterministicMeta ? { deterministicRef: deterministicMeta.holdRef, deterministicGeneration: deterministicMeta.generation } : {}),
+      },
+      abortTarget: "idle",
+      until: leaseUntil,
+    };
 
-    const committed = await guesses.compareAndSet(pinState.cartKey, pinState.pinRev, {
-      ...pinningEnv,
-      phase: "pinned" as const,
-      nonce: null,
-      leaseUntil: null,
-      abortTarget: undefined,
-      until: PINNED_UNTIL,
-    });
-    if (!committed.applied) {
-      pinFailed("This hold changed before pinning could commit.");
+    const claimed = await guesses.compareAndSet(pinState.cartKey, snap.revision, pinningEnv);
+    if (!claimed.applied) return reject("HOLD_CONFLICT", "This hold changed while pinning.");
+
+    pinState.claimed = true;
+    pinState.pinNonce = pinNonce;
+    pinState.pinRev = claimed.revision;
+    pinState.rowIds = envelopeRowIds(holdRef, env.couponSnapshot);
+
+    try {
+      // Freeze every expected capacity row to PINNED_UNTIL without recreating missing rows (D9, D10).
+      for (const coupon of env.couponSnapshot) {
+        const rowId = holdRowId(holdRef, coupon.id);
+        const rowSnap = await holds.getVersioned(rowId);
+        if (!rowSnap || rowSnap.value.ref !== holdRef || rowSnap.value.coupon !== coupon.id || rowSnap.value.cart !== parsed.cartHash) {
+          return reject("HOLD_CONFLICT", "One or more capacity rows for this hold are missing.");
+        }
+        if (rowSnap.value.until === PINNED_UNTIL) continue;
+        if (Date.parse(rowSnap.value.until) <= Date.now()) {
+          return reject("HOLD_CONFLICT", "This hold expired before it could be pinned.");
+        }
+        const froze = await holds.compareAndSet(rowId, rowSnap.revision, { ...rowSnap.value, until: PINNED_UNTIL });
+        if (!froze.applied) {
+          // Re-check once in case a concurrent matching takeover already froze it to PINNED_UNTIL.
+          const retrySnap = await holds.getVersioned(rowId);
+          if (!retrySnap || retrySnap.value.ref !== holdRef || retrySnap.value.until !== PINNED_UNTIL) {
+            return reject("HOLD_CONFLICT", "This hold changed before pinning completed.");
+          }
+        }
+      }
+
+      // Blocker #3: Exact 1:1 count and presence verification of frozen PINNED_UNTIL rows before committing pinned.
+      const verifiedPage = await holds.query({ where: { ref: holdRef }, limit: 20 });
+      const expectedIds = new Set(env.couponSnapshot.map(c => c.id));
+      if (verifiedPage.hasMore || verifiedPage.items.length !== expectedIds.size) {
+        return reject("HOLD_CONFLICT", "Hold capacity rows failed 1:1 verification before pin commit.");
+      }
+      const seenCoupons = new Set<string>();
+      for (const item of verifiedPage.items) {
+        if (
+          item.id !== holdRowId(holdRef, item.data.coupon) ||
+          !expectedIds.has(item.data.coupon) ||
+          item.data.cart !== parsed.cartHash ||
+          item.data.ref !== holdRef ||
+          (item.data.email ?? null) !== env.emailHash ||
+          item.data.until !== PINNED_UNTIL ||
+          seenCoupons.has(item.data.coupon)
+        ) {
+          return reject("HOLD_CONFLICT", "Hold capacity rows failed 1:1 verification before pin commit.");
+        }
+        seenCoupons.add(item.data.coupon);
+      }
+      if (seenCoupons.size !== expectedIds.size) {
+        return reject("HOLD_CONFLICT", "Hold capacity rows failed 1:1 verification before pin commit.");
+      }
+
+      // D9: Fresh clock check right before committing pinned.
+      const freshNow = Date.now();
+      if (freshNow >= deadlineMs - CLOCK_SKEW_MARGIN_MS || freshNow >= Date.parse(leaseUntil)) {
+        return reject("HOLD_CONFLICT", "This hold expired before pinning could commit.");
+      }
+
+      const committed = await guesses.compareAndSet(pinState.cartKey, pinState.pinRev, {
+        ...pinningEnv,
+        phase: "pinned" as const,
+        nonce: null,
+        leaseUntil: null,
+        abortTarget: undefined,
+        until: PINNED_UNTIL,
+      });
+      if (!committed.applied) {
+        return reject("HOLD_CONFLICT", "This hold changed before pinning could commit.");
+      }
+      pinState.claimed = false;
+      return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: false };
+    } catch (error) {
+      // Blocker #4: Nonce-gated abort. CAS losers touch zero capacity rows.
+      if (pinState.claimed) {
+        aborting = true;
+        if (!sharedGate) gate.limit = BRIDGE_CAP;
+        await abortPinningIfOwner(inner, pinState).catch(() => {});
+      }
+      if (error instanceof OverBudget) {
+        if (strictPart2) throw new PluginRouteError("HOLD_PIN_IN_PROGRESS", "Pinning exceeded bridge call budget.", 409, { retryable: true });
+        pinFailed("Pinning exceeded bridge call budget.");
+      }
+      throw error;
     }
-    pinState.claimed = false;
-    return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: false };
-  } catch (error) {
-    // Blocker #4: Nonce-gated abort. CAS losers touch zero capacity rows.
-    if (pinState.claimed) {
-      aborting = true;
-      gate.limit = BRIDGE_CAP;
-      await abortPinningIfOwner(inner, pinState).catch(() => {});
-    }
-    if (error instanceof OverBudget) pinFailed("Pinning exceeded bridge call budget.");
-    throw error;
+  } finally {
+    if (sharedGate) gate.reserve = prevReserve;
   }
 }
 
@@ -2259,43 +2426,42 @@ async function abortPinningIfOwner(
   await guesses.compareAndSet(state.cartKey, claimedAbort.revision, toIdleEnvelope(env, nowMs));
 }
 
-/**
- * `POST holds/release`: idempotently releases a hold by exact `holdRef` and matching owner via
- * CartEnvelope `releasing -> idle` + `holds.deleteMany`, gated under `Gate(30)` (D11, D15).
- */
-export async function releaseHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<{
+async function releaseCartHoldCore(
+  ctx: PluginContext,
+  input: { orderId: string; attemptId: string | null; operationKey: string; holdRef: string },
+  strictPart2 = false,
+  sharedGate?: Gate,
+  onBeforeDeletePinned?: () => Promise<void>,
+): Promise<{
   ok: true;
   holdRef: string;
   released: number;
   alreadyReleased: boolean;
   settled?: boolean;
+  releasedRowIds: string[];
 }> {
-  const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
-  const gate: Gate = { used: 0, limit: BRIDGE_CAP };
-  const inner = metered(ctx, gate);
+  const { orderId, attemptId, operationKey, holdRef } = input;
+  const inner = sharedGate ? ctx : metered(ctx, { used: 0, limit: BRIDGE_CAP });
   const { guesses, holds } = db(inner);
 
-  const checkReceiptSettled = async (): Promise<boolean> => {
-    const rKey = `receipt:${await sha256(`${orderId}\0${holdRef}`)}`;
-    const rec = await guesses.get(rKey);
-    return isReceiptRecord(rec) && rec.completed && rec.orderId === orderId && rec.ref === holdRef;
-  };
+  const checkReceiptSettled = () => checkLinkedReceiptSettled(inner, orderId, holdRef);
 
   const parsed = parseHoldRef(holdRef);
   if (!parsed) {
     const legacyCoupons = parseLegacyHoldRef(holdRef);
     if (legacyCoupons) {
-      return releaseLegacyHold(inner, { orderId, attemptId, operationKey, holdRef }, checkReceiptSettled);
+      const legacyRes = await releaseLegacyHold(inner, input, checkReceiptSettled, strictPart2, onBeforeDeletePinned);
+      return { ...legacyRes, releasedRowIds: legacyRes.releasedRowIds ?? [] };
     }
-    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-    return { ok: true, holdRef, released: 0, alreadyReleased: true };
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, releasedRowIds: [] };
   }
 
   const cartKey = cartEnvelopeKey(parsed.cartHash);
   const snap = await guesses.getVersioned(cartKey);
   if (!snap || !isCartEnvelope(snap.value)) {
-    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-    return { ok: true, holdRef, released: 0, alreadyReleased: true };
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, releasedRowIds: [] };
   }
 
   const env = snap.value;
@@ -2314,21 +2480,25 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
         await guesses.compareAndSet(cartKey, snap.revision, withoutPendingCleanup(env)).catch(() => {});
       }
     }
-    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-    return { ok: true, holdRef, released: drained, alreadyReleased: drained === 0 };
+    if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
+    return { ok: true, holdRef, released: drained, alreadyReleased: drained === 0, releasedRowIds: drained ? pending : [] };
   }
 
-  if (env.owner && (env.owner.orderId !== orderId || (env.owner.attemptId !== undefined && env.owner.attemptId !== attemptId))) {
-    throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+  if (env.owner && (env.owner.orderId !== orderId || (attemptId !== null && env.owner.attemptId !== undefined && env.owner.attemptId !== attemptId))) {
+    throw new PluginRouteError(strictPart2 ? "HOLD_CONFLICT" : "HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
   }
 
   if (env.phase === "settling") {
-    return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true, releasedRowIds: [] };
   }
 
   const nowMs = Date.now();
   if (env.phase === "releasing" && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold release is already in progress.", 409, { retryable: true });
+  }
+
+  if (env.phase === "pinned" || env.phase === "pinning") {
+    await onBeforeDeletePinned?.();
   }
 
   const relNonce = newNonce();
@@ -2338,7 +2508,7 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
     phase: "releasing" as const,
     nonce: relNonce,
     leaseUntil,
-    owner: env.owner ?? { orderId, attemptId, operationKey },
+    owner: env.owner ?? { orderId, ...(attemptId !== null ? { attemptId } : {}), operationKey },
     until: leaseUntil,
   });
   if (!claimed.applied) {
@@ -2356,5 +2526,636 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
   if (!idleCas.applied) {
     throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while finishing release.", 409, { retryable: true });
   }
-  return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+  return { ok: true, holdRef, released, alreadyReleased: released === 0, releasedRowIds: released ? rowIds : [] };
+}
+
+function rejectDeterministic(code: string, message: string): never {
+  throw new PluginRouteError(code, message, 409);
+}
+
+function evaluateDeterministicPin(
+  existing: DeterministicHoldRecord | null,
+  norm: NormalizedDeterministicHoldInput,
+):
+  | { kind: "idempotent"; slot: DeterministicHoldSlot; consumed: boolean }
+  | { kind: "proceed" } {
+  const existingSlot = findDeterministicSlot(existing, norm.generation);
+  if (existingSlot !== null) {
+    if (existingSlot.status === "not_held") {
+      rejectDeterministic("HOLD_FENCED_NOT_HELD", "This checkout hold generation was already fenced by a prior not-held release.");
+    }
+    if (existingSlot.status === "released") {
+      rejectDeterministic("HOLD_FENCED_RELEASED", "This checkout hold generation was already released.");
+    }
+    const exactRetry =
+      existingSlot.pinOperationKey === norm.operationKey &&
+      existingSlot.holdRef === norm.holdRef &&
+      existingSlot.attemptId === norm.attemptId &&
+      existingSlot.linkedHoldRef === norm.linkedHoldRef;
+    if (existingSlot.status === "consumed") {
+      if (exactRetry && existingSlot.pinReceipt !== null) {
+        return { kind: "idempotent", slot: existingSlot, consumed: true };
+      }
+      rejectDeterministic("ALREADY_CONSUMED", "This checkout hold generation was already consumed.");
+    }
+    if (exactRetry && existingSlot.pinReceipt !== null) {
+      return { kind: "idempotent", slot: existingSlot, consumed: false };
+    }
+    rejectDeterministic("HOLD_CONFLICT", "This checkout hold generation is already pinned with different parameters.");
+  }
+
+  if (existing !== null) {
+    if (existing.pendingLinks?.some(p => p.generation < norm.generation)) {
+      rejectDeterministic(
+        "UNRESOLVED_RELEASE_OBLIGATION",
+        "Cannot supersede ownership while an earlier generation has an unresolved pending pin obligation.",
+      );
+    }
+    if (existing.currentGeneration >= 0 && norm.generation < existing.currentGeneration) {
+      rejectDeterministic("STALE_GENERATION", "A newer generation already owns this checkout hold.");
+    }
+    if (existing.currentGeneration >= 0 && norm.generation > existing.currentGeneration) {
+      if (existing.status === "consumed") {
+        rejectDeterministic("ALREADY_CONSUMED", "Cannot supersede a checkout hold that was already consumed by payment.");
+      }
+      if (existing.status === "pinned" || existing.releaseObligated) {
+        rejectDeterministic(
+          "UNRESOLVED_RELEASE_OBLIGATION",
+          "Cannot supersede ownership while an earlier generation has unresolved release obligations.",
+        );
+      }
+    }
+  }
+  return { kind: "proceed" };
+}
+
+async function pinDeterministicHold(ctx: PluginContext, gate: Gate, norm: NormalizedDeterministicHoldInput) {
+  const dKey = await deterministicHoldKey(norm.orderId, norm.holdKind);
+  const { guesses } = db(ctx);
+
+  const initialSnap = await guesses.getVersioned(dKey);
+  const initialRecord = initialSnap && isDeterministicHoldRecord(initialSnap.value) ? initialSnap.value : null;
+  const evalInit = evaluateDeterministicPin(initialRecord, norm);
+  if (evalInit.kind === "idempotent") {
+    return {
+      ok: true as const,
+      outcome: "pinned" as const,
+      orderId: norm.orderId,
+      generation: norm.generation,
+      holdKind: norm.holdKind,
+      holdRef: evalInit.slot.holdRef,
+      alreadyPinned: true,
+      ...(evalInit.consumed ? { consumed: true } : {}),
+      couponDeadlineAt: evalInit.slot.couponDeadlineAt,
+      receipt: evalInit.slot.pinReceipt!,
+    };
+  }
+
+  if (norm.linkedHoldRef !== null && parseHoldRef(norm.linkedHoldRef) === null && parseLegacyHoldRef(norm.linkedHoldRef) === null) {
+    bad("linkedHoldRef must be a valid coupon hold reference.");
+  }
+
+  let couponDeadlineAt: number | null = null;
+  let didPinLinked = false;
+  let pendingRecordedRev: string | null = null;
+  let pendingCreatedNew = false;
+
+  if (norm.linkedHoldRef !== null) {
+    // Record pending link before pinning linked CartEnvelope so crash recovery or concurrent release discovers it.
+    let linkedRecorded = false;
+    for (let tries = 0; tries < 4; tries++) {
+      const snap = tries === 0 ? initialSnap : await guesses.getVersioned(dKey);
+      const rec = snap && isDeterministicHoldRecord(snap.value) ? snap.value : null;
+      const evaluated = evaluateDeterministicPin(rec, norm);
+      if (evaluated.kind === "idempotent") {
+        return {
+          ok: true as const,
+          outcome: "pinned" as const,
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdKind: norm.holdKind,
+          holdRef: evaluated.slot.holdRef,
+          alreadyPinned: true,
+          ...(evaluated.consumed ? { consumed: true } : {}),
+          couponDeadlineAt: evaluated.slot.couponDeadlineAt,
+          receipt: evaluated.slot.pinReceipt!,
+        };
+      }
+      const existingPending = rec?.pendingLinks?.find(p => p.generation === norm.generation);
+      if (existingPending) {
+        if (
+          existingPending.holdRef !== norm.holdRef ||
+          existingPending.linkedHoldRef !== norm.linkedHoldRef ||
+          existingPending.attemptId !== norm.attemptId ||
+          existingPending.operationKey !== norm.operationKey
+        ) {
+          rejectDeterministic("HOLD_CONFLICT", "Another pin with different parameters is already pending for this generation.");
+        }
+        linkedRecorded = true;
+        break;
+      }
+      const nextPending = [
+        ...(rec?.pendingLinks ?? []),
+        {
+          generation: norm.generation,
+          holdRef: norm.holdRef,
+          linkedHoldRef: norm.linkedHoldRef,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+        },
+      ];
+      const base: DeterministicHoldRecord = rec ?? {
+        kind: "dhold",
+        orderId: norm.orderId,
+        holdKind: norm.holdKind,
+        currentGeneration: -1,
+        holdRef: norm.holdRef,
+        attemptId: norm.attemptId,
+        operationKey: norm.operationKey,
+        linkedHoldRef: null,
+        status: "not_held",
+        releaseObligated: false,
+        version: 0,
+        updatedAt: new Date().toISOString(),
+        slots: [],
+        until: PINNED_UNTIL,
+      };
+      const cas = await guesses.compareAndSet(dKey, snap?.revision ?? null, { ...base, pendingLinks: nextPending });
+      if (cas.applied) {
+        linkedRecorded = true;
+        pendingRecordedRev = cas.revision;
+        pendingCreatedNew = rec === null;
+        break;
+      }
+    }
+    if (!linkedRecorded) contention();
+
+    try {
+      const linkedPin = await pinCartHoldCore(
+        ctx,
+        {
+          orderId: norm.orderId,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+          holdRef: norm.linkedHoldRef,
+        },
+        { holdRef: norm.holdRef, generation: norm.generation, strictPart2: true },
+        gate,
+        pendingRecordedRev ? (pendingCreatedNew ? 1 : 2) : 0,
+      );
+      couponDeadlineAt = linkedPin.couponDeadlineAt;
+      didPinLinked = !linkedPin.alreadyPinned;
+    } catch (error) {
+      // Remove pending link if linked hold failed to pin (using recorded revision first so 1 call suffices).
+      gate.reserve = undefined;
+      if (pendingCreatedNew && pendingRecordedRev) {
+        const del = await guesses.compareAndDelete(dKey, pendingRecordedRev).catch(() => ({ applied: false }));
+        if (del.applied) throw error;
+      }
+      for (let tries = 0; tries < 3; tries++) {
+        const snap = await guesses.getVersioned(dKey);
+        const rec = snap && isDeterministicHoldRecord(snap.value) ? snap.value : null;
+        if (!rec) break;
+        const cleaned = withoutPendingLink(rec.pendingLinks, norm.generation);
+        if (rec.version === 0 && rec.slots.length === 0 && !cleaned) {
+          if ((await guesses.compareAndDelete(dKey, snap!.revision)).applied) break;
+        } else {
+          const next: DeterministicHoldRecord = { ...rec };
+          if (cleaned) next.pendingLinks = cleaned;
+          else delete next.pendingLinks;
+          if ((await guesses.compareAndSet(dKey, snap!.revision, next)).applied) break;
+        }
+      }
+      throw error;
+    }
+  }
+
+  for (let tries = 0; tries < 4; tries++) {
+    const snap = tries === 0 && norm.linkedHoldRef === null ? initialSnap : await guesses.getVersioned(dKey);
+    const rec = snap && isDeterministicHoldRecord(snap.value) ? snap.value : null;
+    try {
+      const evaluated = evaluateDeterministicPin(rec, norm);
+      if (evaluated.kind === "idempotent") {
+        return {
+          ok: true as const,
+          outcome: "pinned" as const,
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdKind: norm.holdKind,
+          holdRef: evaluated.slot.holdRef,
+          alreadyPinned: true,
+          ...(evaluated.consumed ? { consumed: true } : {}),
+          couponDeadlineAt: evaluated.slot.couponDeadlineAt,
+          receipt: evaluated.slot.pinReceipt!,
+        };
+      }
+    } catch (rejection) {
+      if (didPinLinked && norm.linkedHoldRef !== null) {
+        await releaseCartHoldCore(ctx, {
+          orderId: norm.orderId,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+          holdRef: norm.linkedHoldRef,
+        }, true, gate).catch(() => {});
+      }
+      throw rejection;
+    }
+
+    const committedAt = new Date().toISOString();
+    const ownershipVersion = (rec?.version ?? 0) + 1;
+    const pinReceipt: CheckoutHoldPinReceipt = buildPinReceipt(norm, committedAt, ownershipVersion);
+    const nextSlot: DeterministicHoldSlot = {
+      generation: norm.generation,
+      holdRef: norm.holdRef,
+      attemptId: norm.attemptId,
+      linkedHoldRef: norm.linkedHoldRef,
+      couponDeadlineAt,
+      pinOperationKey: norm.operationKey,
+      releaseOperationKey: null,
+      consumeOperationKey: null,
+      status: "pinned",
+      pinReceipt,
+      terminalReceipt: null,
+    };
+    const cleanedPending = withoutPendingLink(rec?.pendingLinks, norm.generation);
+    const nextRecord: DeterministicHoldRecord = {
+      kind: "dhold",
+      orderId: norm.orderId,
+      holdKind: norm.holdKind,
+      currentGeneration: norm.generation,
+      holdRef: norm.holdRef,
+      attemptId: norm.attemptId,
+      operationKey: norm.operationKey,
+      linkedHoldRef: norm.linkedHoldRef,
+      status: "pinned",
+      releaseObligated: true,
+      version: ownershipVersion,
+      updatedAt: committedAt,
+      slots: upsertDeterministicSlot(rec?.slots ?? [], nextSlot),
+      ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+      until: PINNED_UNTIL,
+    };
+    const cas = await guesses.compareAndSet(dKey, snap?.revision ?? null, nextRecord);
+    if (cas.applied) {
+      return {
+        ok: true as const,
+        outcome: "pinned" as const,
+        orderId: norm.orderId,
+        generation: norm.generation,
+        holdKind: norm.holdKind,
+        holdRef: norm.holdRef,
+        alreadyPinned: false,
+        couponDeadlineAt,
+        receipt: pinReceipt,
+      };
+    }
+  }
+  if (didPinLinked && norm.linkedHoldRef !== null) {
+    await releaseCartHoldCore(ctx, {
+      orderId: norm.orderId,
+      attemptId: norm.attemptId,
+      operationKey: norm.operationKey,
+      holdRef: norm.linkedHoldRef,
+    }, true, gate).catch(() => {});
+  }
+  contention();
+}
+
+async function releaseDeterministicHold(ctx: PluginContext, gate: Gate, norm: NormalizedDeterministicHoldInput) {
+  const dKey = await deterministicHoldKey(norm.orderId, norm.holdKind);
+  const { guesses } = db(ctx);
+
+  for (let tries = 0; tries < 4; tries++) {
+    let snap = await guesses.getVersioned(dKey);
+    const existing = snap && isDeterministicHoldRecord(snap.value) ? snap.value : null;
+
+    const hasPendingForGen = Boolean(existing?.pendingLinks?.some(p => p.generation === norm.generation));
+    if (existing !== null && !hasPendingForGen && existing.currentGeneration >= 0 && norm.generation < existing.currentGeneration) {
+      rejectDeterministic("STALE_GENERATION", "Cannot release a stale checkout hold generation.");
+    }
+
+    const existingSlot = findDeterministicSlot(existing, norm.generation);
+    if (existingSlot !== null) {
+      if (existingSlot.holdRef !== norm.holdRef) {
+        rejectDeterministic("HOLD_CONFLICT", "Release holdRef does not match the recorded hold.");
+      }
+      if (norm.attemptId !== null && existingSlot.attemptId !== null && existingSlot.attemptId !== norm.attemptId) {
+        rejectDeterministic("HOLD_CONFLICT", "Release attemptId does not match the recorded hold.");
+      }
+      if (existingSlot.status === "consumed") {
+        rejectDeterministic("ALREADY_CONSUMED", "Cannot release a hold that has already been consumed by payment.");
+      }
+      if (existingSlot.status === "released" || existingSlot.status === "not_held") {
+        const terminal = existingSlot.terminalReceipt;
+        if (!terminal || (terminal.outcome !== "released" && terminal.outcome !== "not-held")) {
+          throw new Error("Released checkout hold slot is missing its durable receipt.");
+        }
+        return {
+          ok: true as const,
+          outcome: terminal.outcome,
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdKind: norm.holdKind,
+          holdRef: existingSlot.holdRef,
+          alreadyReleased: true,
+          notHeld: terminal.outcome === "not-held",
+          released: 0,
+          receipt: terminal as CheckoutHoldReleaseReceipt | CheckoutHoldNotHeldReceipt,
+        };
+      }
+
+      // Slot is `pinned`: release any linked CartEnvelope/legacy hold rows first, checking for concurrent settlement.
+      let releasedCount = 0;
+      let releasedRowIds: string[] = [];
+      if (existingSlot.linkedHoldRef !== null) {
+        const linkedRel = await releaseCartHoldCore(ctx, {
+          orderId: norm.orderId,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+          holdRef: existingSlot.linkedHoldRef,
+        }, true, gate);
+        if (linkedRel.settled) {
+          await markDeterministicHoldConsumed(ctx, {
+            orderId: norm.orderId,
+            generation: norm.generation,
+            holdRef: existingSlot.holdRef,
+            linkedHoldRef: existingSlot.linkedHoldRef,
+            operationKey: norm.orderId,
+            committedAt: new Date().toISOString(),
+          });
+          rejectDeterministic("ALREADY_CONSUMED", "Cannot release a hold that has already been consumed by payment.");
+        }
+        releasedCount = linkedRel.released;
+        releasedRowIds = linkedRel.releasedRowIds;
+      }
+
+      const releasedAt = new Date().toISOString();
+      const nextVersion = (existing?.version ?? 0) + 1;
+      const releaseReceipt = buildReleaseReceipt(norm, existingSlot.linkedHoldRef, releasedRowIds, releasedAt, nextVersion);
+      const nextSlot: DeterministicHoldSlot = {
+        ...existingSlot,
+        releaseOperationKey: norm.operationKey,
+        status: "released",
+        terminalReceipt: releaseReceipt,
+      };
+      const cleanedPending = withoutPendingLink(existing?.pendingLinks, norm.generation);
+      const nextRecord: DeterministicHoldRecord = {
+        kind: "dhold",
+        orderId: norm.orderId,
+        holdKind: norm.holdKind,
+        currentGeneration: norm.generation,
+        holdRef: existingSlot.holdRef,
+        attemptId: existingSlot.attemptId ?? norm.attemptId,
+        operationKey: norm.operationKey,
+        linkedHoldRef: existingSlot.linkedHoldRef,
+        status: "released",
+        releaseObligated: false,
+        version: nextVersion,
+        updatedAt: releasedAt,
+        slots: upsertDeterministicSlot(existing?.slots ?? [], nextSlot),
+        ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+        until: PINNED_UNTIL,
+      };
+      const cas = await guesses.compareAndSet(dKey, snap?.revision ?? null, nextRecord);
+      if (cas.applied) {
+        return {
+          ok: true as const,
+          outcome: "released" as const,
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdKind: norm.holdKind,
+          holdRef: existingSlot.holdRef,
+          alreadyReleased: false,
+          notHeld: false,
+          released: releasedCount,
+          receipt: releaseReceipt,
+        };
+      }
+      continue;
+    }
+
+    // No slot exists yet for `(orderId, generation, kind)`.
+    if (existing !== null && existing.currentGeneration >= 0 && existing.status === "consumed") {
+      rejectDeterministic("ALREADY_CONSUMED", "Cannot release a hold for an order that was already consumed.");
+    }
+
+    const pendingLink = existing?.pendingLinks?.find(p => p.generation === norm.generation);
+    let pendingWasPinned = Boolean(pendingLink?.wasPinned);
+    let releasedCount = 0;
+    let releasedRowIds: string[] = [];
+    if (pendingLink && existing) {
+      class PendingLinkContentionError extends Error {}
+      const markPendingPinned = async () => {
+        if (pendingLink.wasPinned) return;
+        if (!snap) throw new PendingLinkContentionError();
+        const latestRec = isDeterministicHoldRecord(snap.value) ? snap.value : null;
+        if (!latestRec?.pendingLinks) throw new PendingLinkContentionError();
+        const updatedLinks = latestRec.pendingLinks.map(link =>
+          link.generation === norm.generation ? { ...link, wasPinned: true } : link,
+        );
+        const marked = await guesses.compareAndSet(dKey, snap.revision, { ...latestRec, pendingLinks: updatedLinks });
+        if (!marked.applied) throw new PendingLinkContentionError();
+        snap = { value: { ...latestRec, pendingLinks: updatedLinks }, revision: marked.revision };
+        pendingWasPinned = true;
+      };
+      let linkedRel: Awaited<ReturnType<typeof releaseCartHoldCore>>;
+      try {
+        linkedRel = await releaseCartHoldCore(ctx, {
+          orderId: norm.orderId,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+          holdRef: pendingLink.linkedHoldRef,
+        }, true, gate, markPendingPinned);
+      } catch (error) {
+        if (error instanceof PendingLinkContentionError) continue;
+        throw error;
+      }
+      if (linkedRel.settled) {
+        await markDeterministicHoldConsumed(ctx, {
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdRef: norm.holdRef,
+          linkedHoldRef: pendingLink.linkedHoldRef,
+          operationKey: norm.orderId,
+          committedAt: new Date().toISOString(),
+        });
+        rejectDeterministic("ALREADY_CONSUMED", "Cannot release a hold that has already been consumed by payment.");
+      }
+      if (linkedRel.released > 0) {
+        pendingWasPinned = true;
+        releasedCount = linkedRel.released;
+        releasedRowIds = linkedRel.releasedRowIds;
+      }
+    }
+
+    const latestRec = snap && isDeterministicHoldRecord(snap.value) ? snap.value : existing;
+    const recordedAt = new Date().toISOString();
+    const hasEarlierPending = Boolean(latestRec?.pendingLinks?.some(p => p.generation < norm.generation));
+    const keepPinnedOwner =
+      latestRec !== null &&
+      ((latestRec.currentGeneration >= 0 && (latestRec.status === "pinned" || latestRec.releaseObligated)) ||
+        hasEarlierPending);
+    const nextVersion = keepPinnedOwner ? latestRec.version : (latestRec?.version ?? 0) + 1;
+    const cleanedPending = withoutPendingLink(latestRec?.pendingLinks, norm.generation);
+
+    if (pendingWasPinned && pendingLink) {
+      const releaseReceipt = buildReleaseReceipt(norm, pendingLink.linkedHoldRef, releasedRowIds, recordedAt, nextVersion);
+      const nextSlot: DeterministicHoldSlot = {
+        generation: norm.generation,
+        holdRef: norm.holdRef,
+        attemptId: norm.attemptId,
+        linkedHoldRef: pendingLink.linkedHoldRef,
+        couponDeadlineAt: null,
+        pinOperationKey: pendingLink.operationKey,
+        releaseOperationKey: norm.operationKey,
+        consumeOperationKey: null,
+        status: "released",
+        pinReceipt: null,
+        terminalReceipt: releaseReceipt,
+      };
+      const nextRecord: DeterministicHoldRecord = keepPinnedOwner
+        ? {
+            ...latestRec,
+            slots: upsertDeterministicSlot(latestRec.slots, nextSlot),
+            ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+          }
+        : {
+            kind: "dhold",
+            orderId: norm.orderId,
+            holdKind: norm.holdKind,
+            currentGeneration: norm.generation,
+            holdRef: norm.holdRef,
+            attemptId: norm.attemptId,
+            operationKey: norm.operationKey,
+            linkedHoldRef: pendingLink.linkedHoldRef,
+            status: "released",
+            releaseObligated: false,
+            version: nextVersion,
+            updatedAt: recordedAt,
+            slots: upsertDeterministicSlot(latestRec?.slots ?? [], nextSlot),
+            ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+            until: PINNED_UNTIL,
+          };
+      if ("pendingLinks" in nextRecord && !cleanedPending) delete nextRecord.pendingLinks;
+      const cas = await guesses.compareAndSet(dKey, snap?.revision ?? null, nextRecord);
+      if (cas.applied) {
+        return {
+          ok: true as const,
+          outcome: "released" as const,
+          orderId: norm.orderId,
+          generation: norm.generation,
+          holdKind: norm.holdKind,
+          holdRef: norm.holdRef,
+          alreadyReleased: false,
+          notHeld: false,
+          released: releasedCount,
+          receipt: releaseReceipt,
+        };
+      }
+      continue;
+    }
+
+    // Durable `not-held` tombstone fencing late `holds/pin` for this exact `(orderId, generation, kind)`.
+    const notHeldReceipt: CheckoutHoldNotHeldReceipt = buildNotHeldReceipt(norm, recordedAt, nextVersion);
+    const nextSlot: DeterministicHoldSlot = {
+      generation: norm.generation,
+      holdRef: norm.holdRef,
+      attemptId: norm.attemptId,
+      linkedHoldRef: null,
+      couponDeadlineAt: null,
+      pinOperationKey: null,
+      releaseOperationKey: norm.operationKey,
+      consumeOperationKey: null,
+      status: "not_held",
+      pinReceipt: null,
+      terminalReceipt: notHeldReceipt,
+    };
+    const nextRecord: DeterministicHoldRecord = keepPinnedOwner
+      ? {
+          ...latestRec,
+          slots: upsertDeterministicSlot(latestRec.slots, nextSlot),
+          ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+        }
+      : {
+          kind: "dhold",
+          orderId: norm.orderId,
+          holdKind: norm.holdKind,
+          currentGeneration: norm.generation,
+          holdRef: norm.holdRef,
+          attemptId: norm.attemptId,
+          operationKey: norm.operationKey,
+          linkedHoldRef: null,
+          status: "not_held",
+          releaseObligated: false,
+          version: nextVersion,
+          updatedAt: recordedAt,
+          slots: upsertDeterministicSlot(latestRec?.slots ?? [], nextSlot),
+          ...(cleanedPending ? { pendingLinks: cleanedPending } : {}),
+          until: PINNED_UNTIL,
+        };
+    if ("pendingLinks" in nextRecord && !cleanedPending) delete nextRecord.pendingLinks;
+    const cas = await guesses.compareAndSet(dKey, snap?.revision ?? null, nextRecord);
+    if (cas.applied) {
+      return {
+        ok: true as const,
+        outcome: "not-held" as const,
+        orderId: norm.orderId,
+        generation: norm.generation,
+        holdKind: norm.holdKind,
+        holdRef: norm.holdRef,
+        alreadyReleased: false,
+        notHeld: true,
+        released: 0,
+        receipt: notHeldReceipt,
+      };
+    }
+  }
+  contention();
+}
+
+/**
+ * `POST holds/pin`: supports both Part 2 deterministic `(orderId, generation, kind)` hold refs (`dkh1:coupon:...`)
+ * with monotonic generation fencing and Part 1 CartEnvelope (`h1.`) / legacy (`h_`) hold refs.
+ */
+export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<unknown> {
+  const input = storeOnly(route);
+  if (isDeterministicHoldInput(input)) {
+    const norm = normalizePinDeterministicHoldInput(input);
+    const gate: Gate = { used: 0, limit: BRIDGE_CAP };
+    const inner = metered(ctx, gate);
+    try {
+      return await pinDeterministicHold(inner, gate, norm);
+    } catch (error) {
+      if (error instanceof OverBudget) {
+        throw new PluginRouteError("HOLD_PIN_IN_PROGRESS", "Pinning exceeded bridge call budget.", 409, { retryable: true });
+      }
+      throw error;
+    }
+  }
+  const parsedControl = parseHoldControl({ ...route, input });
+  return pinCartHoldCore(ctx, parsedControl);
+}
+
+/**
+ * `POST holds/release`: supports both Part 2 deterministic `(orderId, generation, kind)` hold refs (`dkh1:coupon:...`)
+ * with durable `not-held` tombstones / `STALE_GENERATION` / `ALREADY_CONSUMED` fencing and Part 1 CartEnvelope / legacy hold refs.
+ */
+export async function releaseHold(route: SandboxedRouteContext, ctx: PluginContext): Promise<unknown> {
+  const input = storeOnly(route);
+  if (isDeterministicHoldInput(input)) {
+    const norm = normalizeReleaseDeterministicHoldInput(input);
+    const gate: Gate = { used: 0, limit: BRIDGE_CAP };
+    const inner = metered(ctx, gate);
+    try {
+      return await releaseDeterministicHold(inner, gate, norm);
+    } catch (error) {
+      if (error instanceof OverBudget) {
+        throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold release exceeded bridge call budget.", 409, { retryable: true });
+      }
+      throw error;
+    }
+  }
+  const parsedControl = parseHoldControl({ ...route, input });
+  const { releasedRowIds: _omit, ...legacyResponse } = await releaseCartHoldCore(ctx, parsedControl);
+  return legacyResponse;
 }
