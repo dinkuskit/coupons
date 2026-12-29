@@ -58,6 +58,8 @@ export interface CartEnvelope {
   lineage: Record<string, number>;
   owner: EnvelopeOwner | null;
   abortTarget?: "open" | "idle";
+  /** Obsolete hold row IDs awaiting physical deletion after commit or idle transition. */
+  pendingCleanup?: string[];
   /** Embedded per-cart wrong-code / email-probe throttling counters. */
   wrong: number;
   blocked: boolean;
@@ -394,10 +396,31 @@ export function emptyCartEnvelope(cartHash: string, nowMs = Date.now()): CartEnv
   };
 }
 
-export function toIdleEnvelope(env: CartEnvelope, nowMs = Date.now()): CartEnvelope {
+export function pendingCleanupOf(env: Pick<CartEnvelope, "pendingCleanup"> | null | undefined): string[] {
+  if (!env || !Array.isArray(env.pendingCleanup)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of env.pendingCleanup) {
+    if (typeof id === "string" && id.length > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function withoutPendingCleanup(env: CartEnvelope): CartEnvelope {
+  if (!Object.hasOwn(env, "pendingCleanup")) return env;
+  const next: CartEnvelope = { ...env };
+  delete next.pendingCleanup;
+  return next;
+}
+
+export function toIdleEnvelope(env: CartEnvelope, nowMs = Date.now(), pendingCleanup?: readonly string[]): CartEnvelope {
   const nowSec = Math.floor(nowMs / 1000);
   const lineage = pruneLineage(env.lineage, nowSec);
   const guessLive = env.guessUntil && Date.parse(env.guessUntil) > nowMs ? env.guessUntil : undefined;
+  const pending = pendingCleanup ? pendingCleanupOf({ pendingCleanup: [...pendingCleanup] }) : [];
   const next: CartEnvelope = {
     kind: "cart",
     cart: env.cart,
@@ -414,6 +437,7 @@ export function toIdleEnvelope(env: CartEnvelope, nowMs = Date.now()): CartEnvel
     couponSnapshot: [],
     lineage,
     owner: null,
+    ...(pending.length ? { pendingCleanup: pending } : {}),
     wrong: guessLive ? env.wrong : 0,
     blocked: guessLive ? env.blocked : false,
     ...(guessLive ? { guessUntil: guessLive } : {}),
@@ -560,14 +584,17 @@ async function sweepEnvelope(
   if (env.phase === "pinned" || env.phase === "settling") return 0;
 
   if (env.phase === "idle") {
+    const pending = pendingCleanupOf(env);
+    let gone = 0;
+    if (pending.length) gone += await holds.deleteMany(pending);
     if (!hasLiveIdleState(env, nowMs)) {
-      return (await guesses.compareAndDelete(id, revision)).applied ? 1 : 0;
+      return gone + ((await guesses.compareAndDelete(id, revision)).applied ? 1 : 0);
     }
     const next = toIdleEnvelope(env, nowMs);
-    if (next.until !== env.until || Object.keys(next.lineage).length !== Object.keys(env.lineage).length) {
+    if (pending.length || next.until !== env.until || Object.keys(next.lineage).length !== Object.keys(env.lineage).length) {
       await guesses.compareAndSet(id, revision, next);
     }
-    return 0;
+    return gone;
   }
 
   if (env.phase === "open") {
@@ -583,7 +610,7 @@ async function sweepEnvelope(
       until: shortLease,
     });
     if (!claimed.applied) return 0;
-    const rowIds = envelopeRowIds(env.currentRef, env.couponSnapshot);
+    const rowIds = [...new Set([...envelopeRowIds(env.currentRef, env.couponSnapshot), ...pendingCleanupOf(env)])];
     let gone = 0;
     if (rowIds.length) gone += await holds.deleteMany(rowIds);
     if (!hasLiveIdleState(env, nowMs)) {
@@ -622,13 +649,14 @@ async function sweepEnvelope(
   if (!claimed.applied) return 0;
 
   let gone = 0;
-  const toDelete = [...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot)];
+  const keepRows = target === "open" ? new Set(envelopeRowIds(env.currentRef, env.couponSnapshot)) : new Set<string>();
+  const toDelete = [...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot), ...pendingCleanupOf(env)];
   if (target === "idle") toDelete.push(...envelopeRowIds(env.currentRef, env.couponSnapshot));
-  const uniqueDelete = [...new Set(toDelete)];
+  const uniqueDelete = [...new Set(toDelete)].filter(rowId => !keepRows.has(rowId));
   if (uniqueDelete.length) gone += await holds.deleteMany(uniqueDelete);
 
   if (target === "open" && env.currentRef && env.holdDeadline) {
-    await guesses.compareAndSet(id, claimed.revision, {
+    await guesses.compareAndSet(id, claimed.revision, withoutPendingCleanup({
       ...env,
       phase: "open" as const,
       nonce: null,
@@ -640,7 +668,7 @@ async function sweepEnvelope(
       owner: null,
       abortTarget: undefined,
       until: env.holdDeadline,
-    });
+    }));
   } else if (!hasLiveIdleState(env, nowMs)) {
     if ((await guesses.compareAndDelete(id, claimed.revision)).applied) gone++;
   } else {

@@ -12,6 +12,7 @@ import {
   emailKey,
   emptyCartEnvelope,
   envelopeRowIds,
+  hasLiveIdleState,
   holdRowId,
   holdSnapshotKey,
   isCartEnvelope,
@@ -26,12 +27,14 @@ import {
   OverBudget,
   parseHoldRef,
   parseLegacyHoldRef,
+  pendingCleanupOf,
   PINNED_UNTIL,
   pruneLineage,
   requireBudget,
   sha256,
   toIdleEnvelope,
   TRANSITIONAL_LEASE_MS,
+  withoutPendingCleanup,
   type CartEnvelope,
   type ConnectionGuess,
   type CouponSnapshot,
@@ -396,13 +399,23 @@ function legacyHoldsShopper(legacyHolds: readonly Hold[], cartHash: string, coup
 
 function isCommittedHoldRef(ref: string, otherEnv: GuessDoc | undefined, nowMs: number): boolean {
   if (parseHoldRef(ref) === null) return true;
-  if (!otherEnv || !isCartEnvelope(otherEnv)) return true;
+  if (!otherEnv || !isCartEnvelope(otherEnv)) return false;
   if (otherEnv.currentRef !== ref) return false;
   if (otherEnv.phase === "pinned" || otherEnv.phase === "pinning" || otherEnv.phase === "settling") return true;
   if (otherEnv.phase === "open" || otherEnv.phase === "replacing" || (otherEnv.phase === "aborting" && otherEnv.abortTarget === "open")) {
     return Boolean(otherEnv.holdDeadline && Date.parse(otherEnv.holdDeadline) > nowMs);
   }
   return false;
+}
+
+type HoldRefStatus = "committed" | "staged" | "dead";
+
+function classifyHoldRef(ref: string, otherEnv: GuessDoc | undefined, nowMs: number): HoldRefStatus {
+  if (parseHoldRef(ref) === null) return "committed";
+  if (!otherEnv || !isCartEnvelope(otherEnv)) return "dead";
+  if (isCommittedHoldRef(ref, otherEnv, nowMs)) return "committed";
+  if (otherEnv.phase === "replacing" && otherEnv.pendingRef === ref) return "staged";
+  return "dead";
 }
 
 const isPotentiallyStagedCart = (refs: ReadonlySet<string>): boolean => {
@@ -588,7 +601,10 @@ async function checkLimits(
     const creditedShopperSelf = new Map<string, number>();
     for (const id of shopperIds) {
       const coupon = couponById.get(id)!;
-      if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) continue;
+      if (coupon.limit !== undefined) {
+        const byCart = otherRefsById.get(id);
+        if (byCart && definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) >= coupon.limit) continue;
+      }
       const total = await holds.count({ coupon: id, email, until: { gt: at } });
       const stagedSelf = stagedIds.has(id) ? 1 : 0;
       if (total < stagedSelf) contention();
@@ -698,7 +714,7 @@ async function checkLimits(
           }
         }
       }
-      if (otherHeld + (used ?? 0) >= coupon.limit) continue;
+      if (byCart && definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) + (used ?? 0) >= coupon.limit) continue;
     }
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
@@ -734,27 +750,39 @@ async function checkLimits(
     : new Map<string, GuessDoc>();
   const inspectedCartKeys: ReadonlySet<string> = canInspectEnvs ? cartsToInspect : new Set<string>();
 
-  const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number } => {
+  const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number; dead: number } => {
     let committed = 0;
     let staged = 0;
+    let dead = 0;
     for (const [otherCart, refs] of byCart) {
       const otherCartKey = cartEnvelopeKey(otherCart);
       const otherEnv = otherEnvs.get(otherCartKey);
-      let isCommitted = false;
+      const inspected = inspectedCartKeys.has(otherCartKey);
+      let hasCommitted = false;
+      let hasStaged = false;
       for (const ref of refs) {
         if (parseHoldRef(ref) === null) {
-          isCommitted = true;
+          hasCommitted = true;
           break;
         }
-        if (inspectedCartKeys.has(otherCartKey) && isCommittedHoldRef(ref, otherEnv, checkNowMs)) {
-          isCommitted = true;
+        if (!inspected) {
+          hasStaged = true;
+          continue;
+        }
+        const status = classifyHoldRef(ref, otherEnv, checkNowMs);
+        if (status === "committed") {
+          hasCommitted = true;
           break;
+        }
+        if (status === "staged") {
+          hasStaged = true;
         }
       }
-      if (isCommitted) committed++;
-      else staged++;
+      if (hasCommitted) committed++;
+      else if (hasStaged) staged++;
+      else dead++;
     }
-    return { committed, staged };
+    return { committed, staged, dead };
   };
 
   let stagedContention = false;
@@ -765,6 +793,7 @@ async function checkLimits(
       const uncreditedSelf = uncreditedSelfById.get(id) ?? 0;
       let committedOther = otherHeld;
       let stagedOther = 0;
+      let deadOther = 0;
       if (byCart) {
         const preUsed = resolvedUsed.get(id);
         if (preUsed !== undefined && preUsed >= coupon.limit) {
@@ -775,6 +804,7 @@ async function checkLimits(
           const split = splitOtherHolds(byCart);
           committedOther = split.committed + uncreditedSelf;
           stagedOther = split.staged;
+          deadOther = split.dead;
         }
       }
       if (committedOther >= coupon.limit) {
@@ -794,7 +824,10 @@ async function checkLimits(
         taken.set(index, "used_up");
         continue;
       }
-      if (committedOther + used + stagedOther >= coupon.limit || otherHeld + used >= coupon.limit) {
+      const remainingOther = overflowedGlobalIds.has(id)
+        ? Math.max(committedOther + stagedOther, Math.max(0, otherHeld - deadOther))
+        : committedOther + stagedOther;
+      if (remainingOther + used >= coupon.limit) {
         stagedContention = true;
         continue;
       }
@@ -805,6 +838,7 @@ async function checkLimits(
       const uncreditedSelf = uncreditedSelfShopperById.get(id) ?? 0;
       let committedShopper = otherShopper;
       let stagedShopper = 0;
+      let deadShopper = 0;
       if (byCart) {
         const preUsed = resolvedShopperUsed.get(id);
         if (preUsed !== undefined && preUsed > 0) {
@@ -815,6 +849,7 @@ async function checkLimits(
           const split = splitOtherHolds(byCart);
           committedShopper = split.committed + uncreditedSelf;
           stagedShopper = split.staged;
+          deadShopper = split.dead;
         }
       }
       if (committedShopper > 0) {
@@ -834,7 +869,10 @@ async function checkLimits(
         taken.set(index, "used_by_you");
         continue;
       }
-      if (stagedShopper > 0 || otherShopper > 0) {
+      const remainingShopper = overflowedShopperIds.has(id)
+        ? Math.max(committedShopper + stagedShopper, Math.max(0, otherShopper - deadShopper))
+        : committedShopper + stagedShopper;
+      if (remainingShopper > 0) {
         stagedContention = true;
         continue;
       }
@@ -915,11 +953,38 @@ export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginCo
     if (activeState.claimedReplacing) {
       activeState.finalizing = true;
       gate.limit = BRIDGE_CAP;
-      await abortReplacingIfOwner(inner, activeState).catch(() => {});
+      await abortReplacingIfOwner(inner, activeState, gate).catch(() => {});
     }
   }
   if (overBudget) budgetExceeded();
   contention();
+}
+
+async function drainPendingCleanup(
+  ctx: PluginContext,
+  cartKey: string,
+  envRev: string | null,
+  env: CartEnvelope,
+  gate: Gate,
+  maxLimit: number,
+): Promise<number> {
+  const liveRows = new Set([
+    ...envelopeRowIds(env.currentRef, env.couponSnapshot),
+    ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+  ]);
+  const pending = pendingCleanupOf(env).filter(id => !liveRows.has(id));
+  if (!pending.length) return 0;
+  const reserved = gate.reserve ? gate.reserve() : 0;
+  if (gate.used + 1 + reserved > maxLimit) return 0;
+  const deleted = await db(ctx).holds.deleteMany(pending);
+  if (
+    envRev !== null &&
+    (env.phase === "idle" || env.phase === "open" || env.phase === "pinned") &&
+    gate.used + 1 + (gate.reserve ? gate.reserve() : 0) <= maxLimit
+  ) {
+    await db(ctx).guesses.compareAndSet(cartKey, envRev, withoutPendingCleanup(env)).catch(() => {});
+  }
+  return deleted;
 }
 
 interface ActiveReplaceState {
@@ -935,7 +1000,7 @@ interface ActiveReplaceState {
   writtenSnapKey: string | null;
 }
 
-async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceState): Promise<void> {
+async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceState, gate: Gate): Promise<void> {
   if (!state.claimedReplacing) return;
   state.claimedReplacing = false;
   const nowMs = Date.now();
@@ -954,32 +1019,47 @@ async function abortReplacingIfOwner(ctx: PluginContext, state: ActiveReplaceSta
     state.restoreOpen.holdDeadline &&
     Date.parse(state.restoreOpen.holdDeadline) > nowMs,
   );
-  const buildRestored = (base: CartEnvelope): CartEnvelope => restoreOpen
-    ? {
-        ...base,
-        phase: "open",
-        nonce: null,
-        pendingRef: null,
-        pendingEmailHash: null,
-        pendingHoldDeadline: null,
-        pendingSnapshot: undefined,
-        leaseUntil: null,
-        owner: null,
-        abortTarget: undefined,
-        until: state.restoreOpen!.holdDeadline!,
-      }
-    : toIdleEnvelope(base, nowMs);
-  const cas = await guesses.compareAndSet(state.cartKey, rev, buildRestored(env));
+  const cleanupFor = (base: CartEnvelope): string[] => {
+    const keepRows = restoreOpen ? new Set(envelopeRowIds(base.currentRef, base.couponSnapshot)) : new Set<string>();
+    return [...new Set([...pendingCleanupOf(base), ...state.stagedRowIds, ...state.staleRowIds])].filter(id => !keepRows.has(id));
+  };
+  const buildRestored = (base: CartEnvelope): { next: CartEnvelope; toDelete: string[] } => {
+    const toDelete = cleanupFor(base);
+    if (!restoreOpen) {
+      return { next: toIdleEnvelope(base, nowMs, toDelete), toDelete };
+    }
+    const next: CartEnvelope = {
+      ...base,
+      phase: "open",
+      nonce: null,
+      pendingRef: null,
+      pendingEmailHash: null,
+      pendingHoldDeadline: null,
+      pendingSnapshot: undefined,
+      leaseUntil: null,
+      owner: null,
+      abortTarget: undefined,
+      until: state.restoreOpen!.holdDeadline!,
+    };
+    if (toDelete.length) next.pendingCleanup = toDelete;
+    else delete next.pendingCleanup;
+    return { next, toDelete };
+  };
+  let restored = buildRestored(env);
+  let cas = await guesses.compareAndSet(state.cartKey, rev, restored.next);
   if (!cas.applied) {
     // Re-read once in case an updateGuess bumped revision while preserving replacing + replaceNonce.
     const latest = await guesses.getVersioned(state.cartKey);
     if (!latest || !isCartEnvelope(latest.value) || latest.value.phase !== "replacing" || latest.value.nonce !== state.replaceNonce) return;
-    const second = await guesses.compareAndSet(state.cartKey, latest.revision, buildRestored(latest.value));
-    if (!second.applied) return; // CAS loser touches zero capacity rows.
+    restored = buildRestored(latest.value);
+    cas = await guesses.compareAndSet(state.cartKey, latest.revision, restored.next);
+    if (!cas.applied) return; // CAS loser touches zero capacity rows.
   }
-  const toDelete = [...new Set([...state.stagedRowIds, ...state.staleRowIds])];
-  if (toDelete.length > 0) {
-    await holds.deleteMany(toDelete);
+  if (restored.toDelete.length > 0) {
+    await holds.deleteMany(restored.toDelete);
+    if (gate.used + 1 + (state.writtenSnapKey ? 1 : 0) <= BRIDGE_CAP) {
+      await guesses.compareAndSet(state.cartKey, cas.revision, withoutPendingCleanup(restored.next)).catch(() => {});
+    }
   }
   if (state.writtenSnapKey) {
     await guesses.delete(state.writtenSnapKey).catch(() => {});
@@ -1178,6 +1258,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
           if (priced.displaced[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false, reason: "displaced", message: DISPLACED_MESSAGE };
           else if (priced.empty[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false };
         });
+        await drainPendingCleanup(ctx, cartKey, envRev, env, gate, ANSWER_WORK_LIMIT).catch(() => {});
         return { codes: results as CodeResult[], answer, couponDeadlineAt: deadlineFromEnvelope(env, now) };
       }
       holdPinnedError();
@@ -1219,6 +1300,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     }
 
     if (!reuseExistingHold) {
+      staleCleanupRowIds.push(...pendingCleanupOf(env));
       // Claim `replacing` via CartEnvelope CAS while keeping prior generation intact (D6).
       // `generation` stays at the committed generation until commit; `lastGen` ensures aborted candidates are never reused.
       newGen = Math.max(env.generation, env.lastGen ?? env.generation) + 1;
@@ -1406,7 +1488,11 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
 
   const codes = results as CodeResult[];
   if (input.hold && codes.some(result => !result.ok)) {
-    // Refusal leaves prior valid hold intact (handled by finally abortReplacingIfOwner).
+    // Refusal leaves prior valid hold intact (handled by finally abortReplacingIfOwner);
+    // drain any pre-existing pendingCleanup when we did not claim replacing.
+    if (!activeState.claimedReplacing) {
+      await drainPendingCleanup(ctx, cartKey, envRev, env, gate, ANSWER_WORK_LIMIT).catch(() => {});
+    }
     return { codes, answer: null };
   }
 
@@ -1415,9 +1501,11 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
       activeState.finalizing = true;
       gate.limit = BRIDGE_CAP;
       if (activeState.claimedReplacing) {
-        await abortReplacingIfOwner(ctx, activeState);
+        await abortReplacingIfOwner(ctx, activeState, gate);
       }
       await releaseCart(ctx, cartHash);
+    } else {
+      await drainPendingCleanup(ctx, cartKey, envRev, env, gate, ANSWER_WORK_LIMIT).catch(() => {});
     }
     return { codes, answer: null };
   }
@@ -1429,11 +1517,15 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
   };
 
-  if (!input.hold) return { codes, answer };
+  if (!input.hold) {
+    await drainPendingCleanup(ctx, cartKey, envRev, env, gate, ANSWER_WORK_LIMIT).catch(() => {});
+    return { codes, answer };
+  }
 
   if (reuseExistingHold && priorOpenEnv) {
     // Verify kept still matches priorOpenEnv (e.g. if a code was displaced/refused, it wouldn't, though !ok already returned).
     if (sameSnapshot(priorOpenEnv.couponSnapshot, kept, email, priorOpenEnv.emailHash) && priorOpenEnv.currentRef) {
+      await drainPendingCleanup(ctx, cartKey, envRev, env, gate, ANSWER_WORK_LIMIT).catch(() => {});
       answer.ref = priorOpenEnv.currentRef;
       return { codes, answer, couponDeadlineAt: deadlineFromEnvelope(priorOpenEnv, now) };
     }
@@ -1452,6 +1544,17 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     ...kept.map(entry => Math.min(now + HOLD_MS, (updatedLineage[entry.id] ?? freshEpochSec) * 1000)),
   );
   const holdDeadline = new Date(holdDeadlineMs).toISOString();
+
+  // Compute cleanup list up front so budget preflight reserves exact finalization calls (snap CAS + commit CAS + deleteMany),
+  // and persist pendingCleanup on committedEnv so a failed deleteMany is never forgotten.
+  const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
+  const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
+  const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
+  const toDelete = [
+    ...new Set([...pendingCleanupOf(env), ...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds, ...legacyRowIds]),
+  ].filter(id => !keptRowSet.has(id));
+  const finalizationCalls = 2 + (toDelete.length ? 1 : 0);
+
   const committedEnv: CartEnvelope = {
     ...env,
     generation: newGen,
@@ -1473,13 +1576,8 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     abortTarget: undefined,
     until: holdDeadline,
   };
-
-  // Compute cleanup list up front so budget preflight reserves exact finalization calls (snap CAS + commit CAS + deleteMany).
-  const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
-  const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
-  const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
-  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds, ...legacyRowIds])];
-  const finalizationCalls = 2 + (toDelete.length ? 1 : 0);
+  if (toDelete.length) committedEnv.pendingCleanup = toDelete;
+  else delete committedEnv.pendingCleanup;
 
   // Fence any outgoing pre-upgrade legacy `h_` refs before committing so a concurrent holds/pin cannot pin rows we delete.
   if (legacyOldRefs.length) {
@@ -1535,7 +1633,13 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   activeState.claimedReplacing = false;
 
   // Delete prior generation rows + any stale expired-lease rows + staged-then-refused rows + replaced legacy rows in one deleteMany call.
-  if (toDelete.length) await db(ctx).holds.deleteMany(toDelete);
+  // Clear pendingCleanup immediately only when budget has comfortable room; otherwise subsequent check/release drains it idempotently.
+  if (toDelete.length) {
+    await db(ctx).holds.deleteMany(toDelete);
+    if (gate.used + 1 <= ANSWER_WORK_LIMIT) {
+      await db(ctx).guesses.compareAndSet(cartKey, cas.revision, withoutPendingCleanup(committedEnv)).catch(() => {});
+    }
+  }
 
   answer.ref = pendingRef;
   return { codes, answer, ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}) };
@@ -1868,7 +1972,20 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
     return releaseLegacyCartHolds(ctx, cartHash, nowMs);
   }
   const env = snap.value;
-  if (isPinnedEnvelope(env, nowMs)) return 0;
+  if (isPinnedEnvelope(env, nowMs)) {
+    const liveRows = new Set([
+      ...envelopeRowIds(env.currentRef, env.couponSnapshot),
+      ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+    ]);
+    const pending = pendingCleanupOf(env).filter(id => !liveRows.has(id));
+    if (pending.length) {
+      await holds.deleteMany(pending);
+      if (env.phase === "pinned") {
+        await guesses.compareAndSet(cartKey, snap.revision, withoutPendingCleanup(env)).catch(() => {});
+      }
+    }
+    return 0;
+  }
   if ((env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
     contention();
   }
@@ -1876,7 +1993,17 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
   if (!env.legacyImported) {
     legacyReleased = await releaseLegacyCartHolds(ctx, cartHash, nowMs);
   }
-  if (env.phase === "idle") return legacyReleased;
+  if (env.phase === "idle") {
+    const pending = pendingCleanupOf(env);
+    if (!pending.length) return legacyReleased;
+    const drained = await holds.deleteMany(pending);
+    if (!hasLiveIdleState(env, nowMs)) {
+      await guesses.compareAndDelete(cartKey, snap.revision).catch(() => {});
+    } else {
+      await guesses.compareAndSet(cartKey, snap.revision, toIdleEnvelope(env, nowMs)).catch(() => {});
+    }
+    return legacyReleased + drained;
+  }
 
   const relNonce = newNonce();
   const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
@@ -1896,6 +2023,7 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
   const rowIds = [...new Set([
     ...envelopeRowIds(env.currentRef, env.couponSnapshot),
     ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+    ...pendingCleanupOf(env),
   ])];
   const released = rowIds.length ? await holds.deleteMany(rowIds) : 0;
 
@@ -2024,7 +2152,7 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
         until: shortLease,
       });
       if (claimedAbort.applied) {
-        const rows = envelopeRowIds(holdRef, env.couponSnapshot);
+        const rows = [...new Set([...envelopeRowIds(holdRef, env.couponSnapshot), ...pendingCleanupOf(env)])];
         if (rows.length) await holds.deleteMany(rows);
         await guesses.compareAndSet(pinState.cartKey, claimedAbort.revision, toIdleEnvelope(env, now));
       }
@@ -2161,7 +2289,8 @@ async function abortPinningIfOwner(
   });
   if (!claimedAbort.applied) return; // CAS loser touches zero capacity rows.
 
-  if (state.rowIds.length) await holds.deleteMany(state.rowIds);
+  const rows = [...new Set([...state.rowIds, ...pendingCleanupOf(env)])];
+  if (rows.length) await holds.deleteMany(rows);
   await guesses.compareAndSet(state.cartKey, claimedAbort.revision, toIdleEnvelope(env, nowMs));
 }
 
@@ -2206,8 +2335,22 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
 
   const env = snap.value;
   if (env.phase === "idle" || env.generation !== parsed.generation || env.currentRef !== holdRef) {
+    const liveRows = new Set([
+      ...envelopeRowIds(env.currentRef, env.couponSnapshot),
+      ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+    ]);
+    const pending = pendingCleanupOf(env).filter(id => !liveRows.has(id));
+    let drained = 0;
+    if (pending.length) {
+      drained = await holds.deleteMany(pending);
+      if (env.phase === "idle" && !hasLiveIdleState(env, Date.now())) {
+        await guesses.compareAndDelete(cartKey, snap.revision).catch(() => {});
+      } else if (env.phase === "idle" || env.phase === "open" || env.phase === "pinned") {
+        await guesses.compareAndSet(cartKey, snap.revision, withoutPendingCleanup(env)).catch(() => {});
+      }
+    }
     if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
-    return { ok: true, holdRef, released: 0, alreadyReleased: true };
+    return { ok: true, holdRef, released: drained, alreadyReleased: drained === 0 };
   }
 
   if (env.owner && (env.owner.orderId !== orderId || (env.owner.attemptId !== undefined && env.owner.attemptId !== attemptId))) {
@@ -2240,6 +2383,7 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
   const rowIds = [...new Set([
     ...envelopeRowIds(holdRef, env.couponSnapshot),
     ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+    ...pendingCleanupOf(env),
   ])];
   const released = rowIds.length ? await holds.deleteMany(rowIds) : 0;
 

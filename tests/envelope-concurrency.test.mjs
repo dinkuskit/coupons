@@ -1158,18 +1158,46 @@ test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) 
     const future = new Date(t0 + 45 * 60_000).toISOString();
     const expectedDeadline = Math.floor(Date.parse(future) / 1000);
 
-    // Seed 105 other live holds on c1 (overflows global holds query > 100) and 105 other live shopper holds on c2
+    const seedCommittedBulk = async (coupon, count, prefix, emailHash) => {
+      for (let i = 0; i < count; i++) {
+        const otherHash = sha256(`cart:${prefix}-${i}`);
+        const ref = `h1.${otherHash}.1.${i.toString(16).padStart(16, "0")}`;
+        await ctx.storage.holds.put(`${ref}:${coupon.id}`, {
+          coupon: coupon.id, cart: otherHash, ref, ...(emailHash ? { email: emailHash } : {}), until: future,
+        });
+        await ctx.storage.guesses.put(`cart:${otherHash}`, {
+          kind: "cart",
+          cart: otherHash,
+          generation: 1,
+          lastGen: 1,
+          legacyImported: true,
+          phase: "open",
+          nonce: null,
+          currentRef: ref,
+          pendingRef: null,
+          emailHash: emailHash ?? null,
+          holdDeadline: future,
+          leaseUntil: null,
+          couponSnapshot: [{
+            id: coupon.id,
+            code: coupon.code,
+            version: coupon.version,
+            ...(coupon.limit !== undefined ? { limit: coupon.limit } : {}),
+            oncePerShopper: coupon.oncePerShopper,
+          }],
+          lineage: {},
+          owner: null,
+          wrong: 0,
+          blocked: false,
+          until: future,
+        });
+      }
+    };
+
+    // Seed 105 other live committed holds on c1 (overflows global holds query > 100) and 105 other live committed shopper holds on c2
     // for sam@example.test (overflows shopper holds query > 100 when both c1 and c2 are checked).
-    for (let i = 0; i < 105; i++) {
-      const refG = `h1.${"1".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
-      await ctx.storage.holds.put(`${refG}:${c1.id}`, {
-        coupon: c1.id, cart: `other-global-${i}`, ref: refG, until: future,
-      });
-      const refS = `h1.${"2".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
-      await ctx.storage.holds.put(`${refS}:${c2.id}`, {
-        coupon: c2.id, cart: `other-shopper-${i}`, ref: refS, email: shopperHash, until: future,
-      });
-    }
+    await seedCommittedBulk(c1, 105, "other-global");
+    await seedCommittedBulk(c2, 105, "other-shopper", shopperHash);
 
     // Seed this cart's 1 unexpired pre-upgrade legacy h_ hold on c1 (no CartEnvelope yet!).
     const legRef = `h_${"a".repeat(20)}.${c1.id}`;
@@ -1207,12 +1235,7 @@ test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) 
     assert.equal(diffHold.answer, null);
 
     // 4. Mismatched email on this cart does NOT receive shopper credit when another cart holds c2 for otherEmail (overflowed).
-    for (let i = 0; i < 105; i++) {
-      const refO = `h1.${"3".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
-      await ctx.storage.holds.put(`${refO}:${c2.id}`, {
-        coupon: c2.id, cart: `other-email-shop-${i}`, ref: refO, email: otherEmailHash, until: future,
-      });
-    }
+    await seedCommittedBulk(c2, 105, "other-email-shop", otherEmailHash);
     // Add 1 hold by another cart on c1 with otherEmailHash would push total to 107; instead verify on a dedicated c3 (limit=1000, oncePerShopper)
     // where this cart holds a legacy h_ hold for shopperHash and another cart holds c3 for otherEmailHash:
     const c3 = await save(ctx, { code: "LEGSAT3", limit: "1000", oncePerShopper: true, combinesWithOrder: true });
@@ -1220,9 +1243,9 @@ test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) 
     await ctx.storage.holds.put(`${cartHash}:${c3.id}`, {
       coupon: c3.id, cart: cartHash, ref: legRef3, email: shopperHash, until: future,
     });
-    await ctx.storage.holds.put(`h1.${"4".repeat(64)}.1.${"0".repeat(16)}:${c3.id}`, {
-      coupon: c3.id, cart: "rival-email-cart", ref: `h1.${"4".repeat(64)}.1.${"0".repeat(16)}`, email: otherEmailHash, until: future,
-    });
+    await seedCommittedBulk(c3, 1, "rival-email-cart", otherEmailHash);
+    const rivalC3Hash = sha256("cart:rival-email-cart-0");
+    const rivalC3Ref = `h1.${rivalC3Hash}.1.${"0".repeat(16)}`;
     const mMismatch = measured(ctx, 30);
     const mismatchPrev = await ask(mMismatch.ctx, { cart, email: otherEmail, codes: ["LEGSAT2", "LEGSAT3"], hold: false });
     assert.ok(mMismatch.calls.length <= 28);
@@ -1230,7 +1253,8 @@ test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) 
     assert.equal(mismatchPrev.codes[1].reason, "used_by_you", "mismatched email must not subtract legacy shopper credit");
     // Clean up extra c3 holds before migrating c1.
     await ctx.storage.holds.delete(`${cartHash}:${c3.id}`);
-    await ctx.storage.holds.delete(`h1.${"4".repeat(64)}.1.${"0".repeat(16)}:${c3.id}`);
+    await ctx.storage.holds.delete(`${rivalC3Ref}:${c3.id}`);
+    await ctx.storage.guesses.delete(`cart:${rivalC3Hash}`);
 
     // 5. Saturated hold:true migration succeeds (107 total - 1 staged - 1 legacy prior = 105 < 106),
     //    migrates cleanly to h1., deletes legacy row, fences old ref, and uses plain prototypes.
@@ -1597,5 +1621,209 @@ test("overflow staged hold contention regression: combined holds.query overflow 
     assert.equal(proven.codes[0].reason, "used_up");
     assert.ok(mProven.calls.length <= 30, `proven targeted overflow used ${mProven.calls.length} calls`);
     assert.equal(ctx.storage.holds.rows.size, 250);
+  }
+});
+
+// ============================================================================
+// Regression: Failed post-commit holds.deleteMany persists pendingCleanup and
+// obsolete orphan h1. rows never block other carts with used_up or CONTENTION
+// ============================================================================
+test("failed post-commit deleteMany regression: pendingCleanup drains on retry/checkout-release/holds-release and obsolete orphan h1. rows count as 0 (neither used_up nor CONTENTION)", async () => {
+  const setupFailedReplace = async (label, { oncePerShopper = false } = {}) => {
+    const ctx = store();
+    const trail = await save(ctx, { code: "TRAIL", limit: "1", oncePerShopper });
+    const camp = await save(ctx, { code: "CAMP", limit: "1", oncePerShopper });
+    const cart = `cart-orphan-${label}`;
+    const cartHash = sha256(`cart:${cart}`);
+    const cartKey = `cart:${cartHash}`;
+    const email = "alice@example.test";
+
+    // 1. Hold TRAIL (limit: 1).
+    const m1 = measured(ctx, 30);
+    const first = await ask(m1.ctx, { cart, email, codes: ["TRAIL"], hold: true });
+    assert.equal(first.codes[0].ok, true);
+    assert.ok(first.answer?.ref);
+    assert.ok(m1.calls.length <= 30);
+    const trailRef = first.answer.ref;
+    const trailRowId = `${trailRef}:${trail.id}`;
+    assert.equal(ctx.storage.holds.rows.has(trailRowId), true);
+
+    // 2. Replace TRAIL with CAMP, injecting a failure on holds.deleteMany(toDelete) right after the open CAS commits CAMP.
+    const realDelMany = ctx.storage.holds.deleteMany;
+    let injected = false;
+    ctx.storage.holds.deleteMany = async ids => {
+      if (!injected && ids.includes(trailRowId)) {
+        const curEnv = ctx.storage.guesses.rows.get(cartKey)?.data;
+        assert.equal(curEnv?.phase, "open", "open CAS must already have committed CAMP before deleteMany");
+        assert.notEqual(curEnv?.currentRef, trailRef);
+        assert.deepEqual(curEnv?.pendingCleanup, [trailRowId]);
+        injected = true;
+        ctx.storage.holds.deleteMany = realDelMany;
+        throw new Error("SIMULATED_POST_COMMIT_DELETE_FAILURE");
+      }
+      return realDelMany.call(ctx.storage.holds, ids);
+    };
+
+    const m2 = measured(ctx, 30);
+    await assert.rejects(
+      ask(m2.ctx, { cart, email, codes: ["CAMP"], hold: true }),
+      /SIMULATED_POST_COMMIT_DELETE_FAILURE/,
+    );
+    assert.equal(injected, true);
+    assert.ok(m2.calls.length <= 30, `${label}: failed replacement used ${m2.calls.length} calls`);
+
+    const envAfterFail = ctx.storage.guesses.rows.get(cartKey)?.data;
+    assert.equal(envAfterFail?.phase, "open");
+    assert.equal(envAfterFail?.couponSnapshot?.[0]?.id, camp.id);
+    assert.deepEqual(envAfterFail?.pendingCleanup, [trailRowId]);
+    assert.equal(Object.getPrototypeOf(envAfterFail.pendingCleanup), Array.prototype);
+    assertPlainPrototypes(envAfterFail);
+    const campRef = envAfterFail.currentRef;
+    const campRowId = `${campRef}:${camp.id}`;
+    assert.equal(ctx.storage.holds.rows.has(trailRowId), true, "orphaned TRAIL row still exists in storage before drain");
+    assert.equal(ctx.storage.holds.rows.has(campRowId), true, "committed CAMP row exists in storage");
+
+    return { ctx, trail, camp, cart, cartKey, email, trailRef, trailRowId, campRef, campRowId };
+  };
+
+  // --- Drain Path 1: Retry CAMP (and verify rival immediately claims TRAIL BEFORE cleanup!) ---
+  {
+    const { ctx, trail, cart, cartKey, email, trailRowId, campRef, campRowId } = await setupFailedReplace("retry", { oncePerShopper: true });
+
+    // (a) Before any cleanup retry on cart-1, another cart (even same email for oncePerShopper!) requesting TRAIL
+    // immediately succeeds on BOTH hold:false preview and hold:true checkout (neither used_up/used_by_you nor CONTENTION!).
+    const mPrev = measured(ctx, 30);
+    const rivalPrev = await ask(mPrev.ctx, { cart: "rival-retry", email, codes: ["TRAIL"], hold: false });
+    assert.equal(rivalPrev.codes[0].ok, true, "orphaned TRAIL row must not block preview with used_up/used_by_you/CONTENTION");
+    assert.ok(mPrev.calls.length <= 30);
+
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-retry", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true, "another cart must immediately claim TRAIL despite orphaned row");
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30, `rival TRAIL claim used ${mRival.calls.length} calls`);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rival-retry")}`)?.data);
+    assert.equal(ctx.storage.holds.rows.has(`${rival.answer.ref}:${trail.id}`), true);
+
+    // A third cart now sees rival's committed TRAIL hold -> permanent used_up (not CONTENTION).
+    const mThird = measured(ctx, 30);
+    const third = await ask(mThird.ctx, { cart: "third-retry", email: "carol@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(third.answer, null);
+    assert.equal(third.codes[0].reason, "used_up");
+    assert.ok(mThird.calls.length <= 30);
+
+    // (b) Retrying CAMP on cart-1 reuses campRef, drains pendingCleanup, physically deletes orphaned TRAIL row, and clears pendingCleanup.
+    const mRetry = measured(ctx, 30);
+    const retried = await ask(mRetry.ctx, { cart, email, codes: ["CAMP"], hold: true });
+    assert.equal(retried.codes[0].ok, true);
+    assert.equal(retried.answer?.ref, campRef, "retrying CAMP reuses committed CAMP ref");
+    assert.ok(mRetry.calls.length <= 30, `CAMP retry drain used ${mRetry.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.has(trailRowId), false, "retrying CAMP physically deleted orphaned TRAIL row");
+    assert.equal(ctx.storage.holds.rows.has(campRowId), true, "committed CAMP row preserved");
+    assert.equal(ctx.storage.holds.rows.has(`${rival.answer.ref}:${trail.id}`), true, "rival TRAIL row untouched");
+    const envAfterDrain = ctx.storage.guesses.rows.get(cartKey)?.data;
+    assert.equal(Object.hasOwn(envAfterDrain, "pendingCleanup"), false, "pendingCleanup cleared after drain");
+    assertPlainPrototypes(envAfterDrain);
+  }
+
+  // --- Drain Path 2: checkout/release drains both CAMP and orphaned TRAIL row ---
+  {
+    const { ctx, cart, cartKey, trailRowId, campRowId } = await setupFailedReplace("checkout-release");
+
+    // Rival can claim TRAIL immediately before release too.
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-rel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true);
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30);
+
+    // checkout/release drains pendingCleanup + active CAMP hold and clears pendingCleanup.
+    const mRel = measured(ctx, 30);
+    const rel = await releaseCheckout(mRel.ctx, cart);
+    assert.equal(rel.released, 2, "checkout/release deletes both CAMP row and orphaned TRAIL row");
+    assert.ok(mRel.calls.length <= 30, `checkout/release drain used ${mRel.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.has(trailRowId), false, "orphaned TRAIL row physically deleted by checkout/release");
+    assert.equal(ctx.storage.holds.rows.has(campRowId), false, "active CAMP row deleted by checkout/release");
+    const envAfterRel = ctx.storage.guesses.rows.get(cartKey)?.data;
+    assert.equal(envAfterRel?.phase, "idle");
+    assert.equal(Object.hasOwn(envAfterRel, "pendingCleanup"), false);
+    assertPlainPrototypes(envAfterRel);
+  }
+
+  // --- Drain Path 3: holds/release on the OLD TRAIL ref drains pendingCleanup without touching active CAMP ---
+  {
+    const { ctx, cartKey, trailRef, trailRowId, campRef, campRowId } = await setupFailedReplace("holds-release-old");
+
+    // Rival can claim TRAIL immediately before holds/release too.
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-hrel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true);
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30);
+
+    // holds/release on the old TRAIL ref physically deletes orphaned TRAIL row, clears pendingCleanup, and keeps CAMP intact!
+    const mOldRel = measured(ctx, 30);
+    const oldRel = await releaseHold(mOldRel.ctx, {
+      orderId: "ord-old-trail",
+      attemptId: "att-1",
+      operationKey: "op-old-rel",
+      holdRef: trailRef,
+    });
+    assert.deepEqual(oldRel, { ok: true, holdRef: trailRef, released: 1, alreadyReleased: false });
+    assert.ok(mOldRel.calls.length <= 30, `holds/release old-ref drain used ${mOldRel.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.has(trailRowId), false, "orphaned TRAIL row physically deleted by holds/release on old ref");
+    assert.equal(ctx.storage.holds.rows.has(campRowId), true, "active CAMP hold untouched by old-ref holds/release");
+    const envAfterOldRel = ctx.storage.guesses.rows.get(cartKey)?.data;
+    assert.equal(envAfterOldRel?.phase, "open");
+    assert.equal(envAfterOldRel?.currentRef, campRef);
+    assert.equal(Object.hasOwn(envAfterOldRel, "pendingCleanup"), false, "pendingCleanup cleared after old-ref holds/release");
+    assertPlainPrototypes(envAfterOldRel);
+
+    // Idempotent repeat of holds/release on old ref returns alreadyReleased: true.
+    const repeatRel = await releaseHold(ctx, {
+      orderId: "ord-old-trail",
+      attemptId: "att-1",
+      operationKey: "op-old-rel-2",
+      holdRef: trailRef,
+    });
+    assert.deepEqual(repeatRel, { ok: true, holdRef: trailRef, released: 0, alreadyReleased: true });
+  }
+
+  // --- Dead-orphan states (idle envelope, missing envelope, and replacing with unrelated ref) all count as 0 ---
+  {
+    const ctx = store();
+    const solo = await save(ctx, { code: "SOLO", limit: "1" });
+    const future = new Date(Date.now() + 45 * 60_000).toISOString();
+
+    const idleHash = sha256("cart:dead-idle");
+    const idleRef = `h1.${idleHash}.1.${"a".repeat(16)}`;
+    await ctx.storage.holds.put(`${idleRef}:${solo.id}`, { coupon: solo.id, cart: idleHash, ref: idleRef, until: future });
+    await ctx.storage.guesses.put(`cart:${idleHash}`, {
+      kind: "cart", cart: idleHash, generation: 1, lastGen: 1, legacyImported: true, phase: "idle",
+      nonce: null, currentRef: null, pendingRef: null, emailHash: null, holdDeadline: null, leaseUntil: null,
+      couponSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until: future,
+    });
+
+    const missingHash = sha256("cart:dead-missing");
+    const missingRef = `h1.${missingHash}.1.${"b".repeat(16)}`;
+    await ctx.storage.holds.put(`${missingRef}:${solo.id}`, { coupon: solo.id, cart: missingHash, ref: missingRef, until: future });
+
+    const repHash = sha256("cart:dead-replacing");
+    const staleRef = `h1.${repHash}.1.${"c".repeat(16)}`;
+    const activeCurRef = `h1.${repHash}.2.${"d".repeat(16)}`;
+    const activePendRef = `h1.${repHash}.3.${"e".repeat(16)}`;
+    await ctx.storage.holds.put(`${staleRef}:${solo.id}`, { coupon: solo.id, cart: repHash, ref: staleRef, until: future });
+    await ctx.storage.guesses.put(`cart:${repHash}`, {
+      kind: "cart", cart: repHash, generation: 2, lastGen: 3, legacyImported: true, phase: "replacing",
+      nonce: "n-rep", currentRef: activeCurRef, pendingRef: activePendRef, emailHash: null, holdDeadline: future,
+      leaseUntil: future, couponSnapshot: [], pendingSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until: future,
+    });
+
+    const mClaim = measured(ctx, 30);
+    const claimed = await ask(mClaim.ctx, { cart: "clean-claimant", codes: ["SOLO"], hold: true });
+    assert.equal(claimed.codes[0].ok, true, "idle, missing-envelope, and unrelated replacing orphan rows must count as 0");
+    assert.ok(claimed.answer?.ref);
+    assert.ok(mClaim.calls.length <= 30);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:clean-claimant")}`)?.data);
   }
 });

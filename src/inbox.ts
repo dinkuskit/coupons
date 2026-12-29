@@ -18,6 +18,7 @@ import {
   OverBudget,
   parseHoldRef,
   parseLegacyHoldRef,
+  pendingCleanupOf,
   PINNED_UNTIL,
   readCoupons,
   sha256,
@@ -313,6 +314,8 @@ async function settleOrder(
         if (envSnap && isCartEnvelope(envSnap.value)) {
           const env = envSnap.value;
           if (env.phase === "settling" && env.generation === parsed.generation && env.currentRef === use.ref) {
+            const pending = pendingCleanupOf(env);
+            if (pending.length) await holds.deleteMany(pending);
             const idle = await guesses.compareAndSet(cartKey, envSnap.revision, toIdleEnvelope(env, nowMs));
             if (!idle.applied) throw new TransientSettlementError("Contention finalizing settling envelope on receipt hit.");
           }
@@ -425,6 +428,7 @@ async function settleOrder(
     const rowIds = [...new Set([
       ...envelopeRowIds(use.ref, env.couponSnapshot),
       ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+      ...pendingCleanupOf(env),
     ])];
     if (rowIds.length) await holds.deleteMany(rowIds);
 
