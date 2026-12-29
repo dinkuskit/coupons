@@ -1025,9 +1025,9 @@ test("legacy import regression: upgraded cart with pre-upgrade h_ hold (unpinned
     assert.equal(badC.codes[0].reason, "not_found");
     assert.equal(ctx.storage.guesses.rows.get(`cart:${hashC}`)?.data.legacyImported, false);
 
-    // Swap attempt and checkout/release MUST both refuse with HOLD_PINNED and leave the pinned h_ row intact.
+    // Swap attempt refuses with HOLD_PINNED; checkout/release is a no-op ({ released: 0 }) leaving the pinned h_ row intact.
     await assert.rejects(ask(ctx, { cart: cartC, codes: ["LEGIMP4"], hold: true }), /HOLD_PINNED/);
-    await assert.rejects(releaseCheckout(ctx, cartC), /HOLD_PINNED/);
+    assert.deepEqual(await releaseCheckout(ctx, cartC), { released: 0 });
     assert.equal(ctx.storage.holds.rows.has(`${hashC}:${c3.id}`), true, "pinned legacy h_ row must survive");
 
     // Matching same-code hold retry reuses pinned legacy ref and preserves deadline.
@@ -1277,4 +1277,94 @@ test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) 
       "refused expired-legacy checkout leaves zero leaked candidate rows",
     );
   });
+});
+
+// ============================================================================
+// Regression: Retryable CONTENTION for competing in-flight staged holds
+// ============================================================================
+test("staged hold contention regression: simultaneous replacing carts return retryable CONTENTION (global and oncePerShopper), while committed winner yields used_up / used_by_you", async () => {
+  const isRetryableContention = err =>
+    err?.name === "PluginRouteError" &&
+    err?.code === "CONTENTION" &&
+    err?.status === 409 &&
+    err?.retryable === true &&
+    typeof err?.message === "string" &&
+    err.message.startsWith("CONTENTION:");
+
+  for (const scenario of [
+    {
+      name: "global limit=1",
+      terms: { code: "RACEGLOB", limit: "1" },
+      emailA: "alice@example.test",
+      emailB: "bob@example.test",
+      expectedRefusal: "used_up",
+    },
+    {
+      name: "oncePerShopper matching email",
+      terms: { code: "RACESHOP", oncePerShopper: true },
+      emailA: "same@example.test",
+      emailB: "SAME@example.test",
+      expectedRefusal: "used_by_you",
+    },
+  ]) {
+    const ctx = store();
+    await save(ctx, scenario.terms);
+
+    // Deterministic barrier: hold BOTH cart-a and cart-b right after holds.putMany stages their h1. rows,
+    // before EITHER calls checkLimits (holds.query), so both see each other's staged replacing row.
+    const realPutMany = ctx.storage.holds.putMany;
+    let stagedCount = 0;
+    const bothStaged = Promise.withResolvers();
+    ctx.storage.holds.putMany = async items => {
+      const res = await realPutMany.call(ctx.storage.holds, items);
+      stagedCount++;
+      if (stagedCount === 2) {
+        ctx.storage.holds.putMany = realPutMany;
+        bothStaged.resolve();
+      } else {
+        await bothStaged.promise;
+      }
+      return res;
+    };
+
+    const mA = measured(ctx, 30);
+    const mB = measured(ctx, 30);
+    const [resA, resB] = await Promise.allSettled([
+      ask(mA.ctx, { cart: "cart-a", email: scenario.emailA, codes: [scenario.terms.code], hold: true }),
+      ask(mB.ctx, { cart: "cart-b", email: scenario.emailB, codes: [scenario.terms.code], hold: true }),
+    ]);
+
+    assert.equal(resA.status, "rejected", `${scenario.name}: cart-a must reject with CONTENTION, not used_up/used_by_you`);
+    assert.equal(resB.status, "rejected", `${scenario.name}: cart-b must reject with CONTENTION, not used_up/used_by_you`);
+    assert.equal(isRetryableContention(resA.reason), true, `${scenario.name}: cart-a error must be retryable CONTENTION`);
+    assert.equal(isRetryableContention(resB.reason), true, `${scenario.name}: cart-b error must be retryable CONTENTION`);
+    assert.ok(mA.calls.length <= 28, `${scenario.name}: cart-a used ${mA.calls.length} calls`);
+    assert.ok(mB.calls.length <= 28, `${scenario.name}: cart-b used ${mB.calls.length} calls`);
+
+    // Both carts aborted cleanly with zero leaked staged rows and plain-prototype idle envelopes.
+    assert.equal(ctx.storage.holds.rows.size, 0, `${scenario.name}: zero leaked staged rows after CONTENTION abort`);
+    const envA = ctx.storage.guesses.rows.get(`cart:${sha256("cart:cart-a")}`)?.data;
+    const envB = ctx.storage.guesses.rows.get(`cart:${sha256("cart:cart-b")}`)?.data;
+    assert.equal(envA?.phase, "idle");
+    assert.equal(envB?.phase, "idle");
+    assertPlainPrototypes(envA);
+    assertPlainPrototypes(envB);
+
+    // Retry: cart-a commits first -> happy path uses zero guesses.getMany authority checks; cart-b then gets used_up / used_by_you!
+    const mWin = measured(ctx, 30);
+    const winner = await ask(mWin.ctx, { cart: "cart-a", email: scenario.emailA, codes: [scenario.terms.code], hold: true });
+    assert.equal(winner.codes[0].ok, true, `${scenario.name}: retry winner succeeds`);
+    assert.ok(winner.answer?.ref);
+    assert.ok(mWin.calls.length <= 28);
+    assert.equal(mWin.calls.includes("guesses.getMany"), false, `${scenario.name}: happy path makes zero extra guesses.getMany calls`);
+
+    // When cart-a has already committed (open), cart-b sees committed authority and gets used_up / used_by_you (not CONTENTION).
+    const mLose = measured(ctx, 30);
+    const loser = await ask(mLose.ctx, { cart: "cart-b", email: scenario.emailB, codes: [scenario.terms.code], hold: true });
+    assert.equal(loser.answer, null, `${scenario.name}: loser after commit gets refusal, not hold`);
+    assert.equal(loser.codes[0].ok, false);
+    assert.equal(loser.codes[0].reason, scenario.expectedRefusal, `${scenario.name}: committed winner yields ${scenario.expectedRefusal}`);
+    assert.ok(mLose.calls.length <= 28);
+    assert.equal(ctx.storage.holds.rows.size, 1, `${scenario.name}: only winner hold remains`);
+  }
 });

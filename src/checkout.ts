@@ -394,11 +394,37 @@ function legacyHoldsShopper(legacyHolds: readonly Hold[], cartHash: string, coup
   return legacyHolds.some(row => row.email === emailHash && isLiveLegacyHold(row, cartHash, couponId, nowMs, atIso));
 }
 
+function isCommittedHoldRef(ref: string, otherEnv: GuessDoc | undefined, nowMs: number): boolean {
+  if (parseHoldRef(ref) === null) return true;
+  if (!otherEnv || !isCartEnvelope(otherEnv)) return true;
+  if (otherEnv.currentRef !== ref) return false;
+  if (otherEnv.phase === "pinned" || otherEnv.phase === "pinning" || otherEnv.phase === "settling") return true;
+  if (otherEnv.phase === "open" || otherEnv.phase === "replacing" || (otherEnv.phase === "aborting" && otherEnv.abortTarget === "open")) {
+    return Boolean(otherEnv.holdDeadline && Date.parse(otherEnv.holdDeadline) > nowMs);
+  }
+  return false;
+}
+
+const isPotentiallyStagedCart = (refs: ReadonlySet<string>): boolean => {
+  for (const ref of refs) if (parseHoldRef(ref) === null) return false;
+  return refs.size > 0;
+};
+
+const definiteCommittedCount = (byCart: Map<string, Set<string>> | undefined): number => {
+  if (!byCart) return 0;
+  let committed = 0;
+  for (const refs of byCart.values()) if (!isPotentiallyStagedCart(refs)) committed++;
+  return committed;
+};
+
 /**
  * Authoritative post-stage recount (`D2`, `D8`, Blocker #2):
  * Reads all active `holds` strictly before any `uses` read; in saturated `holds.count()` fallbacks,
  * subtracts at most `1` for the prior generation ONLY when the already-read `CartEnvelope` is `open`/`pinned`
  * or an unimported pre-upgrade legacy `h_` hold for this cart is unexpired and unequivocally holds that exact scope.
+ * When exact hold reads see competing `h1.` holds pushing a coupon to/over limit, resolves them via one batched
+ * `guesses.getMany` against each cart's `CartEnvelope` authority so in-flight staged (`replacing`) holds yield
+ * retryable `CONTENTION` rather than false `used_up` / `used_by_you`.
  */
 async function checkLimits(
   ctx: PluginContext,
@@ -429,16 +455,23 @@ async function checkLimits(
 
   const otherHeldById = new Map<string, number>();
   const otherShopperHeldById = new Map<string, number>();
+  const otherRefsById = new Map<string, Map<string, Set<string>>>();
+  const otherShopperRefsById = new Map<string, Map<string, Set<string>>>();
+  const addOtherRef = (map: Map<string, Map<string, Set<string>>>, couponId: string, otherCart: string, ref: string) => {
+    let byCart = map.get(couponId);
+    if (!byCart) { byCart = new Map(); map.set(couponId, byCart); }
+    let refs = byCart.get(otherCart);
+    if (!refs) { refs = new Set(); byCart.set(otherCart, refs); }
+    refs.add(ref);
+  };
 
   if (limitIds.length && holdsPage && !holdsPage.hasMore) {
-    const seenPairs = new Set<string>();
+    for (const id of limitIds) otherRefsById.set(id, new Map());
     for (const { data } of holdsPage.items) {
       if (data.cart === cartHash) continue;
-      const pair = `${data.coupon}:${data.cart}`;
-      if (seenPairs.has(pair)) continue;
-      seenPairs.add(pair);
-      otherHeldById.set(data.coupon, (otherHeldById.get(data.coupon) ?? 0) + 1);
+      addOtherRef(otherRefsById, data.coupon, data.cart, data.ref);
     }
+    for (const [id, byCart] of otherRefsById) otherHeldById.set(id, byCart.size);
   } else if (limitIds.length) {
     const totals = await Promise.all(limitIds.map(async id => ({ id, total: await holds.count({ coupon: id, until: { gt: at } }) })));
     for (const { id, total } of totals) {
@@ -460,14 +493,12 @@ async function checkLimits(
   }
 
   if (shopperIds.length && shopperHoldsPage && !shopperHoldsPage.hasMore) {
-    const seenPairs = new Set<string>();
+    for (const id of shopperIds) otherShopperRefsById.set(id, new Map());
     for (const { data } of shopperHoldsPage.items) {
       if (data.cart === cartHash) continue;
-      const pair = `${data.coupon}:${data.cart}`;
-      if (seenPairs.has(pair)) continue;
-      seenPairs.add(pair);
-      otherShopperHeldById.set(data.coupon, (otherShopperHeldById.get(data.coupon) ?? 0) + 1);
+      addOtherRef(otherShopperRefsById, data.coupon, data.cart, data.ref);
     }
+    for (const [id, byCart] of otherShopperRefsById) otherShopperHeldById.set(id, byCart.size);
   } else if (email && shopperIds.length) {
     for (const id of shopperIds) {
       const coupon = couponById.get(id)!;
@@ -484,11 +515,21 @@ async function checkLimits(
     }
   }
 
-  // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by holds.
-  const limitUseIds = limitIds.filter(id => (otherHeldById.get(id) ?? 0) < couponById.get(id)!.limit!);
+  // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by committed/overflow holds.
+  const limitUseIds = limitIds.filter(id => {
+    const limit = couponById.get(id)!.limit!;
+    const byCart = otherRefsById.get(id);
+    if (byCart) return definiteCommittedCount(byCart) < limit;
+    return (otherHeldById.get(id) ?? 0) < limit;
+  });
   const shopperUseIds = shopperIds.filter(id => {
     const coupon = couponById.get(id)!;
-    if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) return false;
+    if (coupon.limit !== undefined) {
+      const byCart = otherRefsById.get(id);
+      if (byCart ? definiteCommittedCount(byCart) >= coupon.limit : (otherHeldById.get(id) ?? 0) >= coupon.limit) return false;
+    }
+    const shopperByCart = otherShopperRefsById.get(id);
+    if (shopperByCart) return definiteCommittedCount(shopperByCart) === 0;
     return (otherShopperHeldById.get(id) ?? 0) === 0;
   });
 
@@ -513,37 +554,149 @@ async function checkLimits(
     }
   }
 
+  // Resolve known paid-use counts and gather competing carts whose h1. holds push any coupon to/over limit.
+  const resolvedUsed = new Map<string, number>();
+  const resolvedShopperUsed = new Map<string, number>();
+  const cartsToInspect = new Set<string>();
+
+  for (const { id, coupon } of entries) {
+    const otherHeld = otherHeldById.get(id) ?? 0;
+    if (coupon.limit !== undefined) {
+      let used: number | undefined;
+      if (limitUsesExact) {
+        used = usedTotalById.get(id) ?? 0;
+        resolvedUsed.set(id, used);
+      } else if (otherHeld < coupon.limit) {
+        used = await uses.count({ coupon: id, test: false });
+        resolvedUsed.set(id, used);
+      }
+      const byCart = otherRefsById.get(id);
+      if (byCart && byCart.size > 0 && (used === undefined || (used < coupon.limit && otherHeld + used >= coupon.limit))) {
+        if (definiteCommittedCount(byCart) + (used ?? 0) < coupon.limit) {
+          for (const [otherCart, refs] of byCart) {
+            if (isPotentiallyStagedCart(refs)) cartsToInspect.add(cartEnvelopeKey(otherCart));
+          }
+        }
+      }
+      if (used !== undefined && used >= coupon.limit) continue;
+      if (!byCart && otherHeld + (used ?? 0) >= coupon.limit) continue;
+    }
+    if (coupon.oncePerShopper && email) {
+      const otherShopper = otherShopperHeldById.get(id) ?? 0;
+      let usedByYou: number | undefined;
+      if (shopperUsesExact) {
+        usedByYou = usedShopperById.get(id) ?? 0;
+        resolvedShopperUsed.set(id, usedByYou);
+      } else if (limitUsesExact && coupon.limit !== undefined) {
+        usedByYou = usedShopperById.get(id) ?? 0;
+        resolvedShopperUsed.set(id, usedByYou);
+      } else if (otherShopper === 0) {
+        usedByYou = await uses.count({ coupon: id, email, test: false });
+        resolvedShopperUsed.set(id, usedByYou);
+      }
+      const byCart = otherShopperRefsById.get(id);
+      if (byCart && byCart.size > 0 && (usedByYou === undefined || usedByYou === 0)) {
+        if (definiteCommittedCount(byCart) === 0) {
+          for (const [otherCart, refs] of byCart) {
+            if (isPotentiallyStagedCart(refs)) cartsToInspect.add(cartEnvelopeKey(otherCart));
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 3 (Authority check): single batched CartEnvelope read ONLY when competing h1. holds push a coupon to/over limit.
+  const otherEnvs = cartsToInspect.size > 0
+    ? await db(ctx).guesses.getMany([...cartsToInspect])
+    : new Map<string, GuessDoc>();
+
+  const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number } => {
+    let committed = 0;
+    let staged = 0;
+    for (const [otherCart, refs] of byCart) {
+      const otherEnv = otherEnvs.get(cartEnvelopeKey(otherCart));
+      let isCommitted = false;
+      for (const ref of refs) {
+        if (isCommittedHoldRef(ref, otherEnv, checkNowMs)) {
+          isCommitted = true;
+          break;
+        }
+      }
+      if (isCommitted) committed++;
+      else staged++;
+    }
+    return { committed, staged };
+  };
+
+  let stagedContention = false;
   for (const { id, coupon, at: index } of entries) {
     const otherHeld = otherHeldById.get(id) ?? 0;
     if (coupon.limit !== undefined) {
-      if (otherHeld >= coupon.limit) {
+      const byCart = otherRefsById.get(id);
+      let committedOther = otherHeld;
+      let stagedOther = 0;
+      if (byCart) {
+        const preUsed = resolvedUsed.get(id);
+        if (preUsed !== undefined && preUsed >= coupon.limit) {
+          taken.set(index, "used_up");
+          continue;
+        }
+        if (preUsed === undefined || otherHeld + preUsed >= coupon.limit) {
+          const split = splitOtherHolds(byCart);
+          committedOther = split.committed;
+          stagedOther = split.staged;
+        }
+      }
+      if (committedOther >= coupon.limit) {
         taken.set(index, "used_up");
         continue;
       }
-      const used = limitUsesExact ? (usedTotalById.get(id) ?? 0) : await uses.count({ coupon: id, test: false });
-      if (otherHeld + used >= coupon.limit) {
+      const used = resolvedUsed.has(id) ? resolvedUsed.get(id)! : await uses.count({ coupon: id, test: false });
+      if (committedOther + used >= coupon.limit) {
         taken.set(index, "used_up");
+        continue;
+      }
+      if (committedOther + used + stagedOther >= coupon.limit) {
+        stagedContention = true;
         continue;
       }
     }
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
-      if (otherShopper > 0) {
+      const byCart = otherShopperRefsById.get(id);
+      let committedShopper = otherShopper;
+      let stagedShopper = 0;
+      if (byCart) {
+        const preUsed = resolvedShopperUsed.get(id);
+        if (preUsed !== undefined && preUsed > 0) {
+          taken.set(index, "used_by_you");
+          continue;
+        }
+        if (otherShopper > 0) {
+          const split = splitOtherHolds(byCart);
+          committedShopper = split.committed;
+          stagedShopper = split.staged;
+        }
+      }
+      if (committedShopper > 0) {
         taken.set(index, "used_by_you");
         continue;
       }
-      const usedByYou = shopperUsesExact
-        ? (usedShopperById.get(id) ?? 0)
-        : (limitUsesExact && coupon.limit !== undefined)
-          ? (usedShopperById.get(id) ?? 0)
-          : await uses.count({ coupon: id, email, test: false });
+      const usedByYou = resolvedShopperUsed.has(id)
+        ? resolvedShopperUsed.get(id)!
+        : await uses.count({ coupon: id, email, test: false });
       if (usedByYou > 0) {
         taken.set(index, "used_by_you");
+        continue;
+      }
+      if (stagedShopper > 0) {
+        stagedContention = true;
         continue;
       }
     }
     taken.set(index, coupon.oncePerShopper && hold && !email ? "needs_email" : null);
   }
+  if (stagedContention) contention();
   return taken;
 }
 
@@ -1538,18 +1691,24 @@ async function releaseLegacyHold(
   }
 }
 
+function isPinnedEnvelope(env: CartEnvelope, nowMs: number): boolean {
+  if (env.phase === "pinned" || env.phase === "settling") return true;
+  if (env.phase === "pinning") {
+    return !env.leaseUntil || nowMs < Date.parse(env.leaseUntil) || Boolean(env.holdDeadline && nowMs < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS);
+  }
+  return false;
+}
+
 async function releaseLegacyCartHolds(ctx: PluginContext, cartHash: string, nowMs: number): Promise<number> {
   const { holds } = db(ctx);
   const page = await holds.query({ where: { cart: cartHash }, limit: 20 });
-  const legacyRows = page.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
-  if (!legacyRows.length) return 0;
-  if (legacyRows.some(item => item.data.pinned)) holdPinnedError();
-  await seedLegacyHoldLineage(ctx, legacyRows, nowMs);
+  const unpinned = page.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null && !item.data.pinned);
+  if (!unpinned.length) return 0;
+  await seedLegacyHoldLineage(ctx, unpinned, nowMs);
   let released = 0;
-  for (const { id } of legacyRows) {
+  for (const { id } of unpinned) {
     const current = await holds.getVersioned(id);
-    if (!current) continue;
-    if (current.value.pinned) holdPinnedError();
+    if (!current || current.value.pinned) continue;
     if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
   }
   return released;
@@ -1564,12 +1723,7 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
     return releaseLegacyCartHolds(ctx, cartHash, nowMs);
   }
   const env = snap.value;
-  if (env.phase === "pinned" || env.phase === "settling") holdPinnedError();
-  if (env.phase === "pinning") {
-    if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil) || (env.holdDeadline && nowMs < Date.parse(env.holdDeadline) - CLOCK_SKEW_MARGIN_MS)) {
-      holdPinnedError();
-    }
-  }
+  if (isPinnedEnvelope(env, nowMs)) return 0;
   if ((env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") && env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
     contention();
   }
@@ -1588,7 +1742,11 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
     leaseUntil,
     until: leaseUntil,
   });
-  if (!claimed.applied) contention();
+  if (!claimed.applied) {
+    const latest = await guesses.getVersioned(cartKey);
+    if (latest && isCartEnvelope(latest.value) && isPinnedEnvelope(latest.value, nowMs)) return legacyReleased;
+    contention();
+  }
 
   const rowIds = [...new Set([
     ...envelopeRowIds(env.currentRef, env.couponSnapshot),

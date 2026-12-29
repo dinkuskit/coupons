@@ -103,8 +103,8 @@ test("pinned hold stays counted past expiry, resists sweep/legacy release/code s
     assert.equal((await counts(ctx, one.id)).held, 1);
     assert.equal((await ask(ctx, { cart: "cart-2", codes: ["ONE"], hold: true })).codes[0].reason, "used_up");
 
-    // checkout/release refuses when pinned (D11) and leaves pinned holds untouched.
-    await assert.rejects(routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), /HOLD_PINNED/);
+    // Legacy checkout/release leaves pinned holds untouched and returns { released: 0 }.
+    assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 0 });
     assert.equal(ctx.storage.holds.rows.size, 1);
 
     // Same-cart retry with identical codes keeps the pinned ref and original deadline (no fresh epoch).
@@ -323,7 +323,7 @@ test("CartEnvelope persists fixed 60-minute lineage across release/reclaim and p
   });
 });
 
-test("checkout/release refuses when pinned after query, and holds/release deletes exact generation rows", async () => {
+test("checkout/release preserves a hold pinned after query, and holds/release deletes exact generation rows", async () => {
   const ctx = store();
   await save(ctx, { code: "RACEPIN", limit: "1" });
   const held = await ask(ctx, { codes: ["RACEPIN"], hold: true });
@@ -340,10 +340,7 @@ test("checkout/release refuses when pinned after query, and holds/release delete
     }
     return res;
   };
-  await assert.rejects(
-    routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx),
-    /HOLD_RELEASE_FAILED|HOLD_PINNED|CONTENTION/,
-  );
+  assert.deepEqual(await routes["checkout/release"].handler(storeCode({ cart: "cart-1" }), ctx), { released: 0 });
   ctx.storage.guesses.getVersioned = realGetVersioned;
   assert.equal(ctx.storage.holds.rows.size, 1);
 

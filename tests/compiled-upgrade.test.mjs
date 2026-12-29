@@ -330,7 +330,8 @@ test("compiled runtime: pre-upgrade h_ holds pin, survive sweep/checkout-release
   assert.equal(swp.error, null);
   assert.ok(swp.calls <= CAP);
   const relBlocked = visit(file, { op: "releaseCheckout", input: { cart: "legacy-pin-cart" } });
-  assert.match(relBlocked.error ?? "", /HOLD_PINNED/);
+  assert.equal(relBlocked.error, null);
+  assert.deepEqual(relBlocked.result, { released: 0 });
   const swapBlocked = visit(file, {
     op: "checkout",
     input: { cart: "legacy-pin-cart", codes: ["LEGREL"], lines: checkoutLines(), hold: true },
