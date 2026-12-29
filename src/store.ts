@@ -55,6 +55,56 @@ interface Collection<T> {
 interface Collections { coupons: Collection<Coupon>; holds: Collection<Hold>; uses: Collection<Use>; guesses: Collection<Guess> }
 export const db = (ctx: PluginContext) => ctx.storage as unknown as Collections;
 
+/** Every call under one invocation counts against its bridge budget, and the call past it stops cleanly. */
+export interface Gate { used: number; limit: number; reserve?: () => number }
+export class OverBudget extends Error { override name = "OverBudget"; }
+
+export function requireBudget(gate: Gate, calls: number): void {
+  const reserved = gate.reserve ? gate.reserve() : 0;
+  if (gate.used + calls + reserved > gate.limit) throw new OverBudget();
+}
+
+const isCollection = (value: unknown): value is object => {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { get?: unknown; query?: unknown };
+  return typeof candidate.get === "function" && typeof candidate.query === "function";
+};
+
+/** The same context counting its own calls, so a tall batch or checkout stops before the bridge cap fails it. */
+export function metered(ctx: PluginContext, gate: Gate): PluginContext {
+  const hit = (run: () => Promise<unknown>): Promise<unknown> => {
+    requireBudget(gate, 1);
+    gate.used++;
+    return run();
+  };
+  const wrap = (owner: object): object => new Proxy(owner, {
+    get: (target, prop) => {
+      const value: unknown = (target as Record<string | symbol, unknown>)[prop];
+      return typeof value === "function"
+        ? (...args: unknown[]) => hit(() => (value as (...a: unknown[]) => Promise<unknown>).apply(target, args))
+        : value;
+    },
+  });
+  const inner = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx) as PluginContext;
+  // Workerd's storage is a proxy that creates a collection on access and has no enumerable keys.
+  // Wrapping each collection the first time it is read keeps symbols and non-collection properties as they are.
+  const cached = new Map<string, object>();
+  inner.storage = new Proxy(ctx.storage, {
+    get: (target, prop) => {
+      if (typeof prop === "symbol") return (target as Record<symbol, unknown>)[prop];
+      const found = cached.get(prop);
+      if (found) return found;
+      const value: unknown = (target as Record<string, unknown>)[prop];
+      if (!isCollection(value)) return value;
+      const wrapped = wrap(value);
+      cached.set(prop, wrapped);
+      return wrapped;
+    },
+  }) as PluginContext["storage"];
+  inner.kv = wrap(ctx.kv as object) as PluginContext["kv"];
+  return inner;
+}
+
 export const ZONE_KEY = "settings:timeZone";
 
 /** The store's time zone, which every coupon's days are in; Eastern until the owner picks one. */

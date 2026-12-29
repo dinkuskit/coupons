@@ -4,7 +4,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { usd } from "./dates.js";
 import { price, unmet, type Line } from "./pricing.js";
-import { db, emailKey, newRef, PINNED_UNTIL, sha256, type Guess, type Hold, type HoldMarker, type HoldPin, type Use } from "./store.js";
+import { db, emailKey, metered, newRef, OverBudget, PINNED_UNTIL, requireBudget, sha256, type Gate, type Guess, type Hold, type HoldMarker, type HoldPin, type Use } from "./store.js";
 import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
 /** The name the add-ons door, the order and Commerce's paid news know this plugin's answers by. */
@@ -120,6 +120,8 @@ interface Claim { id: string; revision: string }
 
 // Longer than the sandbox's default 30-second wall time, not the shopper's 60-minute payment window.
 const CLAIM_MS = 60_000;
+/** EmDash's sandbox bridge caps one route invocation at 30 storage+kv calls. */
+const BRIDGE_CAP = 30;
 
 function contention(): never {
   // An unavailable check, not a refused code: the store must keep the codes for retry.
@@ -156,6 +158,7 @@ async function checkLimits(
   const taken = new Map<number, Reason | null>();
   if (!entries.length) return { taken, own: cachedOwn && !cachedOwn.hasMore ? cachedOwn.items : null, ownCache: cachedOwn };
   const { holds, uses } = db(ctx);
+  const couponById = new Map(entries.map(e => [e.id, e.coupon]));
   const limitIds = [...new Set(entries.filter(e => e.coupon.limit !== undefined).map(e => e.id))];
   const shopperOnlyIds = email
     ? [...new Set(entries.filter(e => e.coupon.limit === undefined && e.coupon.oncePerShopper).map(e => e.id))]
@@ -164,12 +167,12 @@ async function checkLimits(
     ? [...new Set(entries.filter(e => e.coupon.limit !== undefined && e.coupon.oncePerShopper).map(e => e.id))]
     : [];
 
+  // Phase 1 (Holds ONLY): finish every active-hold read and fallback before any paid-use read starts,
+  // because the courier writes a paid use before deleting its hold (a413d223).
   let ownCache = cachedOwn;
-  const [holdsPage, usesPage, shopperOnlyHoldsPage, shopperOnlyUsesPage, loadedOwn] = await Promise.all([
+  const [holdsPage, shopperOnlyHoldsPage, loadedOwn] = await Promise.all([
     limitIds.length ? holds.query({ where: { coupon: { in: limitIds }, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-    limitIds.length ? uses.query({ where: { coupon: { in: limitIds }, test: false }, limit: 100 }) : Promise.resolve(null),
     shopperOnlyIds.length ? holds.query({ where: { coupon: { in: shopperOnlyIds }, email: email!, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-    shopperOnlyIds.length ? uses.query({ where: { coupon: { in: shopperOnlyIds }, email: email!, test: false }, limit: 100 }) : Promise.resolve(null),
     hold && !ownCache ? holds.query({ where: { cart }, limit: 20 }) : Promise.resolve(ownCache),
   ]);
   ownCache = loadedOwn;
@@ -208,7 +211,10 @@ async function checkLimits(
       const mineTotal = total ? await mine(id) : 0;
       otherHeldById.set(id, Math.max(0, total - mineTotal));
     }
-    const shopperFallbackIds = shopperLimitIds.filter(id => (otherHeldById.get(id) ?? 0) > 0);
+    const shopperFallbackIds = shopperLimitIds.filter(id => {
+      const held = otherHeldById.get(id) ?? 0;
+      return held > 0 && held < couponById.get(id)!.limit!;
+    });
     if (email && shopperFallbackIds.length) {
       const shopperPage = await holds.query({ where: { coupon: { in: shopperFallbackIds }, email, until: { gt: at } }, limit: 100 });
       if (!shopperPage.hasMore) {
@@ -236,17 +242,29 @@ async function checkLimits(
     }
   }
 
+  // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by holds.
+  const limitUseIds = limitIds.filter(id => (otherHeldById.get(id) ?? 0) < couponById.get(id)!.limit!);
+  const shopperLimitUseIds = shopperLimitIds.filter(
+    id => (otherHeldById.get(id) ?? 0) < couponById.get(id)!.limit! && (otherShopperHeldById.get(id) ?? 0) === 0,
+  );
+  const shopperOnlyUseIds = shopperOnlyIds.filter(id => (otherShopperHeldById.get(id) ?? 0) === 0);
+
+  const [usesPage, shopperOnlyUsesPage] = await Promise.all([
+    limitUseIds.length ? uses.query({ where: { coupon: { in: limitUseIds }, test: false }, limit: 100 }) : Promise.resolve(null),
+    shopperOnlyUseIds.length ? uses.query({ where: { coupon: { in: shopperOnlyUseIds }, email: email!, test: false }, limit: 100 }) : Promise.resolve(null),
+  ]);
+
   const usedTotalById = new Map<string, number>();
   const usedShopperById = new Map<string, number>();
   const limitUsesExact = Boolean(usesPage && !usesPage.hasMore);
   let shopperLimitUsesExact = limitUsesExact;
-  if (limitIds.length && usesPage && limitUsesExact) {
+  if (limitUseIds.length && usesPage && limitUsesExact) {
     for (const { data } of usesPage.items) {
       usedTotalById.set(data.coupon, (usedTotalById.get(data.coupon) ?? 0) + 1);
       if (email && data.email === email) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
     }
-  } else if (email && shopperLimitIds.length) {
-    const shopperUsesPage = await uses.query({ where: { coupon: { in: shopperLimitIds }, email, test: false }, limit: 100 });
+  } else if (email && shopperLimitUseIds.length) {
+    const shopperUsesPage = await uses.query({ where: { coupon: { in: shopperLimitUseIds }, email, test: false }, limit: 100 });
     if (!shopperUsesPage.hasMore) {
       shopperLimitUsesExact = true;
       for (const { data } of shopperUsesPage.items) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
@@ -254,7 +272,7 @@ async function checkLimits(
   }
 
   const shopperOnlyUsesExact = Boolean(shopperOnlyUsesPage && !shopperOnlyUsesPage.hasMore);
-  if (shopperOnlyIds.length && shopperOnlyUsesPage && shopperOnlyUsesExact) {
+  if (shopperOnlyUseIds.length && shopperOnlyUsesPage && shopperOnlyUsesExact) {
     for (const { data } of shopperOnlyUsesPage.items) usedShopperById.set(data.coupon, (usedShopperById.get(data.coupon) ?? 0) + 1);
   }
 
@@ -273,9 +291,13 @@ async function checkLimits(
     }
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
+      if (otherShopper > 0) {
+        taken.set(index, "used_by_you");
+        continue;
+      }
       const exact = coupon.limit !== undefined ? shopperLimitUsesExact : shopperOnlyUsesExact;
       const usedByYou = exact ? (usedShopperById.get(id) ?? 0) : await uses.count({ coupon: id, email, test: false });
-      if (otherShopper + usedByYou > 0) {
+      if (usedByYou > 0) {
         taken.set(index, "used_by_you");
         continue;
       }
@@ -334,6 +356,8 @@ async function ensureLineage(
   coupons: string[],
   now: number,
   seedDeadlines: ReadonlyMap<string, number> = new Map(),
+  gate?: Gate,
+  reserveAfter = 0,
 ): Promise<Map<string, number>> {
   const key = lineageKey(cart);
   const guesses = db(ctx).guesses;
@@ -353,6 +377,7 @@ async function ensureLineage(
       }
     }
     if (!dirty) return new Map(coupons.map(id => [id, map[id]!]));
+    if (gate) requireBudget(gate, 1 + reserveAfter);
     const values = Object.values(map);
     const maxDeadline = values.length ? Math.max(...values) : fresh;
     const next: Guess = { wrong: 0, blocked: false, until: new Date(maxDeadline * 1000).toISOString(), lineage: { ...map } };
@@ -374,18 +399,28 @@ const holdPinnedError = (): never => {
 };
 
 export async function answerCheckout(route: SandboxedRouteContext, ctx: PluginContext): Promise<{ codes: CodeResult[]; answer: AddonAnswer | null; couponDeadlineAt?: number }> {
+  const input = ask(storeOnly(route));
   const claims: Claim[] = [];
-  let result;
+  let releasing = false;
+  const gate: Gate = { used: 0, limit: BRIDGE_CAP, reserve: () => (releasing ? 0 : claims.length) };
+  const inner = metered(ctx, gate);
+  let result: { codes: CodeResult[]; answer: AddonAnswer | null; couponDeadlineAt?: number } | undefined;
+  let overBudget = false;
   try {
-    result = await check(ctx, ask(storeOnly(route)), claims);
+    result = await check(inner, input, claims, gate);
+  } catch (error) {
+    if (error instanceof OverBudget) overBudget = true;
+    else throw error;
   } finally {
-    const released = await Promise.all(claims.map(c => db(ctx).holds.compareAndDelete(c.id, c.revision)));
-    if (result?.answer && released.some(r => !r.applied)) contention();
+    releasing = true;
+    const released = await Promise.all(claims.map(c => db(inner).holds.compareAndDelete(c.id, c.revision)));
+    if (!overBudget && result?.answer && released.some(r => !r.applied)) contention();
   }
-  return result;
+  if (overBudget) contention();
+  return result!;
 }
 
-async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
+async function check(ctx: PluginContext, input: Ask, claims: Claim[], gate: Gate) {
   const now = Date.now(), at = new Date(now).toISOString();
   const cart = await sha256(`cart:${input.cart}`);
   const email = input.email ? await emailKey(input.email) : undefined;
@@ -471,8 +506,11 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
     if (input.hold && !results.some(result => result && !result.ok)) {
       // Acquisition order must not depend on the order shoppers entered their codes.
       for (const { id, coupon } of fresh.sort((a, b) => a.id.localeCompare(b.id))) {
-        if (coupon.limit !== undefined) claims.push(await claim(ctx, id, now));
-        else if (coupon.oncePerShopper && email) claims.push(await claim(ctx, `${id}:${email}`, now));
+        const key = coupon.limit !== undefined ? id : coupon.oncePerShopper && email ? `${id}:${email}` : null;
+        if (!key) continue;
+        // Require room for both acquiring this claim and releasing it in finally.
+        requireBudget(gate, 2);
+        claims.push(await claim(ctx, key, now));
       }
     }
     const { taken: checked, own, ownCache: nextOwnCache } = await checkLimits(ctx, fresh, cart, email, at, input.hold, ownCache);
@@ -559,7 +597,7 @@ async function check(ctx: PluginContext, input: Ask, claims: Claim[]) {
   if (claims.length && Date.now() >= now + CLAIM_MS) contention();
   let couponDeadlineAt: number | undefined;
   if (input.hold) {
-    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now, lastOwn);
+    const held = await hold(ctx, cart, kept.map(entry => entry.id), email, now, lastOwn, gate);
     answer.ref = held.ref;
     couponDeadlineAt = held.couponDeadlineAt;
   }
@@ -574,6 +612,7 @@ async function hold(
   email: string | undefined,
   now: number,
   prefetched: { id: string; data: Hold }[] | null = null,
+  gate?: Gate,
 ): Promise<{ ref: string; couponDeadlineAt?: number }> {
   const items = prefetched ?? (await db(ctx).holds.query({ where: { cart }, limit: 20 })).items;
   const live = items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
@@ -585,6 +624,9 @@ async function hold(
     return { ref: live[0]!.data.ref, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
   }
   if (hasPinned) holdPinnedError();
+  const oldRefs = !same && items.length ? [...new Set(items.map(item => item.data.ref))] : [];
+  const mutationCalls = same ? 0 : oldRefs.length + (items.length ? 1 : 0) + 1;
+  if (gate && !same) requireBudget(gate, 1 + mutationCalls);
   // Seed missing lineage entries for both incoming and outgoing live holds so legacy deadlines survive replacement.
   const seedDeadlines = new Map<string, number>();
   for (const item of live) {
@@ -592,16 +634,17 @@ async function hold(
     if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(item.data.coupon, Math.floor(untilMs / 1000));
   }
   const lineageCoupons = same ? coupons : [...new Set([...coupons, ...live.map(item => item.data.coupon)])];
-  const deadlines = await ensureLineage(ctx, cart, lineageCoupons, now, seedDeadlines);
+  const deadlines = await ensureLineage(ctx, cart, lineageCoupons, now, seedDeadlines, gate, mutationCalls);
   const couponDeadlineAt = earliestDeadline(coupons.flatMap(id => deadlines.has(id) ? [deadlines.get(id)!] : []));
   if (same) return { ref: live[0]!.data.ref, couponDeadlineAt };
+  // Never start fencing/deleting prior holds unless the full replacement plus claim cleanup fits in budget.
+  if (gate) requireBudget(gate, mutationCalls);
   if (items.length) {
     // Fence each outgoing ref via one optimistic CAS on `guesses` before deleteMany so a concurrent holds/pin
     // cannot pin a row we delete, and the marker ages out automatically via the 5-minute sweep.
     const guesses = db(ctx).guesses;
     const nowIso = new Date(now).toISOString();
     const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
-    const oldRefs = [...new Set(items.map(item => item.data.ref))];
     for (const oldRef of oldRefs) {
       const refKey = await holdRefMarkerKey(oldRef);
       const fenced = await guesses.compareAndSet(refKey, null, markerRow({ state: "replaced", orderId: cart, at: nowIso }, markerUntil));
@@ -610,6 +653,7 @@ async function hold(
         if (existing?.state === "pinned") holdPinnedError();
       }
     }
+    if (gate) requireBudget(gate, 2);
     await db(ctx).holds.deleteMany(items.map(item => item.id));
   }
   // The ref names the coupons too, so the paid order is counted against them even after a rename.

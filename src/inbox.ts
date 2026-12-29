@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, markHoldSettled, PluginRouteError } from "./checkout.js";
-import { db, emailKey, findCode, findCodes, readCoupons, sha256 } from "./store.js";
+import { db, emailKey, findCode, findCodes, metered, OverBudget, readCoupons, sha256, type Gate } from "./store.js";
 import { keyOf } from "./terms.js";
 
 /**
@@ -49,51 +49,6 @@ function request(route: SandboxedRouteContext): Record<string, unknown> {
   const input = route.input;
   if (!record(input) || input.courier !== COURIER || typeof input.op !== "string") throw new PluginRouteError("BAD_COURIER_REQUEST", "This is not a courier request.", 400);
   return input;
-}
-
-/** Every call under one invocation counts against its D1 budget, and the call past the budget stops the batch, not the process. */
-interface Gate { used: number; limit: number }
-class OverBudget extends Error { override name = "OverBudget"; }
-
-const isCollection = (value: unknown): value is object => {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as { get?: unknown; query?: unknown };
-  return typeof candidate.get === "function" && typeof candidate.query === "function";
-};
-
-/** The same context counting its own calls, so a tall batch pauses before the budget fails it. */
-function metered(ctx: PluginContext, gate: Gate): PluginContext {
-  const hit = (run: () => Promise<unknown>): Promise<unknown> => {
-    if (gate.used >= gate.limit) throw new OverBudget();
-    gate.used++;
-    return run();
-  };
-  const wrap = (owner: object): object => new Proxy(owner, {
-    get: (target, prop) => {
-      const value: unknown = (target as Record<string | symbol, unknown>)[prop];
-      return typeof value === "function"
-        ? (...args: unknown[]) => hit(() => (value as (...a: unknown[]) => Promise<unknown>).apply(target, args))
-        : value;
-    },
-  });
-  const inner = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx) as PluginContext;
-  // Workerd's storage is a proxy that creates a collection on access and has no enumerable keys.
-  // Wrapping each collection the first time it is read keeps symbols and non-collection properties as they are.
-  const cached = new Map<string, object>();
-  inner.storage = new Proxy(ctx.storage, {
-    get: (target, prop) => {
-      if (typeof prop === "symbol") return (target as Record<symbol, unknown>)[prop];
-      const found = cached.get(prop);
-      if (found) return found;
-      const value: unknown = (target as Record<string, unknown>)[prop];
-      if (!isCollection(value)) return value;
-      const wrapped = wrap(value);
-      cached.set(prop, wrapped);
-      return wrapped;
-    },
-  }) as PluginContext["storage"];
-  inner.kv = wrap(ctx.kv as object) as PluginContext["kv"];
-  return inner;
 }
 
 /** What one batch learned about its coupons, so the ninth order does not re-read what the first read. */
