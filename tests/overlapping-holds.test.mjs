@@ -17,13 +17,17 @@ async function save(ctx, options) {
 async function overlap(ctx, first, second) {
   const holds = ctx.storage.holds;
   const put = holds.put;
+  const putMany = holds.putMany;
   const ready = Promise.withResolvers(), resume = Promise.withResolvers();
-  holds.put = async (...args) => {
+  const intercept = original => async (...args) => {
     holds.put = put;
+    holds.putMany = putMany;
     ready.resolve();
     await resume.promise;
-    return put(...args);
+    return original(...args);
   };
+  holds.put = intercept(put);
+  holds.putMany = intercept(putMany);
   const pending = first();
   try {
     await Promise.race([ready.promise, pending.then(() => assert.fail("first checkout did not reach the hold"))]);
@@ -68,10 +72,13 @@ test("a failed write releases all claims; an abandoned one clears on retry witho
   const start = () => pay(ctx, "cart", "lee@example.test", ["SAVE", "MORE"]);
   const holds = ctx.storage.holds;
   const put = holds.put;
+  const putMany = holds.putMany;
   holds.put = async () => { throw new Error("write stopped"); };
+  holds.putMany = async () => { throw new Error("write stopped"); };
   await assert.rejects(start(), /write stopped/);
   assert.equal(holds.rows.size, 0);
   holds.put = put;
+  holds.putMany = putMany;
 
   const remove = holds.compareAndDelete;
   let abandoned;

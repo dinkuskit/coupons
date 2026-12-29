@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 // Compiled-runtime upgrade proof. Unlike the inbox suite, which reuses one loaded module and
 // one live context, every visit here is a fresh OS process (tests/compiled-visit.mjs) that
 // imports the actual built bundle, rebuilds its storage and kv facades from a JSON backing
-// store on disk, runs under a hard 50-call storage cap, persists, and exits. Resume between
+// store on disk, runs under a hard 30-call storage cap, persists, and exits. Resume between
 // visits can therefore only come from persisted rows and keys — the restart case.
 // The seeded rows below are literal pre-change records (the shapes the code before this
 // change wrote): coupon, use and hold rows, a string delivery bookmark, and no resume cursor.
@@ -22,7 +22,7 @@ const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
 const PARTIAL_KEY = `${BOOKMARK_KEY}:partial`;
 const AFTER = "legacy-page-0";
 const NEXT = "legacy-page-1";
-const CAP = 50;
+const CAP = 30;
 
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const hexId = (prefix, n) => `${prefix}_${n.toString(16).padStart(20, "0")}`;
@@ -41,7 +41,7 @@ const checkoutLines = () => [
  * (8 test orders × 6 codes + 1 real one-use order). Before the upgrade the first order
  * was already counted (6 uses in, its holds out) and one older real use sits outside the
  * batch, so the store starts with 7 uses and 43 holds and the batch still owes 43 uses.
- * One visit under the 50-call cap cannot settle all of that; several restarts must.
+ * One visit under the 30-call cap cannot settle all of that; several restarts must.
  */
 function seed() {
   const at = "2026-11-24T14:00:00.000Z";
@@ -193,9 +193,9 @@ test("compiled runtime: pre-upgrade store resumes a tall paid batch across proce
   t.diagnostic(`batch=9 orders owed=43 uses cap=${CAP} visits=${reports.length} ` +
     `saved_per_visit=${reports.map(report => report.result.saved).join(",")} ` +
     `calls_per_visit=${reports.map(report => report.calls).join(",")} pids=${reports.map(report => report.pid).join(",")}`);
-  assert.equal(reports.length, 5, "the owed 43 uses settle in exactly 5 capped visits");
-  assert.deepEqual(reports.map(report => report.result.saved), [12, 6, 12, 6, 7]);
-  assert.deepEqual(reports.map(report => report.calls), [44, 44, 44, 44, 45], "every visit stops short of the hard 50 cap");
+  assert.equal(reports.length, 9, "the owed 43 uses settle in exactly 9 capped visits");
+  assert.deepEqual(reports.map(report => report.result.saved), [6, 6, 6, 4, 6, 6, 6, 3, 0]);
+  assert.deepEqual(reports.map(report => report.calls), [27, 27, 27, 27, 27, 27, 27, 27, 9], "every visit stays within the 28-call OP budget and under the hard 30 cap");
   assert.equal(savedTotal, 43, "only the uses still owed are saved; seeded uses are never recounted");
   const finished = await readState(file);
   assert.equal(rowCount(finished, "uses"), 50, "7 pre-upgrade uses + 43 owed uses, zero duplicates");

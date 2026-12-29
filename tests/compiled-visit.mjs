@@ -6,7 +6,7 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-const CAP = 50;
+const CAP = 30;
 
 function matches(data, where = {}) {
   return Object.entries(where).every(([key, want]) => {
@@ -48,7 +48,15 @@ function collection(name) {
   const rows = state.collections[name];
   const raw = {
     async get(id) { return structuredClone(rows[id]?.data ?? null); },
+    async getMany(ids) {
+      const out = new Map();
+      for (const id of ids) if (id in rows) out.set(id, structuredClone(rows[id].data));
+      return out;
+    },
     async put(id, data) { rows[id] = { data: structuredClone(data), revision: String(++state.clock) }; },
+    async putMany(items) {
+      for (const item of items) rows[item.id] = { data: structuredClone(item.data), revision: String(++state.clock) };
+    },
     async delete(id) { const hit = id in rows; delete rows[id]; return hit; },
     async deleteMany(ids) { let gone = 0; for (const id of ids) if (id in rows) { delete rows[id]; gone++; } return gone; },
     async count(where) { return Object.values(rows).filter(row => matches(row.data, where)).length; },
