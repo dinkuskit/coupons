@@ -884,3 +884,59 @@ test("P1 #1 regression: 6-code legacy h_ hold pin, release, and settlement enfor
   assert.ok(setB.calls.length <= 28, `6-code legacy pinned settle used ${setB.calls.length} calls`);
   assert.equal(ctx.storage.holds.rows.size, 0);
 });
+
+// ============================================================================
+// Workerd Workers RPC DataCloneError regression: plain Object/Array prototypes
+// ============================================================================
+test("workerd RPC safety: persisted storage/kv writes reject null/non-plain prototypes and CartEnvelope uses plain objects", async () => {
+  const ctx = store();
+  const nullProto = Object.create(null);
+  nullProto.k = 1;
+
+  await assert.rejects(() => ctx.storage.guesses.put("bad-root", nullProto), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.storage.guesses.put("bad-nested", { lineage: nullProto }), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.storage.guesses.put("bad-array", { items: [{ nested: nullProto }] }), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.storage.holds.putMany([{ id: "h", data: { when: new Date() } }]), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.storage.guesses.compareAndSet("bad-cas", null, { lineage: Object.create(null) }), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.kv.set("bad-kv", { map: new Map() }), { name: "DataCloneError" });
+  await assert.rejects(() => ctx.kv.compareAndSet("bad-kv-cas", null, { inner: Object.create(null) }), { name: "DataCloneError" });
+
+  // Exercise emptyCartEnvelope (wrong guess), open hold commit, and toIdleEnvelope/pruneLineage (release).
+  await save(ctx, { code: "PLAIN10", discount: "percent", percent: "10", limit: "2" });
+  const cart = "cart-plain-proto";
+  const cartKey = `cart:${sha256(`cart:${cart}`)}`;
+
+  // 1. Wrong code creates CartEnvelope from emptyCartEnvelope().
+  const bad = await ask(ctx, { cart, connection: "conn-plain", codes: ["NOPE"], hold: false });
+  assert.equal(bad.codes[0].ok, false);
+  const afterWrong = ctx.storage.guesses.rows.get(cartKey)?.data;
+  assert.equal(Object.getPrototypeOf(afterWrong), Object.prototype);
+  assert.equal(Object.getPrototypeOf(afterWrong.lineage), Object.prototype);
+
+  // 2. Valid hold commits CartEnvelope with lineage entries.
+  const held = await ask(ctx, { cart, connection: "conn-plain", codes: ["PLAIN10"], hold: true });
+  assert.ok(held.answer?.ref);
+  const afterOpen = ctx.storage.guesses.rows.get(cartKey)?.data;
+  assert.equal(Object.getPrototypeOf(afterOpen), Object.prototype);
+  assert.equal(Object.getPrototypeOf(afterOpen.lineage), Object.prototype);
+
+  // 3. Release transitions through toIdleEnvelope() -> pruneLineage().
+  const rel = await releaseCheckout(ctx, cart);
+  assert.equal(rel.released, 1);
+  const afterIdle = ctx.storage.guesses.rows.get(cartKey)?.data;
+  assert.equal(afterIdle.phase, "idle");
+  assert.equal(Object.getPrototypeOf(afterIdle), Object.prototype);
+  assert.equal(Object.getPrototypeOf(afterIdle.lineage), Object.prototype);
+
+  // 4. Pin + settle also transitions through toIdleEnvelope() -> pruneLineage() with plain prototypes.
+  const held2 = await ask(ctx, { cart, connection: "conn-plain", codes: ["PLAIN10"], hold: true });
+  assert.ok(held2.answer?.ref);
+  const pinned = await pin(ctx, { orderId: "ord-plain", attemptId: "att-1", operationKey: "op-plain", holdRef: held2.answer.ref });
+  assert.equal(pinned.ok, true);
+  const settled = await deliver(ctx, [paid("ord-plain", { from: "dinkus-coupons", ref: held2.answer.ref, codes: ["PLAIN10"] })]);
+  assert.equal(settled.saved, 1);
+  const afterSettle = ctx.storage.guesses.rows.get(cartKey)?.data;
+  assert.equal(afterSettle.phase, "idle");
+  assert.equal(Object.getPrototypeOf(afterSettle), Object.prototype);
+  assert.equal(Object.getPrototypeOf(afterSettle.lineage), Object.prototype);
+});

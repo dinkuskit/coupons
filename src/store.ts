@@ -337,10 +337,13 @@ export function isQuarantineRecord(value: unknown): value is QuarantineRecord {
   return isRecord(value) && value.kind === "quarantine" && typeof value.orderId === "string" && typeof value.reason === "string";
 }
 
+const UNSAFE_LINEAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function pruneLineage(lineage: Record<string, number> | undefined, nowSec: number): Record<string, number> {
-  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  const out: Record<string, number> = {};
   if (!lineage || !isRecord(lineage)) return out;
   for (const [id, deadline] of Object.entries(lineage)) {
+    if (UNSAFE_LINEAGE_KEYS.has(id)) continue;
     if (typeof deadline === "number" && Number.isSafeInteger(deadline) && deadline > nowSec) out[id] = deadline;
   }
   return out;
@@ -380,7 +383,7 @@ export function emptyCartEnvelope(cartHash: string, nowMs = Date.now()): CartEnv
     holdDeadline: null,
     leaseUntil: null,
     couponSnapshot: [],
-    lineage: Object.create(null) as Record<string, number>,
+    lineage: {},
     owner: null,
     wrong: 0,
     blocked: false,

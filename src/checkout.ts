@@ -536,7 +536,7 @@ const sameSnapshot = (a: CouponSnapshot[], entries: Entry[], emailHash: string |
 
 const deadlineFromEnvelope = (env: CartEnvelope, nowMs: number): number | undefined => {
   const fromLineage = earliestDeadline(env.couponSnapshot.flatMap(c => {
-    const d = env.lineage[c.id];
+    const d = Object.hasOwn(env.lineage, c.id) ? env.lineage[c.id] : undefined;
     return typeof d === "number" ? [d] : [];
   }));
   if (fromLineage !== undefined) return fromLineage;
@@ -912,15 +912,15 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     legacyLineageDoc && "lineage" in legacyLineageDoc ? legacyLineageDoc.lineage : undefined,
     nowSec,
   );
-  const existingLineage = { ...inheritedLegacyLineage, ...pruneLineage(env.lineage, nowSec) };
+  const existingLineage: Record<string, number> = { ...inheritedLegacyLineage, ...pruneLineage(env.lineage, nowSec) };
   for (const [id, deadline] of legacySeedDeadlines) {
-    if (deadline > nowSec && (existingLineage[id] === undefined || deadline < existingLineage[id]!)) {
+    if (deadline > nowSec && (!Object.hasOwn(existingLineage, id) || deadline < existingLineage[id]!)) {
       existingLineage[id] = deadline;
     }
   }
   const freshEpochSec = Math.floor((now + HOLD_MS) / 1000);
   const rowUntilFor = (couponId: string): string => {
-    const deadlineSec = existingLineage[couponId] ?? freshEpochSec;
+    const deadlineSec = Object.hasOwn(existingLineage, couponId) ? existingLineage[couponId]! : freshEpochSec;
     const capMs = Math.min(now + HOLD_MS, deadlineSec * 1000);
     return new Date(Math.max(now + 1000, capMs)).toISOString();
   };
@@ -1086,9 +1086,9 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   }
 
   // Commit CartEnvelope (replacing -> open) and update lineage ONLY on commit (D6, D18).
-  const updatedLineage = { ...existingLineage };
+  const updatedLineage: Record<string, number> = { ...existingLineage };
   for (const entry of kept) {
-    if (updatedLineage[entry.id] === undefined) updatedLineage[entry.id] = freshEpochSec;
+    if (!Object.hasOwn(updatedLineage, entry.id)) updatedLineage[entry.id] = freshEpochSec;
   }
   const couponDeadlineAt = earliestDeadline(kept.map(entry => updatedLineage[entry.id]!));
   const holdDeadlineMs = Math.min(
@@ -1189,7 +1189,7 @@ async function ensureLegacyLineage(
     const map = pruneLineage(rawLineage, nowSec);
     let dirty = rawLineage ? Object.keys(rawLineage).length !== Object.keys(map).length : false;
     for (const id of coupons) {
-      if (map[id] === undefined) {
+      if (!Object.hasOwn(map, id)) {
         const seeded = seedDeadlines.get(id);
         map[id] = seeded !== undefined && seeded > nowSec ? Math.min(fresh, seeded) : fresh;
         dirty = true;
