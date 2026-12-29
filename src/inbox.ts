@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, markHoldSettled, PluginRouteError } from "./checkout.js";
-import { db, emailKey, findCode, readCoupon, sha256 } from "./store.js";
+import { db, emailKey, findCode, findCodes, readCoupons, sha256 } from "./store.js";
 import { keyOf } from "./terms.js";
 
 /**
@@ -16,8 +16,8 @@ const MAX_ITEMS = 100;
 const LAST_VISIT = "courier:last-visit";
 const BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(TOPIC)}`;
 const LATE_AFTER_MS = 5 * 60_000;
-/** Every storage or kv call is one D1 query and an invocation holds about 50; 45 leaves room for the runtime's own. */
-const OPS = 45;
+/** EmDash's sandbox bridge caps invocations at 30 storage+kv calls; 28 leaves headroom (26 for orders + 2 for cursor/bookmark). */
+const OPS = 28;
 /** Finished prefix of the bookmark's page. The courier re-offers that page, so the next tick starts there. */
 const PARTIAL = `${BOOKMARK}:partial`;
 
@@ -111,24 +111,38 @@ async function count(ctx: PluginContext, use: NonNullable<ReturnType<typeof paid
   // The coupons the hold named, so an edit, rename or turn-off since checkout never loses the use; else the codes.
   const named = (use.ref?.split(".").slice(1) ?? []).filter(id => /^c_[0-9a-f]{20}$/.test(id));
   let ids: string[];
-  if (named.length) ids = named;
-  else {
+  if (named.length) {
+    ids = named;
+    const unseen = [...new Set(ids)].filter(id => !seen.coupon.has(id));
+    if (unseen.length) {
+      const found = await readCoupons(ctx, unseen);
+      for (const id of unseen) seen.coupon.set(id, found.has(id));
+    }
+  } else {
     ids = [];
-    for (const code of use.codes) {
-      const key = keyOf(code);
-      let id = seen.code.get(key);
-      if (id === undefined) {
-        const hit = await findCode(ctx, code);
-        id = hit && hit.id.length <= 64 ? hit.id : null;
+    const unseenKeys = [...new Set(use.codes.map(keyOf))].filter(key => !seen.code.has(key));
+    if (unseenKeys.length === 1) {
+      const key = unseenKeys[0]!;
+      const code = use.codes.find(c => keyOf(c) === key)!;
+      const hit = await findCode(ctx, code);
+      const id = hit && hit.id.length <= 64 ? hit.id : null;
+      seen.code.set(key, id);
+      if (id) seen.coupon.set(id, true);
+    } else if (unseenKeys.length > 1) {
+      const found = await findCodes(ctx, unseenKeys);
+      for (const key of unseenKeys) {
+        const id = found.get(key)?.id ?? null;
         seen.code.set(key, id);
+        if (id) seen.coupon.set(id, true);
       }
-      if (id) { seen.coupon.set(id, true); ids.push(id); }
+    }
+    for (const code of use.codes) {
+      const id = seen.code.get(keyOf(code));
+      if (id) ids.push(id);
     }
   }
   for (const id of new Set(ids)) {
-    let alive = seen.coupon.get(id);
-    if (alive === undefined) { alive = (await readCoupon(ctx, id)) !== null; seen.coupon.set(id, alive); }
-    if (!alive) continue;
+    if (!seen.coupon.get(id)) continue;
     const row = { coupon: id, order: use.order, ...(email ? { email } : {}), test: use.test, at };
     if ((await db(ctx).uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) progress.saved++;
   }

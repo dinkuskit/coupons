@@ -19,7 +19,7 @@ export interface HoldPin {
 export interface Hold { coupon: string; cart: string; ref: string; email?: string; until: string; pinned?: HoldPin }
 /** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
 export interface Use { coupon: string; order: string; email?: string; test: boolean; at: string }
-/** Hold lifecycle marker stored with `guesses` so the 15-minute sweep cleans finished markers while keeping pinned ones. */
+/** Hold lifecycle marker stored with `guesses` so the 5-minute sweep cleans finished markers while keeping pinned ones. */
 export interface HoldMarker {
   state: "pinned" | "released" | "settled" | "replaced";
   orderId: string;
@@ -40,7 +40,9 @@ export interface Guess {
 
 interface Collection<T> {
   get(id: string): Promise<T | null>;
+  getMany(ids: string[]): Promise<Map<string, T>>;
   put(id: string, data: T): Promise<void>;
+  putMany(items: { id: string; data: T }[]): Promise<void>;
   delete(id: string): Promise<boolean>;
   deleteMany(ids: string[]): Promise<number>;
   count(where?: Record<string, unknown>): Promise<number>;
@@ -76,6 +78,21 @@ export async function readCoupon(ctx: PluginContext, id: string): Promise<Coupon
   return isCoupon(found) ? found : null;
 }
 
+/** Batch-loads coupons by id in one bridge call when multiple ids are requested. */
+export async function readCoupons(ctx: PluginContext, ids: string[]): Promise<Map<string, Coupon>> {
+  const valid = [...new Set(ids)].filter(id => id.length <= 64);
+  const out = new Map<string, Coupon>();
+  if (!valid.length) return out;
+  if (valid.length === 1) {
+    const coupon = await readCoupon(ctx, valid[0]!);
+    if (coupon) out.set(valid[0]!, coupon);
+    return out;
+  }
+  const found = await db(ctx).coupons.getMany(valid);
+  for (const [id, data] of found) if (isCoupon(data)) out.set(id, data);
+  return out;
+}
+
 /** The coupon a typed code names, whatever its case. */
 export async function findCode(ctx: PluginContext, code: string): Promise<{ id: string; coupon: Coupon } | null> {
   const page = await db(ctx).coupons.query({ where: { key: keyOf(code) }, limit: 1 });
@@ -83,7 +100,19 @@ export async function findCode(ctx: PluginContext, code: string): Promise<{ id: 
   return hit && isCoupon(hit.data) ? { id: hit.id, coupon: hit.data } : null;
 }
 
-export async function listCoupons(ctx: PluginContext, cursor?: string, limit = 25) {
+/** Batch-loads coupons by normalized lookup key in one indexed query. */
+export async function findCodes(ctx: PluginContext, keys: string[]): Promise<Map<string, { id: string; coupon: Coupon }>> {
+  const unique = [...new Set(keys)];
+  const out = new Map<string, { id: string; coupon: Coupon }>();
+  if (!unique.length) return out;
+  const page = await db(ctx).coupons.query({ where: { key: { in: unique } }, limit: Math.min(unique.length, 100) });
+  for (const item of page.items) {
+    if (item.id.length <= 64 && isCoupon(item.data)) out.set(item.data.key, { id: item.id, coupon: item.data });
+  }
+  return out;
+}
+
+export async function listCoupons(ctx: PluginContext, cursor?: string, limit = 20) {
   const page = await db(ctx).coupons.query({ orderBy: { createdAt: "desc" }, limit, ...(cursor ? { cursor } : {}) });
   return { items: page.items.filter(item => isCoupon(item.data)), ...(page.hasMore && page.cursor ? { cursor: page.cursor } : {}) };
 }
@@ -148,31 +177,44 @@ export async function countsOf(ctx: PluginContext, id: string, now = new Date().
   return { used, held };
 }
 
-const SWEEP_ROWS_PER_ROUND = 10;
+const SWEEP_ROWS_PER_ROUND = 6;
+const SWEEP_CALL_BUDGET = 28;
 
 /**
  * Deletes up to `rounds` bounded pages of rows whose time has passed from each table: ended holds and finished
- * guess counts. Defaults to one 10-row page per table (at most 42 storage calls total) so a cron tick stays
- * under Cloudflare Workers' 50-subrequest free-tier limit and neither table starves the other.
+ * guess counts. Defaults to one 6-row page per table (at most 26 storage calls total, capped at 28) so each
+ * cron tick stays under EmDash's 30-call sandbox bridge cap and neither table starves the other.
  */
 export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
   const now = new Date().toISOString();
   let gone = 0;
-  for (const name of ["holds", "guesses"] as const) {
-    const collection = db(ctx)[name];
-    for (let round = 0; round < rounds; round++) {
+  let calls = 0;
+  const exhausted = new Set<"holds" | "guesses">();
+  for (let round = 0; round < rounds; round++) {
+    for (const name of ["holds", "guesses"] as const) {
+      if (exhausted.has(name)) continue;
+      if (calls + 1 > SWEEP_CALL_BUDGET) return gone;
+      const collection = db(ctx)[name];
+      calls++;
       const page = await collection.query({ where: { until: { lte: now } }, limit: SWEEP_ROWS_PER_ROUND });
-      if (!page.items.length) break;
+      if (!page.items.length) {
+        exhausted.add(name);
+        continue;
+      }
       for (const { id } of page.items) {
+        if (calls + 2 > SWEEP_CALL_BUDGET) return gone;
         // A checkout can reuse or pin an expired row before the sweep finishes.
+        calls++;
         const current = await collection.getVersioned(id);
         if (!current || current.value.until > now) continue;
         if ("pinned" in current.value && current.value.pinned) continue;
         if ("marker" in current.value && current.value.marker?.state === "pinned") continue;
+        calls++;
         if ((await collection.compareAndDelete(id, current.revision)).applied) gone++;
       }
-      if (!page.hasMore) break;
+      if (!page.hasMore) exhausted.add(name);
     }
+    if (exhausted.size === 2) break;
   }
   return gone;
 }

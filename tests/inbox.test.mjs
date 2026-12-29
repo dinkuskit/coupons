@@ -109,7 +109,7 @@ test("a payment after the hold lapsed still counts, even over the limit, and a r
   assert.equal(await used(ctx, coupon.id), 2);
 });
 
-/** Eight six-code test orders plus one real one-use order: 49 holds, taller than one 50-call window. */
+/** Eight six-code test orders plus one real one-use order: 49 holds, taller than one 30-call window. */
 const tallBatch = async ctx => {
   const money = [];
   for (let i = 1; i <= 5; i++) {
@@ -135,7 +135,7 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
   assert.equal(ctx.storage.holds.rows.size, 49);
   assert.equal(await ctx.kv.get(BOOKMARK_KEY), null);
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   // The courier re-reads the same page while the bookmark stands still, so each tick offers the same 9 orders.
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   let moved = false, ticks = 0, result;
@@ -144,17 +144,17 @@ test("a batch taller than the D1 budget still counts every paid order, one windo
     state.calls = 0;
     result = await inbox(mctx, delivery);
     saves.push(result.saved);
-    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `tick ${ticks} spent ${state.calls} D1 calls`);
     ticks++;
     moved = result.moved;
     if (!moved) assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "the bookmark must not move before every use is saved");
   }
-  assert.equal(moved, true, "the batch must finish under the 50-call budget");
+  assert.equal(moved, true, "the batch must finish under the 30-call budget");
   assert.ok(ticks > 1, "the batch took more than one window");
   assert.equal(result.moved, true);
-  // The first window is interrupted during the second order's hold cleanup, after its 6 uses landed:
-  // the response must report those 6 alongside the first order's 6, not drop the interrupted order.
-  assert.equal(saves[0], 12, "the first interrupted delivery reports every use it persisted");
+  // The first window pauses during the second order after 4 of its 6 uses land:
+  // the response must report those 4 alongside the first order's 6, not drop the interrupted order.
+  assert.equal(saves[0], 10, "the first interrupted delivery reports every use it persisted");
   assert.equal(saves.reduce((sum, saved) => sum + saved, 0), 49, "saved across deliveries adds up to every persisted use");
   assert.equal(saves.reduce((sum, saved) => sum + saved, 0), ctx.storage.uses.rows.size);
   // Test uses are kept but stay out of merchant counts; the one-use code counted exactly once.
@@ -187,7 +187,7 @@ test("pre-budget inbox state without a resume cursor resumes without dropping or
   // A cursor-shaped value without the new fields must be ignored, not taken as orders already done.
   await ctx.kv.set(PARTIAL_KEY, { after: null, done: 8 });
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   let moved = false, ticks = 0;
   const saves = [];
@@ -195,12 +195,12 @@ test("pre-budget inbox state without a resume cursor resumes without dropping or
     state.calls = 0;
     const result = await inbox(mctx, delivery);
     saves.push(result.saved);
-    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `tick ${ticks} spent ${state.calls} D1 calls`);
     ticks++;
     moved = result.moved;
     if (!moved) assert.equal(await ctx.kv.get(BOOKMARK_KEY), null, "the bookmark must not move before every use is saved");
   }
-  assert.equal(moved, true, "the batch must finish under the 50-call budget");
+  assert.equal(moved, true, "the batch must finish under the 30-call budget");
   assert.ok(ticks > 1, "the batch took more than one window");
   // The 6 pre-existing uses are not counted again; every later use is counted exactly once.
   assert.equal(saves.reduce((sum, saved) => sum + saved, 0), 43);
@@ -240,12 +240,12 @@ test("an underfilled page keeps its completed prefix when ordinary orders are ap
   const { ninth, items } = await tallBatch(ctx);
   assert.ok(items.length < 50, "the page can still grow");
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   state.calls = 0;
   const first = await inbox(mctx, delivery);
   assert.equal(first.moved, false);
-  assert.equal(first.saved, 12, "the interrupted delivery still reports every use it persisted");
+  assert.equal(first.saved, 10, "the interrupted delivery still reports every use it persisted");
   const cursor = await ctx.kv.get(PARTIAL_KEY);
   assert.equal(cursor.after, null);
   assert.ok(cursor.done > 0 && cursor.done < items.length);
@@ -263,7 +263,7 @@ test("an underfilled page keeps its completed prefix when ordinary orders are ap
     touched.length = 0;
     state.calls = 0;
     result = await inbox(mctx, { ...delivery, items: grown });
-    assert.ok(state.calls <= 50, `tick ${guard} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `tick ${guard} spent ${state.calls} D1 calls`);
     for (const order of touched) assert.equal(skipped.has(order), false, `resumed into the finished prefix at ${order}`);
     guard++;
   }
@@ -280,7 +280,7 @@ test("a changed completed prefix starts over instead of skipping orders", async 
   const ctx = store();
   const { ninth, items } = await tallBatch(ctx);
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   assert.equal((await inbox(mctx, delivery)).moved, false);
   const cursor = await ctx.kv.get(PARTIAL_KEY);
@@ -306,7 +306,7 @@ test("a pre-change full-page cursor resumes when the page is unchanged, then sto
   for (const [key, row] of [...ctx.storage.holds.rows]) if (row.data.ref === firstRef) await ctx.storage.holds.delete(key);
   await ctx.kv.set(PARTIAL_KEY, { after: null, done: 1, tag: pageTag(items) });
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const touched = trackUses(ctx);
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   state.calls = 0;
@@ -325,7 +325,7 @@ test("a pre-change full-page cursor resumes when the page is unchanged, then sto
     const result = await inbox(mctx, delivery);
     saves.push(result.saved);
     assert.equal(touched.includes("test-1"), false);
-    assert.ok(state.calls <= 50, `tick ${ticks} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `tick ${ticks} spent ${state.calls} D1 calls`);
     ticks++;
     moved = result.moved;
   }
@@ -346,12 +346,12 @@ test("a later page does not erase the bookmark page's partial cursor", async () 
   const page1LastId = page1[page1.length - 1].id;
   const fiftyFirst = paid("order-51", [], { test: true });
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const page = { op: "deliver", from: "dinkus-commerce", topic: "order.paid" };
   state.calls = 0;
   const first = await inbox(mctx, { ...page, after: null, next: page1LastId, items: page1 });
   assert.equal(first.moved, false);
-  assert.equal(first.saved, 12);
+  assert.equal(first.saved, 10);
   const paused = structuredClone(await ctx.kv.get(PARTIAL_KEY));
   assert.equal(paused.after, null);
   assert.ok(paused.done > 0 && paused.done < page1.length);
@@ -380,7 +380,7 @@ test("a later page does not erase the bookmark page's partial cursor", async () 
     state.calls = 0;
     const result = await inbox(mctx, { ...page, after: null, next: page1LastId, items: page1 });
     for (const order of touched) assert.equal(skipped.has(order), false, `page 1 restarted at ${order}`);
-    assert.ok(state.calls <= 50, `retry ${guard} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `retry ${guard} spent ${state.calls} D1 calls`);
     guard++;
     moved = result.moved;
     if (!moved) {
@@ -463,11 +463,11 @@ test("prefixTag uses 64-char SHA-256 hex and restarts safely on prefixTag mismat
   const ctx = store();
   const { items } = await tallBatch(ctx);
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   const first = await inbox(mctx, delivery);
   assert.equal(first.moved, false);
-  assert.ok(state.calls < 50, `tick spent ${state.calls} D1 calls`);
+  assert.ok(state.calls <= 28, `tick spent ${state.calls} D1 calls`);
   const cursor = await ctx.kv.get(PARTIAL_KEY);
   assert.match(cursor.prefixTag, /^[0-9a-f]{64}$/, "prefixTag must be 64-char lowercase SHA-256 hex");
   assert.equal(cursor.prefixTag, pageTag(items.slice(0, cursor.done)));
@@ -478,7 +478,7 @@ test("prefixTag uses 64-char SHA-256 hex and restarts safely on prefixTag mismat
   state.calls = 0;
   const second = await inbox(mctx, delivery);
   assert.equal(second.moved, false);
-  assert.ok(state.calls < 50, `mismatch recovery tick spent ${state.calls} D1 calls`);
+  assert.ok(state.calls <= 28, `mismatch recovery tick spent ${state.calls} D1 calls`);
   assert.equal(touched.includes(items[0].data.orderId), true, "mismatched SHA-256 prefixTag restarts from index 0");
   assert.equal((await ctx.kv.get(PARTIAL_KEY)).prefixTag, pageTag(items.slice(0, (await ctx.kv.get(PARTIAL_KEY)).done)));
 });
@@ -489,8 +489,8 @@ test("concurrent delivery losing PARTIAL CAS on pause does not overwrite the win
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items };
   // Seed an initial PARTIAL cursor after tick 1.
   const firstState = { calls: 0 };
-  assert.equal((await inbox(meter(ctx, 50, firstState), delivery)).moved, false);
-  assert.ok(firstState.calls < 50);
+  assert.equal((await inbox(meter(ctx, 30, firstState), delivery)).moved, false);
+  assert.ok(firstState.calls <= 28);
   const initialCursor = structuredClone(await ctx.kv.get(PARTIAL_KEY));
   // Intercept delivery B after it reads PARTIAL so winner A advances PARTIAL first.
   let injected = false;
@@ -510,9 +510,9 @@ test("concurrent delivery losing PARTIAL CAS on pause does not overwrite the win
     },
   };
   const loserState = { calls: 0 };
-  const loserResult = await inbox(meter({ ...ctx, kv: racingKv }, 50, loserState), delivery);
+  const loserResult = await inbox(meter({ ...ctx, kv: racingKv }, 30, loserState), delivery);
   assert.equal(loserResult.moved, false);
-  assert.ok(loserState.calls < 50, `loser tick spent ${loserState.calls} D1 calls`);
+  assert.ok(loserState.calls <= 28, `loser tick spent ${loserState.calls} D1 calls`);
   assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), winnerCursor, "loser must not overwrite winner's newer PARTIAL cursor");
 });
 
@@ -545,15 +545,15 @@ test("concurrent delivery losing BOOKMARK CAS on completion does not delete a su
   };
   const loserState = { calls: 0 };
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: page1 };
-  const loser = await inbox(meter({ ...ctx, kv: racingKv }, 50, loserState), delivery);
+  const loser = await inbox(meter({ ...ctx, kv: racingKv }, 30, loserState), delivery);
   assert.equal(loser.moved, false, "loser loses BOOKMARK CAS");
-  assert.ok(loserState.calls < 50, `loser tick spent ${loserState.calls} D1 calls`);
+  assert.ok(loserState.calls <= 28, `loser tick spent ${loserState.calls} D1 calls`);
   assert.equal(await ctx.kv.get(BOOKMARK_KEY), "k1", "winner's BOOKMARK stays intact");
   assert.deepEqual(await ctx.kv.get(PARTIAL_KEY), successorCursor, "loser must not delete successor's PARTIAL cursor");
   assert.equal(await used(ctx, coupon.id), 1);
 });
 
-test("code-only orders stay idempotent on retry and stay strictly under the 50-call D1 budget", async () => {
+test("code-only orders stay idempotent on retry and stay strictly under the 30-call D1 budget", async () => {
   const ctx = store();
   const c1 = await save(ctx, { code: "CODE1", percent: "10", combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true });
   const c2 = await save(ctx, { code: "CODE2", percent: "5", combinesWithProduct: true, combinesWithOrder: true, combinesWithShipping: true });
@@ -563,12 +563,12 @@ test("code-only orders stay idempotent on retry and stay strictly under the 50-c
   }
   const delivery = { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k-codes", items };
   const state = { calls: 0 };
-  const mctx = meter(ctx, 50, state);
+  const mctx = meter(ctx, 30, state);
   let moved = false, ticks = 0, totalSaved = 0;
   while (!moved && ticks < 10) {
     state.calls = 0;
     const res = await inbox(mctx, delivery);
-    assert.ok(state.calls < 50, `code-only tick ${ticks} spent ${state.calls} D1 calls`);
+    assert.ok(state.calls <= 28, `code-only tick ${ticks} spent ${state.calls} D1 calls`);
     totalSaved += res.saved;
     moved = res.moved;
     ticks++;
@@ -583,4 +583,33 @@ test("code-only orders stay idempotent on retry and stay strictly under the 50-c
   assert.deepEqual(replay, { courier: 1, saved: 0, moved: false });
   assert.equal(await used(ctx, c1.id), 25);
   assert.equal(await used(ctx, c2.id), 25);
+});
+
+test("6-code pinned paid order settles holds and marks settled under a strict 30-call meter", async () => {
+  const ctx = store();
+  const coupons = [];
+  for (let i = 1; i <= 5; i++) {
+    coupons.push(await save(ctx, { code: `P${i}`, percent: "1", limit: "1", combinesWithOrder: true, combinesWithShipping: true }));
+  }
+  coupons.push(await save(ctx, { code: "PSHIP", discount: "none", freeShipping: true, limit: "1", combinesWithOrder: true, combinesWithShipping: true }));
+  const codes = coupons.map(c => c.code);
+  const { answer } = await routes["checkout/answer"].handler(storeCode({ cart: "pin-cart", codes, lines: lines(), hold: true }), ctx);
+  assert.equal(answer.codes.length, 6);
+  const pinned = await routes["holds/pin"].handler(storeCode({
+    orderId: "order:pin6", attemptId: "att_pin6", operationKey: "op_pin6", holdRef: answer.ref,
+  }), ctx);
+  assert.equal(pinned.ok, true);
+
+  const state = { calls: 0 };
+  const delivery = {
+    op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k-pin6",
+    items: [paid("order:pin6", [{ from: "dinkus-coupons", ref: answer.ref, codes: answer.codes }])],
+  };
+  const settled = await inbox(meter(ctx, 30, state), delivery);
+  assert.deepEqual(settled, { courier: 1, saved: 6, moved: true });
+  assert.ok(state.calls <= 28, `6-code pinned settlement spent ${state.calls} calls`);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  await assert.rejects(routes["holds/pin"].handler(storeCode({
+    orderId: "order:pin6", attemptId: "att_pin6", operationKey: "op_pin6", holdRef: answer.ref,
+  }), ctx), /HOLD_PIN_FAILED/);
 });

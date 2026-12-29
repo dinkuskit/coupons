@@ -108,7 +108,7 @@ Private (`plugins:manage`, store code only). Both take
 `{ orderId, attemptId, operationKey, holdRef }` (each 1 to 200 characters):
 
 - `POST holds/pin` pins every coupon encoded in the exact live hold reference
-  before payment issuance so limit checks, counts, and the 15-minute sweep keep
+  before payment issuance so limit checks, counts, and the 5-minute sweep keep
   the liability counted even past the normal 60-minute hold expiry. It is
   idempotent for the same `(orderId, attemptId, operationKey)` and returns
   `{ ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned }`. A
@@ -134,13 +134,13 @@ re-grant eligibility.
 
 Lineage entries and hold markers live in the existing swept `guesses`
 collection with bounded `until` timestamps (expired epochs and finished
-`released`/`settled`/`replaced` markers age out through the 15-minute `sweep`
+`released`/`settled`/`replaced` markers age out through the 5-minute `sweep`
 cron, while `pinned` markers stay until release or `order.paid` settlement),
 preserving bounded temporary history with zero new storage collections or KV
-growth. Reusing the cart's hold query, skipping redundant per-email hold counts
-when no other cart holds a code, and using one optimistic CAS marker on hold
-replacement keep a full six-code replacement within the combined 50-call
-storage and KV budget.
+growth. Reusing the cart's hold query, batching `oncePerShopper` and limit lookups,
+coalescing wrong-code guess writes, and using one optimistic CAS marker on hold
+replacement keep a full six-code replacement within the combined 30-call
+storage and KV bridge budget.
 
 ## The rules
 
@@ -198,6 +198,6 @@ Dollar amounts (`dollars` and `minimumDollars`) are US dollars such as
 malformed amount such as `0,25` is refused and nothing is saved. Amounts
 already saved as whole cents are read back unchanged.
 
-A timer every 15 minutes deletes ended holds and finished guess counts, so a
+A timer every 5 minutes deletes ended holds and finished guess counts, so a
 store's history stays bounded: one row per coupon, one per paid use, and short-
 lived holds and guess counts.

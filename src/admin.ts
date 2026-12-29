@@ -8,6 +8,7 @@ import { blankDraft, draftFrom, draftOf, termsFrom } from "./terms.js";
 
 /** EmDash's Administrator role. */
 const ADMINISTRATOR = 50;
+const ADMIN_PAGE_SIZE = 20;
 
 type Interaction = { type: "page_load" } | { type: "block_action"; action_id: string; value?: unknown } | { type: "form_submit"; action_id: string; values: Record<string, unknown> };
 
@@ -28,16 +29,24 @@ export const PROBLEM: Record<Exclude<Saved, { saved: unknown }>["problem"], stri
   gone: "That coupon is no longer here.",
 };
 
-export async function list(ctx: PluginContext, cursor?: string, toast?: Toast): Promise<BlockResponse> {
-  const [page, zone, courier] = await Promise.all([listCoupons(ctx, cursor), storeZone(ctx), courierState(ctx)]);
+export async function list(ctx: PluginContext, cursor?: string, toast?: Toast, preloadedZone?: string): Promise<BlockResponse> {
+  const [page, zone, courier] = await Promise.all([
+    listCoupons(ctx, cursor, ADMIN_PAGE_SIZE),
+    preloadedZone !== undefined ? Promise.resolve(preloadedZone) : storeZone(ctx),
+    courierState(ctx),
+  ]);
   const items = await Promise.all(page.items.map(async ({ id, data }) => ({ id, coupon: data, used: await paidUsesOf(ctx, id) })));
   return listScreen({ items, ...(page.cursor ? { cursor: page.cursor } : {}), zone, courier }, toast);
 }
 
-async function open(ctx: PluginContext, id: string, toast?: Toast, problem?: string): Promise<BlockResponse> {
+async function open(ctx: PluginContext, id: string, toast?: Toast, problem?: string, preloadedZone?: string): Promise<BlockResponse> {
   const coupon = await readCoupon(ctx, id);
   if (!coupon) return goneScreen();
-  return couponScreen(id, coupon, await countsOf(ctx, id), await storeZone(ctx), toast, problem);
+  const [counts, zone] = await Promise.all([
+    countsOf(ctx, id),
+    preloadedZone !== undefined ? Promise.resolve(preloadedZone) : storeZone(ctx),
+  ]);
+  return couponScreen(id, coupon, counts, zone, toast, problem);
 }
 
 const cursorOf = (value: unknown) => {
@@ -63,9 +72,9 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
   if (input.type === "form_submit") {
     if (input.action_id === "save_zone") {
       const picked = input.values.timeZone;
-      if (typeof picked !== "string" || !validZone(picked)) return list(ctx, undefined, { message: "Pick a time zone from the list.", type: "error" });
+      if (typeof picked !== "string" || !validZone(picked)) return list(ctx, undefined, { message: "Pick a time zone from the list.", type: "error" }, zone);
       await ctx.kv.set(ZONE_KEY, picked);
-      return list(ctx, undefined, { message: "Saved. Coupon days now follow this time zone.", type: "success" });
+      return list(ctx, undefined, { message: "Saved. Coupon days now follow this time zone.", type: "success" }, picked);
     }
     if (input.action_id === "create") {
       const draft = draftFrom(input.values);
@@ -73,7 +82,7 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
       if ("problems" in checked) return formScreen({ kind: "create" }, draft, zone, checked.problems);
       const saved = await saveCoupon(ctx, checked.terms);
       if ("problem" in saved) return formScreen({ kind: "create" }, draft, zone, [PROBLEM[saved.problem]]);
-      return open(ctx, saved.saved.id, { message: `Coupon ${saved.saved.coupon.code} created.`, type: "success" });
+      return open(ctx, saved.saved.id, { message: `Coupon ${saved.saved.coupon.code} created.`, type: "success" }, undefined, zone);
     }
     const save = /^save:(\d{1,9}):(.+)$/.exec(input.action_id);
     if (save) {
@@ -87,16 +96,16 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
       if ("problems" in checked) return formScreen(mode, draft, zone, checked.problems);
       const saved = await saveCoupon(ctx, checked.terms, { id, version });
       if ("problem" in saved) return formScreen(mode, draft, zone, [PROBLEM[saved.problem]]);
-      return open(ctx, id, { message: "Saved. Checkouts already started keep the terms they began with.", type: "success" });
+      return open(ctx, id, { message: "Saved. Checkouts already started keep the terms they began with.", type: "success" }, undefined, zone);
     }
     return { blocks: [] };
   }
 
   const action = input.action_id;
-  if (action === "list") return list(ctx);
-  if (action === "more") return list(ctx, cursorOf(input.value));
+  if (action === "list") return list(ctx, undefined, undefined, zone);
+  if (action === "more") return list(ctx, cursorOf(input.value), undefined, zone);
   if (action === "new") return formScreen({ kind: "create" }, blankDraft(), zone);
-  if (action === "open") return open(ctx, idOf(input.value));
+  if (action === "open") return open(ctx, idOf(input.value), undefined, undefined, zone);
   if (action === "edit") {
     const id = idOf(input.value), coupon = await readCoupon(ctx, id);
     return coupon ? formScreen({ kind: "edit", id, coupon }, draftOf(coupon, zone), zone) : goneScreen();
@@ -104,8 +113,8 @@ export async function couponsAdmin(route: SandboxedRouteContext, ctx: PluginCont
   if (action === "turn_on" || action === "turn_off") {
     const id = idOf(input.value), on = action === "turn_on";
     const turned = await turnCoupon(ctx, id, on);
-    if ("problem" in turned) return turned.problem === "gone" ? goneScreen() : open(ctx, id, undefined, PROBLEM[turned.problem]);
-    return open(ctx, id, { message: on ? "Turned on." : "Turned off. Shoppers who type it are told it isn't valid.", type: "success" });
+    if ("problem" in turned) return turned.problem === "gone" ? goneScreen() : open(ctx, id, undefined, PROBLEM[turned.problem], zone);
+    return open(ctx, id, { message: on ? "Turned on." : "Turned off. Shoppers who type it are told it isn't valid.", type: "success" }, undefined, zone);
   }
   return { blocks: [] };
 }

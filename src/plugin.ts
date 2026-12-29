@@ -6,7 +6,7 @@ import { sweep } from "./store.js";
 import { getTool, listTool, mcp, saveTool, turnTool } from "./tools.js";
 
 export const SWEEP_TASK = "sweep";
-export const SWEEP_SCHEDULE = "*/15 * * * *";
+export const SWEEP_SCHEDULE = "*/5 * * * *";
 
 /**
  * DinkusKit Coupons: discount codes shoppers type at checkout, kept in the store's own database.
@@ -19,7 +19,7 @@ const plugin = {
     "plugin:activate": async (_event, ctx) => {
       await ctx.cron?.schedule(SWEEP_TASK, { schedule: SWEEP_SCHEDULE });
     },
-    // Every 15 minutes: ended holds and finished guess counts are deleted, so history stays bounded.
+    // Every 5 minutes: ended holds and finished guess counts are deleted, so history stays bounded.
     cron: async (event, ctx) => {
       if (event.name === SWEEP_TASK) await sweep(ctx);
     },

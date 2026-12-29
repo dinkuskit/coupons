@@ -268,10 +268,10 @@ test("coupons, uses and holds saved before the stricter dollar check still load,
   assert.deepEqual([after.version, after.amount, after.minimum], [8, before.amount, before.minimum]);
 });
 
-test("activating schedules the 15-minute sweep that deletes ended holds", async () => {
+test("activating schedules the 5-minute sweep that deletes ended holds", async () => {
   const ctx = store();
   await plugin.hooks["plugin:activate"]({}, ctx);
-  assert.equal(ctx.tasks.get("sweep"), "*/15 * * * *");
+  assert.equal(ctx.tasks.get("sweep"), "*/5 * * * *");
   await ctx.storage.holds.put("old", { coupon: "c", cart: "x", ref: "h", until: new Date(Date.now() - 1).toISOString() });
   await ctx.storage.holds.put("live", { coupon: "c", cart: "y", ref: "h2", until: new Date(Date.now() + 60_000).toISOString() });
   await plugin.hooks.cron({ name: "sweep" }, ctx);

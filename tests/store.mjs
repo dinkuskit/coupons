@@ -19,7 +19,18 @@ function collection() {
   const api = {
     rows,
     async get(id) { return rows.get(id)?.data ?? null; },
+    async getMany(ids) {
+      const out = new Map();
+      for (const id of ids) {
+        const row = rows.get(id);
+        if (row) out.set(id, structuredClone(row.data));
+      }
+      return out;
+    },
     async put(id, data) { rows.set(id, { data: structuredClone(data), revision: String(++clock) }); },
+    async putMany(items) {
+      for (const item of items) rows.set(item.id, { data: structuredClone(item.data), revision: String(++clock) });
+    },
     async delete(id) { return rows.delete(id); },
     async deleteMany(ids) { let gone = 0; for (const id of ids) if (rows.delete(id)) gone++; return gone; },
     async count(where) { return [...rows.values()].filter(row => matches(row.data, where)).length; },
