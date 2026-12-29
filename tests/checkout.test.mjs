@@ -375,3 +375,209 @@ test("a product code used alone saves, holds and counts its discount", async () 
   assert.equal((await counts(ctx, mug10.id)).used, 1);
   assert.equal((await ask(ctx, { codes: ["MUG10"], lines: mug(), cart: "cart-3" })).codes[0].reason, "used_up");
 });
+
+test("wrong() CAS exhaustion fails closed with CONTENTION and leaks neither code validity nor holds", async () => {
+  const ctx = store();
+  await save(ctx, { code: "REAL", limit: "1" });
+  const cas = ctx.storage.guesses.compareAndSet;
+  ctx.storage.guesses.compareAndSet = async () => ({ applied: false });
+  await assert.rejects(
+    ask(ctx, { codes: ["BAD1", "REAL"], connection: "203.0.113.10", hold: true }),
+    err => err?.name === "PluginRouteError" && err?.code === "CONTENTION" && err?.status === 409,
+  );
+  assert.equal(ctx.storage.holds.rows.size, 0);
+
+  // Also fails closed when cartGuess succeeds and connectionGuess exhausts 4 CAS retries.
+  let writes = 0;
+  ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+    writes++;
+    if (id.startsWith("connection:")) return { applied: false };
+    return cas.call(ctx.storage.guesses, id, expected, data);
+  };
+  await assert.rejects(
+    ask(ctx, { codes: ["BAD2", "REAL"], connection: "203.0.113.10", hold: true }),
+    err => err?.name === "PluginRouteError" && err?.code === "CONTENTION" && err?.status === 409,
+  );
+  assert.equal(writes, 5);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+});
+
+test("oncePerShopper email probing is throttled per cart and connection without penalizing own-email retries", async () => {
+  const ctx = store();
+  const welcome = await save(ctx, { code: "WELCOME", oncePerShopper: true });
+  await save(ctx, { code: "REAL" });
+  const seedUse = async (i, email) => ctx.storage.uses.put(`seed-${i}`, {
+    coupon: welcome.id, order: `ord-${i}`,
+    email: await (async () => {
+      const { createHash } = await import("node:crypto");
+      return createHash("sha256").update(`email:${email.trim().toLowerCase()}`).digest("hex");
+    })(),
+    test: false, at: "2026-11-24T15:00:00.000Z",
+  });
+  for (let i = 1; i <= 25; i++) await seedUse(i, `victim${i}@example.test`);
+
+  // Normal shopper retrying their own email (with case variation) is never throttled or counted multiple times.
+  for (let retry = 0; retry < 12; retry++) {
+    const email = retry % 2 === 0 ? "victim1@example.test" : "Victim1@Example.test";
+    const res = await ask(ctx, { cart: "normal-retry", connection: "198.51.100.1", codes: ["WELCOME"], email, hold: retry % 3 === 0 });
+    assert.equal(res.codes[0].reason, "used_by_you");
+  }
+  // Fixing a typo / switching to an unused email after hitting used_by_you succeeds and holds cleanly.
+  const typo = await ask(ctx, { cart: "normal-retry", connection: "198.51.100.1", codes: ["WELCOME"], email: "victim2@example.test" });
+  assert.equal(typo.codes[0].reason, "used_by_you");
+  const recovered = await ask(ctx, { cart: "normal-retry", connection: "198.51.100.1", codes: ["WELCOME"], email: "unused@example.test", hold: true });
+  assert.equal(recovered.codes[0].ok, true);
+  assert.ok(recovered.answer?.ref);
+
+  // Per-cart lockout: 4 distinct used_by_you probes return used_by_you; 5th trips try_later (masking used_by_you and companion codes).
+  for (let i = 1; i <= 4; i++) {
+    const res = await ask(ctx, { cart: "probe-cart", connection: "203.0.113.11", codes: ["WELCOME"], email: `victim${i}@example.test` });
+    assert.equal(res.codes[0].reason, "used_by_you");
+  }
+  const fifth = await ask(ctx, {
+    cart: "probe-cart", connection: "203.0.113.11",
+    codes: ["WELCOME", "REAL"], email: "victim5@example.test", hold: true,
+  });
+  assert.deepEqual(fifth.codes.map(c => c.reason), ["try_later", "try_later"]);
+  assert.equal(fifth.answer, null);
+  const blockedUnused = await ask(ctx, {
+    cart: "probe-cart", connection: "203.0.113.11",
+    codes: ["WELCOME", "REAL"], email: "fresh-shopper@example.test",
+  });
+  assert.deepEqual(blockedUnused.codes.map(c => c.reason), ["try_later", "try_later"]);
+
+  // Mixed wrong codes and email probes on one cart preserve each other's counters on the shared guesses row.
+  await ask(ctx, { cart: "mixed-cart", codes: ["W1", "W2"] });
+  await ask(ctx, { cart: "mixed-cart", codes: ["WELCOME"], email: "victim1@example.test" });
+  await ask(ctx, { cart: "mixed-cart", codes: ["W3"] });
+  const mixedCartGuesses = [...ctx.storage.guesses.rows.values()].find(r => r.data.wrong === 3);
+  assert.equal(mixedCartGuesses.data.emailProbes, 1);
+
+  // Email-probe CAS exhaustion (including connectionGuess CAS exhaustion) fails closed with CONTENTION,
+  // leaves zero claims, and never marks cartGuess as seen when connectionGuess fails.
+  const origCas = ctx.storage.guesses.compareAndSet;
+  ctx.storage.guesses.compareAndSet = async () => ({ applied: false });
+  await assert.rejects(
+    ask(ctx, { cart: "cas-probe", codes: ["WELCOME"], email: "victim1@example.test", hold: true }),
+    err => err?.name === "PluginRouteError" && err?.code === "CONTENTION" && err?.status === 409,
+  );
+  ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+    if (id.startsWith("connection:")) return { applied: false };
+    return origCas.call(ctx.storage.guesses, id, expected, data);
+  };
+  await assert.rejects(
+    ask(ctx, { cart: "cas-probe-conn", connection: "203.0.113.55", codes: ["WELCOME"], email: "victim1@example.test", hold: true }),
+    err => err?.name === "PluginRouteError" && err?.code === "CONTENTION" && err?.status === 409,
+  );
+  ctx.storage.guesses.compareAndSet = origCas;
+  assert.equal([...ctx.storage.holds.rows.keys()].some(id => id.startsWith("claim:")), false);
+  // Retrying on cas-probe-conn now succeeds and records both cart and connection probe counts cleanly.
+  const afterConnCas = await ask(ctx, { cart: "cas-probe-conn", connection: "203.0.113.55", codes: ["WELCOME"], email: "victim1@example.test" });
+  assert.equal(afterConnCas.codes[0].reason, "used_by_you");
+  const { createHash } = await import("node:crypto");
+  const connCasKey = `connection:${createHash("sha256").update("connection:203.0.113.55").digest("hex")}`;
+  assert.equal(ctx.storage.guesses.rows.get(connCasKey)?.data.emailProbes, 1);
+
+  // Per-connection lockout across carts: 24 distinct carts probe 1 used_by_you email each, 25th locks out the connection.
+  for (let i = 1; i <= 24; i++) {
+    const res = await ask(ctx, { cart: `conn-probe-${i}`, connection: "203.0.113.77", codes: ["WELCOME"], email: `victim${i}@example.test` });
+    assert.equal(res.codes[0].reason, "used_by_you");
+  }
+  const connTrip = await ask(ctx, { cart: "conn-probe-25", connection: "203.0.113.77", codes: ["WELCOME"], email: "victim25@example.test" });
+  assert.equal(connTrip.codes[0].reason, "try_later");
+  const connBlocked = await ask(ctx, { cart: "conn-probe-26", connection: "203.0.113.77", codes: ["REAL"], email: "unused@example.test" });
+  assert.equal(connBlocked.codes[0].reason, "try_later");
+  // Different connection and hashed storage guarantees hold.
+  assert.equal((await ask(ctx, { cart: "conn-probe-26", connection: "198.51.100.88", codes: ["REAL"], email: "unused@example.test" })).codes[0].ok, true);
+  const serializedGuesses = JSON.stringify([...ctx.storage.guesses.rows.entries()]);
+  assert.doesNotMatch(serializedGuesses, /example\.test|203\.0\.113\.77/);
+
+  // Expired probe rows sweep cleanly across bounded cron ticks and restore normal checking.
+  for (const row of ctx.storage.guesses.rows.values()) row.data.until = new Date(Date.now() - 1).toISOString();
+  for (let tick = 0; tick < 8 && ctx.storage.guesses.rows.size > 0; tick++) {
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+  }
+  assert.equal(ctx.storage.guesses.rows.size, 0);
+  assert.equal((await ask(ctx, { cart: "probe-cart", connection: "203.0.113.77", codes: ["REAL"] })).codes[0].ok, true);
+});
+
+test("wrong() lockout masks valid codes in mixed [REAL, WRONG] batches and concurrent guessing races", async () => {
+  const ctx = store();
+  await save(ctx, { code: "REAL" });
+  for (let i = 0; i < 9; i++) await ask(ctx, { cart: "mixed-wrong", codes: [`W${i}`] });
+  const mixed = await ask(ctx, { cart: "mixed-wrong", codes: ["REAL", "W9"], hold: false });
+  assert.deepEqual(mixed.codes.map(c => c.reason), ["try_later", "not_found"]);
+  assert.equal(mixed.answer, null);
+
+  // Two parallel [BAD1..BAD5, REAL] batches on a fresh cart: the threshold-crossing batch masks REAL to try_later.
+  const [first, second] = await Promise.all([
+    ask(ctx, { cart: "race-wrong", codes: ["B1", "B2", "B3", "B4", "B5", "REAL"], hold: false }),
+    ask(ctx, { cart: "race-wrong", codes: ["B6", "B7", "B8", "B9", "B10", "REAL"], hold: false }),
+  ]);
+  const realReasons = [first.codes[5].reason ?? "ok", second.codes[5].reason ?? "ok"].sort();
+  assert.deepEqual(realReasons, ["ok", "try_later"]);
+});
+
+test("6-code oncePerShopper stack on preview counts 1 probe per request and masks all 6 codes at threshold", async () => {
+  const ctx = store();
+  const codes = ["O1", "O2", "O3", "O4", "O5", "O6"];
+  for (const code of codes) {
+    await save(ctx, { code, percent: "1", oncePerShopper: true, combinesWithOrder: true });
+  }
+  const { createHash } = await import("node:crypto");
+  const firstId = [...ctx.storage.coupons.rows.keys()][0];
+  for (let i = 1; i <= 5; i++) {
+    const emailHash = createHash("sha256").update(`email:p${i}@example.test`).digest("hex");
+    await ctx.storage.uses.put(`o1-use-${i}`, { coupon: firstId, order: `ord-p-${i}`, email: emailHash, test: false, at: "2026-11-24T15:00:00.000Z" });
+  }
+  for (let i = 1; i <= 4; i++) {
+    const res = await ask(ctx, { cart: "stack-probe", codes, email: `p${i}@example.test`, hold: false });
+    assert.deepEqual(res.codes.map(c => c.reason ?? "ok"), ["used_by_you", "ok", "ok", "ok", "ok", "ok"]);
+    assert.deepEqual(res.answer.codes, ["O2", "O3", "O4", "O5", "O6"]);
+  }
+  const cartKey = `cart:${createHash("sha256").update("cart:stack-probe").digest("hex")}`;
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.emailProbes, 4);
+
+  const fifth = await ask(ctx, { cart: "stack-probe", codes, email: "p5@example.test", hold: false });
+  assert.deepEqual(fifth.codes.map(c => c.reason), Array(6).fill("try_later"));
+  assert.equal(fifth.answer, null);
+});
+
+test("pre-upgrade stored guesses rows without emailProbes/emails load, update, enforce, and sweep cleanly", async () => {
+  const ctx = store();
+  await save(ctx, { code: "WELCOME", oncePerShopper: true });
+  await save(ctx, { code: "REAL" });
+  const { createHash } = await import("node:crypto");
+  const [welcomeId] = [...ctx.storage.coupons.rows.entries()].find(([, r]) => r.data.code === "WELCOME");
+  const emailHash = createHash("sha256").update("email:legacy@example.test").digest("hex");
+  await ctx.storage.uses.put("legacy-use", { coupon: welcomeId, order: "ord-legacy", email: emailHash, test: false, at: "2026-11-24T15:00:00.000Z" });
+
+  const future = new Date(Date.now() + 30 * 60_000).toISOString();
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const activeKey = `cart:${createHash("sha256").update("cart:legacy-active").digest("hex")}`;
+  const blockedKey = `cart:${createHash("sha256").update("cart:legacy-blocked").digest("hex")}`;
+  const expiredKey = `cart:${createHash("sha256").update("cart:legacy-expired").digest("hex")}`;
+
+  await ctx.storage.guesses.put(activeKey, { wrong: 8, blocked: false, until: future });
+  await ctx.storage.guesses.put(blockedKey, { wrong: 10, blocked: true, until: future });
+  await ctx.storage.guesses.put(expiredKey, { wrong: 5, blocked: false, until: past });
+
+  assert.equal((await ask(ctx, { cart: "legacy-blocked", codes: ["REAL"] })).codes[0].reason, "try_later");
+
+  const probe = await ask(ctx, { cart: "legacy-active", codes: ["WELCOME"], email: "legacy@example.test" });
+  assert.equal(probe.codes[0].reason, "used_by_you");
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.wrong, 8);
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.until, future);
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.emailProbes, 1);
+
+  const twoMoreWrong = await ask(ctx, { cart: "legacy-active", codes: ["W9", "W10", "REAL"] });
+  assert.deepEqual(twoMoreWrong.codes.map(c => c.reason), ["not_found", "not_found", "try_later"]);
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.wrong, 10);
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.emailProbes, 1);
+  assert.equal(ctx.storage.guesses.rows.get(activeKey)?.data.blocked, true);
+
+  await plugin.hooks.cron({ name: "sweep" }, ctx);
+  assert.equal(ctx.storage.guesses.rows.has(expiredKey), false);
+  assert.equal(ctx.storage.guesses.rows.has(activeKey), true);
+  assert.equal(ctx.storage.guesses.rows.has(blockedKey), true);
+});

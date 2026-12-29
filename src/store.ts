@@ -27,11 +27,15 @@ export interface HoldMarker {
   operationKey?: string;
   at: string;
 }
-/** Wrong codes from one cart or one connection, counted for an hour (coupons-guessing-20261124). */
+/** Wrong codes and email probes from one cart or connection, counted for an hour (coupons-guessing-20261124). */
 export interface Guess {
   wrong: number;
   until: string;
   blocked: boolean;
+  /** Distinct hashed emails that hit `used_by_you` within the current window. */
+  emailProbes?: number;
+  /** Bounded list of hashed emails already counted on this cart so same-email retries are not penalized. */
+  emails?: string[];
   /** Fixed 60-minute coupon lineage deadlines (Unix seconds) for a cart, swept once all epochs expire. */
   lineage?: Record<string, number>;
   /** Hold pin/completion marker, swept after its TTL once no longer pinned. */

@@ -794,3 +794,43 @@ test("replacement with multiple existing non-pinned markers uses one batched gue
     err => err?.name === "PluginRouteError" && err?.code === "HOLD_PINNED" && err?.status === 409,
   );
 });
+
+test("email-probe throttling stays inside the 30-call bridge budget and fails closed on OverBudget with zero leaked claims", async () => {
+  const { ctx, ids } = await setup("1000");
+  const usedEmailHash = createHash("sha256").update(`email:${email}`).digest("hex");
+  await ctx.storage.uses.put("probe-used-trail", {
+    coupon: ids.get("TRAIL"), order: "probe-ord", email: usedEmailHash, test: false, at: "2026-01-01T00:00:00.000Z",
+  });
+
+  // Normal volume: 6 limited oncePerShopper codes with used_by_you + hold:true stays well inside 30 calls.
+  const mNormal = measured(ctx, 30);
+  const resNormal = await ask(mNormal.ctx, { cart: "probe-budget-1", codes: stack, hold: true });
+  assert.equal(resNormal.answer, null);
+  assert.equal(resNormal.codes[0].reason, "used_by_you");
+  assert.ok(mNormal.calls.length <= 25, `expected <= 25 calls on normal used_by_you probe, got ${mNormal.calls.length}`);
+  assert.deepEqual(claimIds(ctx), []);
+
+  // Single overflow (>100 paid uses): 6 limited oncePerShopper codes with used_by_you + hold:true still fits within 30 calls.
+  await seedBulkUses(ctx, [ids.get("CAMP")], 105);
+  const mSingle = measured(ctx, 30);
+  const resSingle = await ask(mSingle.ctx, { cart: "probe-budget-2", codes: stack, hold: true });
+  assert.equal(resSingle.answer, null);
+  assert.equal(resSingle.codes[0].reason, "used_by_you");
+  assert.ok(mSingle.calls.length <= 30, `expected <= 30 calls on single-overflow used_by_you probe, got ${mSingle.calls.length}`);
+  assert.deepEqual(claimIds(ctx), []);
+
+  // Double overflow (>100 holds and >100 uses) with 5 limited oncePerShopper codes hits OverBudget inside recordEmailProbe:
+  // must fail closed with CHECKOUT_BUDGET_EXCEEDED, write zero partial guesses rows, and release all 5 acquired claims within 30 calls.
+  await seedBulkHolds(ctx, [ids.get("CAMP")], 105);
+  const fiveCodes = ["TRAIL", "CAMP", "LAKE", "PINE", "FREIGHT"];
+  const beforeGuesses = [...ctx.storage.guesses.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+  const mOver = measured(ctx, 30);
+  await assert.rejects(ask(mOver.ctx, { cart: "probe-budget-3", codes: fiveCodes, hold: true }), isBudgetExceeded);
+  assert.ok(mOver.calls.length <= 30, `expected <= 30 calls on OverBudget during probe, got ${mOver.calls.length}`);
+  assert.deepEqual(claimIds(ctx), []);
+  assert.deepEqual(
+    [...ctx.storage.guesses.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]),
+    beforeGuesses,
+    "pre-mutation budget guard must prevent partial cart/connection probe writes on OverBudget",
+  );
+});
