@@ -397,25 +397,14 @@ function legacyHoldsShopper(legacyHolds: readonly Hold[], cartHash: string, coup
   return legacyHolds.some(row => row.email === emailHash && isLiveLegacyHold(row, cartHash, couponId, nowMs, atIso));
 }
 
-function isCommittedHoldRef(ref: string, otherEnv: GuessDoc | undefined, nowMs: number): boolean {
-  if (parseHoldRef(ref) === null) return true;
-  if (!otherEnv || !isCartEnvelope(otherEnv)) return false;
-  if (otherEnv.currentRef !== ref) return false;
-  if (otherEnv.phase === "pinned" || otherEnv.phase === "pinning" || otherEnv.phase === "settling") return true;
-  if (otherEnv.phase === "open" || otherEnv.phase === "replacing" || (otherEnv.phase === "aborting" && otherEnv.abortTarget === "open")) {
-    return Boolean(otherEnv.holdDeadline && Date.parse(otherEnv.holdDeadline) > nowMs);
-  }
-  return false;
-}
+type HoldRefStatus = "committed" | "staged";
 
-type HoldRefStatus = "committed" | "staged" | "dead";
-
-function classifyHoldRef(ref: string, otherEnv: GuessDoc | undefined, nowMs: number): HoldRefStatus {
+function classifyHoldRef(ref: string, otherEnv: GuessDoc | undefined): HoldRefStatus {
   if (parseHoldRef(ref) === null) return "committed";
-  if (!otherEnv || !isCartEnvelope(otherEnv)) return "dead";
-  if (isCommittedHoldRef(ref, otherEnv, nowMs)) return "committed";
-  if (otherEnv.phase === "replacing" && otherEnv.pendingRef === ref) return "staged";
-  return "dead";
+  if (otherEnv && isCartEnvelope(otherEnv) && otherEnv.phase === "replacing" && otherEnv.pendingRef === ref) {
+    return "staged";
+  }
+  return "committed";
 }
 
 const isPotentiallyStagedCart = (refs: ReadonlySet<string>): boolean => {
@@ -601,10 +590,7 @@ async function checkLimits(
     const creditedShopperSelf = new Map<string, number>();
     for (const id of shopperIds) {
       const coupon = couponById.get(id)!;
-      if (coupon.limit !== undefined) {
-        const byCart = otherRefsById.get(id);
-        if (byCart && definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) >= coupon.limit) continue;
-      }
+      if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) continue;
       const total = await holds.count({ coupon: id, email, until: { gt: at } });
       const stagedSelf = stagedIds.has(id) ? 1 : 0;
       if (total < stagedSelf) contention();
@@ -714,7 +700,7 @@ async function checkLimits(
           }
         }
       }
-      if (byCart && definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) + (used ?? 0) >= coupon.limit) continue;
+      if (otherHeld + (used ?? 0) >= coupon.limit) continue;
     }
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
@@ -750,39 +736,28 @@ async function checkLimits(
     : new Map<string, GuessDoc>();
   const inspectedCartKeys: ReadonlySet<string> = canInspectEnvs ? cartsToInspect : new Set<string>();
 
-  const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number; dead: number } => {
+  const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number } => {
     let committed = 0;
     let staged = 0;
-    let dead = 0;
     for (const [otherCart, refs] of byCart) {
       const otherCartKey = cartEnvelopeKey(otherCart);
       const otherEnv = otherEnvs.get(otherCartKey);
       const inspected = inspectedCartKeys.has(otherCartKey);
-      let hasCommitted = false;
-      let hasStaged = false;
+      let isCommitted = false;
       for (const ref of refs) {
         if (parseHoldRef(ref) === null) {
-          hasCommitted = true;
+          isCommitted = true;
           break;
         }
-        if (!inspected) {
-          hasStaged = true;
-          continue;
-        }
-        const status = classifyHoldRef(ref, otherEnv, checkNowMs);
-        if (status === "committed") {
-          hasCommitted = true;
+        if (inspected && classifyHoldRef(ref, otherEnv) === "committed") {
+          isCommitted = true;
           break;
-        }
-        if (status === "staged") {
-          hasStaged = true;
         }
       }
-      if (hasCommitted) committed++;
-      else if (hasStaged) staged++;
-      else dead++;
+      if (isCommitted) committed++;
+      else staged++;
     }
-    return { committed, staged, dead };
+    return { committed, staged };
   };
 
   let stagedContention = false;
@@ -793,7 +768,6 @@ async function checkLimits(
       const uncreditedSelf = uncreditedSelfById.get(id) ?? 0;
       let committedOther = otherHeld;
       let stagedOther = 0;
-      let deadOther = 0;
       if (byCart) {
         const preUsed = resolvedUsed.get(id);
         if (preUsed !== undefined && preUsed >= coupon.limit) {
@@ -804,7 +778,6 @@ async function checkLimits(
           const split = splitOtherHolds(byCart);
           committedOther = split.committed + uncreditedSelf;
           stagedOther = split.staged;
-          deadOther = split.dead;
         }
       }
       if (committedOther >= coupon.limit) {
@@ -824,10 +797,7 @@ async function checkLimits(
         taken.set(index, "used_up");
         continue;
       }
-      const remainingOther = overflowedGlobalIds.has(id)
-        ? Math.max(committedOther + stagedOther, Math.max(0, otherHeld - deadOther))
-        : committedOther + stagedOther;
-      if (remainingOther + used >= coupon.limit) {
+      if (committedOther + used + stagedOther >= coupon.limit || otherHeld + used >= coupon.limit) {
         stagedContention = true;
         continue;
       }
@@ -838,7 +808,6 @@ async function checkLimits(
       const uncreditedSelf = uncreditedSelfShopperById.get(id) ?? 0;
       let committedShopper = otherShopper;
       let stagedShopper = 0;
-      let deadShopper = 0;
       if (byCart) {
         const preUsed = resolvedShopperUsed.get(id);
         if (preUsed !== undefined && preUsed > 0) {
@@ -849,7 +818,6 @@ async function checkLimits(
           const split = splitOtherHolds(byCart);
           committedShopper = split.committed + uncreditedSelf;
           stagedShopper = split.staged;
-          deadShopper = split.dead;
         }
       }
       if (committedShopper > 0) {
@@ -869,10 +837,7 @@ async function checkLimits(
         taken.set(index, "used_by_you");
         continue;
       }
-      const remainingShopper = overflowedShopperIds.has(id)
-        ? Math.max(committedShopper + stagedShopper, Math.max(0, otherShopper - deadShopper))
-        : committedShopper + stagedShopper;
-      if (remainingShopper > 0) {
+      if (stagedShopper > 0 || otherShopper > 0) {
         stagedContention = true;
         continue;
       }

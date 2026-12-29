@@ -1626,9 +1626,10 @@ test("overflow staged hold contention regression: combined holds.query overflow 
 
 // ============================================================================
 // Regression: Failed post-commit holds.deleteMany persists pendingCleanup and
-// obsolete orphan h1. rows never block other carts with used_up or CONTENTION
+// drains across retry / checkout-release / holds-release while observed holds
+// remain conservatively counted until physically deleted
 // ============================================================================
-test("failed post-commit deleteMany regression: pendingCleanup drains on retry/checkout-release/holds-release and obsolete orphan h1. rows count as 0 (neither used_up nor CONTENTION)", async () => {
+test("failed post-commit deleteMany regression: pendingCleanup drains on retry/checkout-release/holds-release and frees TRAIL immediately once drained", async () => {
   const setupFailedReplace = async (label, { oncePerShopper = false } = {}) => {
     const ctx = store();
     const trail = await save(ctx, { code: "TRAIL", limit: "1", oncePerShopper });
@@ -1686,31 +1687,16 @@ test("failed post-commit deleteMany regression: pendingCleanup drains on retry/c
     return { ctx, trail, camp, cart, cartKey, email, trailRef, trailRowId, campRef, campRowId };
   };
 
-  // --- Drain Path 1: Retry CAMP (and verify rival immediately claims TRAIL BEFORE cleanup!) ---
+  // --- Drain Path 1: Retry CAMP drains pendingCleanup, clears it, and lets rival immediately claim TRAIL ---
   {
     const { ctx, trail, cart, cartKey, email, trailRowId, campRef, campRowId } = await setupFailedReplace("retry", { oncePerShopper: true });
 
-    // (a) Before any cleanup retry on cart-1, another cart (even same email for oncePerShopper!) requesting TRAIL
-    // immediately succeeds on BOTH hold:false preview and hold:true checkout (neither used_up/used_by_you nor CONTENTION!).
-    const mPrev = measured(ctx, 30);
-    const rivalPrev = await ask(mPrev.ctx, { cart: "rival-retry", email, codes: ["TRAIL"], hold: false });
-    assert.equal(rivalPrev.codes[0].ok, true, "orphaned TRAIL row must not block preview with used_up/used_by_you/CONTENTION");
-    assert.ok(mPrev.calls.length <= 30);
-
-    const mRival = measured(ctx, 30);
-    const rival = await ask(mRival.ctx, { cart: "rival-retry", email: "bob@example.test", codes: ["TRAIL"], hold: true });
-    assert.equal(rival.codes[0].ok, true, "another cart must immediately claim TRAIL despite orphaned row");
-    assert.ok(rival.answer?.ref);
-    assert.ok(mRival.calls.length <= 30, `rival TRAIL claim used ${mRival.calls.length} calls`);
-    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rival-retry")}`)?.data);
-    assert.equal(ctx.storage.holds.rows.has(`${rival.answer.ref}:${trail.id}`), true);
-
-    // A third cart now sees rival's committed TRAIL hold -> permanent used_up (not CONTENTION).
-    const mThird = measured(ctx, 30);
-    const third = await ask(mThird.ctx, { cart: "third-retry", email: "carol@example.test", codes: ["TRAIL"], hold: true });
-    assert.equal(third.answer, null);
-    assert.equal(third.codes[0].reason, "used_up");
-    assert.ok(mThird.calls.length <= 30);
+    // (a) Before drain, the observed TRAIL row in holds stays conservatively counted (no silent 0-capacity bypass).
+    const mBefore = measured(ctx, 30);
+    const beforeDrain = await ask(mBefore.ctx, { cart: "rival-retry", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(beforeDrain.answer, null);
+    assert.equal(beforeDrain.codes[0].reason, "used_up");
+    assert.ok(mBefore.calls.length <= 30);
 
     // (b) Retrying CAMP on cart-1 reuses campRef, drains pendingCleanup, physically deletes orphaned TRAIL row, and clears pendingCleanup.
     const mRetry = measured(ctx, 30);
@@ -1720,24 +1706,36 @@ test("failed post-commit deleteMany regression: pendingCleanup drains on retry/c
     assert.ok(mRetry.calls.length <= 30, `CAMP retry drain used ${mRetry.calls.length} calls`);
     assert.equal(ctx.storage.holds.rows.has(trailRowId), false, "retrying CAMP physically deleted orphaned TRAIL row");
     assert.equal(ctx.storage.holds.rows.has(campRowId), true, "committed CAMP row preserved");
-    assert.equal(ctx.storage.holds.rows.has(`${rival.answer.ref}:${trail.id}`), true, "rival TRAIL row untouched");
     const envAfterDrain = ctx.storage.guesses.rows.get(cartKey)?.data;
     assert.equal(Object.hasOwn(envAfterDrain, "pendingCleanup"), false, "pendingCleanup cleared after drain");
     assertPlainPrototypes(envAfterDrain);
+
+    // (c) Immediately after drain, another cart (even same email on preview, and bob on hold:true) claims TRAIL cleanly.
+    const mPrev = measured(ctx, 30);
+    const rivalPrev = await ask(mPrev.ctx, { cart: "rival-retry", email, codes: ["TRAIL"], hold: false });
+    assert.equal(rivalPrev.codes[0].ok, true);
+    assert.ok(mPrev.calls.length <= 30);
+
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-retry", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true, "another cart immediately claims TRAIL once pendingCleanup drains");
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30, `rival TRAIL claim used ${mRival.calls.length} calls`);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rival-retry")}`)?.data);
+    assert.equal(ctx.storage.holds.rows.has(`${rival.answer.ref}:${trail.id}`), true);
+
+    // A third cart sees rival's committed TRAIL hold -> permanent used_up.
+    const mThird = measured(ctx, 30);
+    const third = await ask(mThird.ctx, { cart: "third-retry", email: "carol@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(third.answer, null);
+    assert.equal(third.codes[0].reason, "used_up");
+    assert.ok(mThird.calls.length <= 30);
   }
 
-  // --- Drain Path 2: checkout/release drains both CAMP and orphaned TRAIL row ---
+  // --- Drain Path 2: checkout/release drains both CAMP and orphaned TRAIL row, then rival claims TRAIL ---
   {
     const { ctx, cart, cartKey, trailRowId, campRowId } = await setupFailedReplace("checkout-release");
 
-    // Rival can claim TRAIL immediately before release too.
-    const mRival = measured(ctx, 30);
-    const rival = await ask(mRival.ctx, { cart: "rival-rel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
-    assert.equal(rival.codes[0].ok, true);
-    assert.ok(rival.answer?.ref);
-    assert.ok(mRival.calls.length <= 30);
-
-    // checkout/release drains pendingCleanup + active CAMP hold and clears pendingCleanup.
     const mRel = measured(ctx, 30);
     const rel = await releaseCheckout(mRel.ctx, cart);
     assert.equal(rel.released, 2, "checkout/release deletes both CAMP row and orphaned TRAIL row");
@@ -1748,20 +1746,19 @@ test("failed post-commit deleteMany regression: pendingCleanup drains on retry/c
     assert.equal(envAfterRel?.phase, "idle");
     assert.equal(Object.hasOwn(envAfterRel, "pendingCleanup"), false);
     assertPlainPrototypes(envAfterRel);
+
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-rel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true, "rival immediately claims TRAIL after checkout/release drain");
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rival-rel")}`)?.data);
   }
 
-  // --- Drain Path 3: holds/release on the OLD TRAIL ref drains pendingCleanup without touching active CAMP ---
+  // --- Drain Path 3: holds/release on the OLD TRAIL ref drains pendingCleanup without touching active CAMP, then rival claims TRAIL ---
   {
     const { ctx, cartKey, trailRef, trailRowId, campRef, campRowId } = await setupFailedReplace("holds-release-old");
 
-    // Rival can claim TRAIL immediately before holds/release too.
-    const mRival = measured(ctx, 30);
-    const rival = await ask(mRival.ctx, { cart: "rival-hrel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
-    assert.equal(rival.codes[0].ok, true);
-    assert.ok(rival.answer?.ref);
-    assert.ok(mRival.calls.length <= 30);
-
-    // holds/release on the old TRAIL ref physically deletes orphaned TRAIL row, clears pendingCleanup, and keeps CAMP intact!
     const mOldRel = measured(ctx, 30);
     const oldRel = await releaseHold(mOldRel.ctx, {
       orderId: "ord-old-trail",
@@ -1787,43 +1784,199 @@ test("failed post-commit deleteMany regression: pendingCleanup drains on retry/c
       holdRef: trailRef,
     });
     assert.deepEqual(repeatRel, { ok: true, holdRef: trailRef, released: 0, alreadyReleased: true });
-  }
 
-  // --- Dead-orphan states (idle envelope, missing envelope, and replacing with unrelated ref) all count as 0 ---
+    const mRival = measured(ctx, 30);
+    const rival = await ask(mRival.ctx, { cart: "rival-hrel", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(rival.codes[0].ok, true, "rival immediately claims TRAIL after holds/release drain");
+    assert.ok(rival.answer?.ref);
+    assert.ok(mRival.calls.length <= 30);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rival-hrel")}`)?.data);
+  }
+});
+
+// ============================================================================
+// Regression: Preserve observed hold capacity across later CartEnvelope read
+// (concurrent settlement to idle / replacement retaining coupon never oversells)
+// ============================================================================
+test("concurrent settlement and replacement before envelope read never oversell limit:1 or oncePerShopper", async () => {
+  // --- Case 1: Global limit:1 — Cart A settles (paid use written + hold deleted + envelope idle)
+  // AFTER Cart B scans holds and 0 paid uses, BEFORE Cart B reads Cart A's envelope ---
   {
     const ctx = store();
-    const solo = await save(ctx, { code: "SOLO", limit: "1" });
-    const future = new Date(Date.now() + 45 * 60_000).toISOString();
+    const trail = await save(ctx, { code: "TRAIL", limit: "1" });
+    const heldA = await ask(ctx, { cart: "settle-a", email: "alice@example.test", codes: ["TRAIL"], hold: true });
+    assert.ok(heldA.answer?.ref);
+    const cartAKey = `cart:${sha256("cart:settle-a")}`;
 
-    const idleHash = sha256("cart:dead-idle");
-    const idleRef = `h1.${idleHash}.1.${"a".repeat(16)}`;
-    await ctx.storage.holds.put(`${idleRef}:${solo.id}`, { coupon: solo.id, cart: idleHash, ref: idleRef, until: future });
-    await ctx.storage.guesses.put(`cart:${idleHash}`, {
-      kind: "cart", cart: idleHash, generation: 1, lastGen: 1, legacyImported: true, phase: "idle",
-      nonce: null, currentRef: null, pendingRef: null, emailHash: null, holdDeadline: null, leaseUntil: null,
-      couponSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until: future,
-    });
+    const realGetMany = ctx.storage.guesses.getMany;
+    let settledBeforeEnvelopeRead = false;
+    ctx.storage.guesses.getMany = async keys => {
+      if (!settledBeforeEnvelopeRead && keys.includes(cartAKey)) {
+        settledBeforeEnvelopeRead = true;
+        ctx.storage.guesses.getMany = realGetMany;
+        const res = await deliver(ctx, [
+          paid("ord-settle-global", { from: "dinkus-coupons", ref: heldA.answer.ref, codes: ["TRAIL"] }, { email: "alice@example.test" }),
+        ]);
+        assert.deepEqual(res, { courier: 1, saved: 1, moved: true });
+        assert.equal(ctx.storage.guesses.rows.get(cartAKey)?.data.phase, "idle", "Cart A envelope is idle before Cart B reads it");
+        assert.equal(ctx.storage.holds.rows.has(`${heldA.answer.ref}:${trail.id}`), false, "Cart A hold deleted before Cart B reads envelope");
+        assert.equal(ctx.storage.uses.rows.size, 1, "Cart A paid use written before Cart B reads envelope");
+      }
+      return realGetMany.call(ctx.storage.guesses, keys);
+    };
 
-    const missingHash = sha256("cart:dead-missing");
-    const missingRef = `h1.${missingHash}.1.${"b".repeat(16)}`;
-    await ctx.storage.holds.put(`${missingRef}:${solo.id}`, { coupon: solo.id, cart: missingHash, ref: missingRef, until: future });
+    const mB = measured(ctx, 30);
+    const resB = await ask(mB.ctx, { cart: "settle-b", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(settledBeforeEnvelopeRead, true);
+    assert.equal(resB.answer, null, "Cart B must NOT oversell limit:1 when Cart A settles before envelope read");
+    assert.equal(resB.codes[0].ok, false);
+    assert.equal(resB.codes[0].reason, "used_up");
+    assert.ok(mB.calls.length <= 30, `Cart B used ${mB.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 0, "zero leaked holds after refusal");
+    assert.equal(ctx.storage.uses.rows.size, 1);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:settle-b")}`)?.data);
+  }
 
-    const repHash = sha256("cart:dead-replacing");
-    const staleRef = `h1.${repHash}.1.${"c".repeat(16)}`;
-    const activeCurRef = `h1.${repHash}.2.${"d".repeat(16)}`;
-    const activePendRef = `h1.${repHash}.3.${"e".repeat(16)}`;
-    await ctx.storage.holds.put(`${staleRef}:${solo.id}`, { coupon: solo.id, cart: repHash, ref: staleRef, until: future });
-    await ctx.storage.guesses.put(`cart:${repHash}`, {
-      kind: "cart", cart: repHash, generation: 2, lastGen: 3, legacyImported: true, phase: "replacing",
-      nonce: "n-rep", currentRef: activeCurRef, pendingRef: activePendRef, emailHash: null, holdDeadline: future,
-      leaseUntil: future, couponSnapshot: [], pendingSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until: future,
-    });
+  // --- Case 2: oncePerShopper — Cart A settles for same email AFTER Cart B scans holds and 0 uses,
+  // BEFORE Cart B reads Cart A's envelope ---
+  {
+    const ctx = store();
+    const once = await save(ctx, { code: "ONCE1", oncePerShopper: true });
+    const heldA = await ask(ctx, { cart: "shop-settle-a", email: "sam@example.test", codes: ["ONCE1"], hold: true });
+    assert.ok(heldA.answer?.ref);
+    const cartAKey = `cart:${sha256("cart:shop-settle-a")}`;
 
-    const mClaim = measured(ctx, 30);
-    const claimed = await ask(mClaim.ctx, { cart: "clean-claimant", codes: ["SOLO"], hold: true });
-    assert.equal(claimed.codes[0].ok, true, "idle, missing-envelope, and unrelated replacing orphan rows must count as 0");
-    assert.ok(claimed.answer?.ref);
-    assert.ok(mClaim.calls.length <= 30);
-    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:clean-claimant")}`)?.data);
+    const realGetMany = ctx.storage.guesses.getMany;
+    let settledBeforeEnvelopeRead = false;
+    ctx.storage.guesses.getMany = async keys => {
+      if (!settledBeforeEnvelopeRead && keys.includes(cartAKey)) {
+        settledBeforeEnvelopeRead = true;
+        ctx.storage.guesses.getMany = realGetMany;
+        const res = await deliver(ctx, [
+          paid("ord-settle-shopper", { from: "dinkus-coupons", ref: heldA.answer.ref, codes: ["ONCE1"] }, { email: "sam@example.test" }),
+        ]);
+        assert.deepEqual(res, { courier: 1, saved: 1, moved: true });
+        assert.equal(ctx.storage.guesses.rows.get(cartAKey)?.data.phase, "idle");
+        assert.equal(ctx.storage.holds.rows.has(`${heldA.answer.ref}:${once.id}`), false);
+        assert.equal(ctx.storage.uses.rows.size, 1);
+      }
+      return realGetMany.call(ctx.storage.guesses, keys);
+    };
+
+    const mB = measured(ctx, 30);
+    const resB = await ask(mB.ctx, { cart: "shop-settle-b", email: "SAM@example.test", codes: ["ONCE1"], hold: true });
+    assert.equal(settledBeforeEnvelopeRead, true);
+    assert.equal(resB.answer, null, "Cart B must NOT oversell oncePerShopper when Cart A settles before envelope read");
+    assert.equal(resB.codes[0].ok, false);
+    assert.equal(resB.codes[0].reason, "used_by_you");
+    assert.ok(mB.calls.length <= 30, `Cart B shopper race used ${mB.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 0, "zero leaked holds after oncePerShopper refusal");
+    assert.equal(ctx.storage.uses.rows.size, 1);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:shop-settle-b")}`)?.data);
+  }
+
+  // --- Case 3: Replacement retaining coupon — Cart A replaces ref1 -> ref2 (still holding TRAIL)
+  // AFTER Cart B scans holds (seeing ref1) and 0 uses, BEFORE Cart B reads Cart A's envelope (now open with ref2) ---
+  {
+    const ctx = store();
+    const trail = await save(ctx, { code: "TRAIL", limit: "1", combinesWithOrder: true });
+    await save(ctx, { code: "EXTRA", limit: "5", combinesWithOrder: true });
+    const heldA1 = await ask(ctx, { cart: "rep-keep-a", email: "alice@example.test", codes: ["TRAIL"], hold: true });
+    assert.ok(heldA1.answer?.ref);
+    const cartAHash = sha256("cart:rep-keep-a");
+    const cartAKey = `cart:${cartAHash}`;
+
+    // 3a. Real replacement via checkout/answer during Cart B's hold:false preview envelope read.
+    const realGetMany = ctx.storage.guesses.getMany;
+    let replacedDuringPreview = false;
+    let refA2 = null;
+    ctx.storage.guesses.getMany = async keys => {
+      if (!replacedDuringPreview && keys.includes(cartAKey)) {
+        replacedDuringPreview = true;
+        ctx.storage.guesses.getMany = realGetMany;
+        const heldA2 = await ask(ctx, { cart: "rep-keep-a", email: "alice@example.test", codes: ["TRAIL", "EXTRA"], hold: true });
+        refA2 = heldA2.answer?.ref;
+        assert.ok(refA2);
+        assert.notEqual(refA2, heldA1.answer.ref);
+        assert.equal(ctx.storage.guesses.rows.get(cartAKey)?.data.currentRef, refA2);
+        assert.equal(ctx.storage.holds.rows.has(`${heldA1.answer.ref}:${trail.id}`), false);
+        assert.equal(ctx.storage.holds.rows.has(`${refA2}:${trail.id}`), true);
+      }
+      return realGetMany.call(ctx.storage.guesses, keys);
+    };
+
+    const mPrev = measured(ctx, 30);
+    const prevB = await ask(mPrev.ctx, { cart: "rep-keep-b", email: "bob@example.test", codes: ["TRAIL"], hold: false });
+    assert.equal(replacedDuringPreview, true);
+    assert.equal(prevB.answer, null);
+    assert.equal(prevB.codes[0].ok, false);
+    assert.equal(prevB.codes[0].reason, "used_up");
+    assert.ok(mPrev.calls.length <= 30, `Cart B preview replacement race used ${mPrev.calls.length} calls`);
+
+    // 3b. hold:true checkout when Cart A commits a successor ref3 retaining TRAIL (deleting ref2) right before Cart B reads Cart A's envelope.
+    let replacedDuringHold = false;
+    const refA3 = `h1.${cartAHash}.3.${"c".repeat(16)}`;
+    ctx.storage.guesses.getMany = async keys => {
+      if (!replacedDuringHold && keys.includes(cartAKey)) {
+        replacedDuringHold = true;
+        ctx.storage.guesses.getMany = realGetMany;
+        const curEnv = ctx.storage.guesses.rows.get(cartAKey).data;
+        await ctx.storage.holds.delete(`${refA2}:${trail.id}`);
+        await ctx.storage.holds.put(`${refA3}:${trail.id}`, {
+          coupon: trail.id, cart: cartAHash, ref: refA3, until: curEnv.holdDeadline,
+        });
+        curEnv.generation = 3;
+        curEnv.lastGen = 3;
+        curEnv.currentRef = refA3;
+      }
+      return realGetMany.call(ctx.storage.guesses, keys);
+    };
+
+    const mHold = measured(ctx, 30);
+    const resB = await ask(mHold.ctx, { cart: "rep-keep-b", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(replacedDuringHold, true);
+    assert.equal(resB.answer, null, "Cart B must NOT oversell limit:1 when Cart A commits successor ref retaining TRAIL before envelope read");
+    assert.equal(resB.codes[0].ok, false);
+    assert.equal(resB.codes[0].reason, "used_up");
+    assert.ok(mHold.calls.length <= 30, `Cart B hold replacement race used ${mHold.calls.length} calls`);
+    assert.equal((await counts(ctx, trail.id)).held, 1, "exactly 1 live TRAIL hold remains (Cart A gen 3)");
+    assert.equal(ctx.storage.holds.rows.has(`${refA3}:${trail.id}`), true);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:rep-keep-b")}`)?.data);
+  }
+
+  // --- Case 4: Settled + swept (missing CartEnvelope) before Cart B's envelope read never oversells limit:1 ---
+  {
+    const ctx = store();
+    await save(ctx, { code: "TRAIL", limit: "1" });
+    const heldA = await ask(ctx, { cart: "sweep-settle-a", email: "alice@example.test", codes: ["TRAIL"], hold: true });
+    assert.ok(heldA.answer?.ref);
+    const cartAKey = `cart:${sha256("cart:sweep-settle-a")}`;
+
+    const realGetMany = ctx.storage.guesses.getMany;
+    let settledAndSwept = false;
+    ctx.storage.guesses.getMany = async keys => {
+      if (!settledAndSwept && keys.includes(cartAKey)) {
+        settledAndSwept = true;
+        ctx.storage.guesses.getMany = realGetMany;
+        const res = await deliver(ctx, [
+          paid("ord-settle-swept", { from: "dinkus-coupons", ref: heldA.answer.ref, codes: ["TRAIL"] }, { email: "alice@example.test" }),
+        ]);
+        assert.deepEqual(res, { courier: 1, saved: 1, moved: true });
+        await ctx.storage.guesses.delete(cartAKey);
+        assert.equal(ctx.storage.guesses.rows.has(cartAKey), false, "Cart A envelope deleted before Cart B reads it");
+      }
+      return realGetMany.call(ctx.storage.guesses, keys);
+    };
+
+    const mB = measured(ctx, 30);
+    const resB = await ask(mB.ctx, { cart: "sweep-settle-b", email: "bob@example.test", codes: ["TRAIL"], hold: true });
+    assert.equal(settledAndSwept, true);
+    assert.equal(resB.answer, null, "Cart B must NOT oversell limit:1 when Cart A settles and its envelope is missing");
+    assert.equal(resB.codes[0].ok, false);
+    assert.equal(resB.codes[0].reason, "used_up");
+    assert.ok(mB.calls.length <= 30);
+    assert.equal(ctx.storage.holds.rows.size, 0);
+    assert.equal(ctx.storage.uses.rows.size, 1);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:sweep-settle-b")}`)?.data);
   }
 });
