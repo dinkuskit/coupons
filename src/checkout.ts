@@ -378,11 +378,27 @@ function priorOpenHoldsShopper(prior: CartEnvelope | null, couponId: string, ema
   return prior!.emailHash === emailHash;
 }
 
+function isLiveLegacyHold(row: Hold, cartHash: string, couponId: string, nowMs: number, atIso: string): boolean {
+  if (row.cart !== cartHash || row.coupon !== couponId) return false;
+  const legacyCoupons = parseLegacyHoldRef(row.ref);
+  if (!legacyCoupons || !legacyCoupons.includes(couponId)) return false;
+  const untilMs = Date.parse(row.until);
+  return !Number.isNaN(untilMs) && untilMs > nowMs && row.until > atIso;
+}
+
+function legacyHoldsGlobal(legacyHolds: readonly Hold[], cartHash: string, couponId: string, nowMs: number, atIso: string): boolean {
+  return legacyHolds.some(row => isLiveLegacyHold(row, cartHash, couponId, nowMs, atIso));
+}
+
+function legacyHoldsShopper(legacyHolds: readonly Hold[], cartHash: string, couponId: string, emailHash: string, nowMs: number, atIso: string): boolean {
+  return legacyHolds.some(row => row.email === emailHash && isLiveLegacyHold(row, cartHash, couponId, nowMs, atIso));
+}
+
 /**
  * Authoritative post-stage recount (`D2`, `D8`, Blocker #2):
  * Reads all active `holds` strictly before any `uses` read; in saturated `holds.count()` fallbacks,
- * subtracts at most `1` for the prior generation ONLY when the already-read `CartEnvelope` is `open`,
- * unexpired, and unequivocally holds that exact scope.
+ * subtracts at most `1` for the prior generation ONLY when the already-read `CartEnvelope` is `open`/`pinned`
+ * or an unimported pre-upgrade legacy `h_` hold for this cart is unexpired and unequivocally holds that exact scope.
  */
 async function checkLimits(
   ctx: PluginContext,
@@ -393,6 +409,7 @@ async function checkLimits(
   checkNowMs: number,
   hold: boolean,
   stagedIds: ReadonlySet<string>,
+  getLegacyHolds: () => Promise<readonly Hold[]>,
 ): Promise<Map<number, Reason | null>> {
   const taken = new Map<number, Reason | null>();
   if (!entries.length) return taken;
@@ -427,7 +444,17 @@ async function checkLimits(
     for (const { id, total } of totals) {
       const stagedSelf = stagedIds.has(id) ? 1 : 0;
       if (total < stagedSelf) contention();
-      const priorSelf = priorOpenHoldsGlobal(priorOpenEnv, id, checkNowMs) ? 1 : 0;
+    }
+    const needsLegacyGlobal = totals.some(({ id, total }) =>
+      total > (stagedIds.has(id) ? 1 : 0) && !priorOpenHoldsGlobal(priorOpenEnv, id, checkNowMs),
+    );
+    const legacyHolds = needsLegacyGlobal ? await getLegacyHolds() : [];
+    for (const { id, total } of totals) {
+      const stagedSelf = stagedIds.has(id) ? 1 : 0;
+      const priorSelf =
+        priorOpenHoldsGlobal(priorOpenEnv, id, checkNowMs) || legacyHoldsGlobal(legacyHolds, cartHash, id, checkNowMs, at)
+          ? 1
+          : 0;
       otherHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
     }
   }
@@ -448,7 +475,11 @@ async function checkLimits(
       const total = await holds.count({ coupon: id, email, until: { gt: at } });
       const stagedSelf = stagedIds.has(id) ? 1 : 0;
       if (total < stagedSelf) contention();
-      const priorSelf = priorOpenHoldsShopper(priorOpenEnv, id, email, checkNowMs) ? 1 : 0;
+      const priorShopper = priorOpenHoldsShopper(priorOpenEnv, id, email, checkNowMs);
+      const priorSelf =
+        priorShopper || (total > stagedSelf && legacyHoldsShopper(await getLegacyHolds(), cartHash, id, email, checkNowMs, at))
+          ? 1
+          : 0;
       otherShopperHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
     }
   }
@@ -766,6 +797,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   let staleCleanupRowIds: string[] = [];
   let legacyOldRefs: string[] = [];
   let legacyRowIds: string[] = [];
+  let loadedLegacyHolds: readonly Hold[] | null = env.legacyImported ? [] : null;
   const legacySeedDeadlines = new Map<string, number>();
   let pendingRef = "";
   let newGen = env.generation;
@@ -785,6 +817,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     if (!env.legacyImported) {
       const legacyPage = await db(ctx).holds.query({ where: { cart: cartHash }, limit: 20 });
       const legacyRows = legacyPage.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
+      loadedLegacyHolds = legacyRows.map(item => item.data);
       if (legacyRows.length) {
         const pinnedLegacy = legacyRows.filter(item => item.data.pinned !== undefined);
         if (pinnedLegacy.length) {
@@ -940,6 +973,16 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     return new Date(Math.max(now + 1000, capMs)).toISOString();
   };
 
+  const getLegacyHolds = async (): Promise<readonly Hold[]> => {
+    if (loadedLegacyHolds !== null) return loadedLegacyHolds;
+    requireBudget(gate, 1);
+    const legacyPage = await db(ctx).holds.query({ where: { cart: cartHash }, limit: 20 });
+    loadedLegacyHolds = legacyPage.items
+      .filter(item => parseLegacyHoldRef(item.data.ref) !== null)
+      .map(item => item.data);
+    return loadedLegacyHolds;
+  };
+
   for (;;) {
     const effective = pool.filter((_entry, index) => !priced.displaced[index] && !priced.empty[index]);
     const fresh = effective.filter(entry => !takenOnce.has(entry.at));
@@ -965,7 +1008,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     }
 
     const checkNowMs = Date.now();
-    const checked = await checkLimits(ctx, fresh, cartHash, priorOpenEnv, email, checkNowMs, input.hold, stagedIds);
+    const checked = await checkLimits(ctx, fresh, cartHash, priorOpenEnv, email, checkNowMs, input.hold, stagedIds, getLegacyHolds);
 
     let sawUsedByYou = false;
     for (const [index, reason] of checked) {

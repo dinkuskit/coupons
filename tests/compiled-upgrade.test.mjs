@@ -386,3 +386,102 @@ test("compiled runtime: pre-upgrade h_ holds pin, survive sweep/checkout-release
   assert.match(reclaimed.result.answer.ref, new RegExp(`^h1\\.${relCart}\\.1\\.[0-9a-f]{16}$`), "new checkouts strictly issue h1. CartEnvelope refs");
   assert.equal(reclaimed.result.couponDeadlineAt, lineageDeadline, "pre-upgrade 60m lineage deadline carries forward into CartEnvelope");
 });
+
+test("compiled runtime: saturated pre-upgrade h_ hold (limit=106, 105 other + 1 own) succeeds on hold:false preview and hold:true migration under cap", async (t) => {
+  const now = Date.now();
+  const at = new Date(now - 10 * 60_000).toISOString();
+  const future = new Date(now + 45 * 60_000).toISOString();
+  const past = new Date(now - 1000).toISOString();
+  const expectedDeadline = Math.floor(Date.parse(future) / 1000);
+  const c1Id = hexId("c", 951);
+  const c2Id = hexId("c", 952);
+  const shopperEmail = "sam@example.test";
+  const shopperHash = sha256(`email:${shopperEmail}`);
+  const ownCart = "legacy-sat-cart";
+  const ownHash = sha256(`cart:${ownCart}`);
+  const ownRef = `${hexId("h", 951)}.${c1Id}`;
+  const expCart = "legacy-sat-expired";
+  const expHash = sha256(`cart:${expCart}`);
+  const expRef = `${hexId("h", 952)}.${c1Id}`;
+
+  const couponRow = (code, limit) => ({
+    code, key: code.toUpperCase(), on: true, version: 1,
+    amount: { type: "percent", basisPoints: 1000 }, freeShipping: false,
+    appliesTo: "all", ids: [], excludeSale: false, minimum: { type: "none" },
+    starts: "2026-01-01T05:00:00.000Z", limit, oncePerShopper: true,
+    combines: { product: true, order: true, shipping: true },
+    createdAt: at, updatedAt: at,
+  });
+
+  const holds = {};
+  let clock = 10;
+  for (let i = 0; i < 105; i++) {
+    const gCart = sha256(`cart:bulk-g-${i}`);
+    const gRef = `${hexId("h", 1000 + i)}.${c1Id}`;
+    holds[`${gCart}:${c1Id}`] = { data: { coupon: c1Id, cart: gCart, ref: gRef, until: future }, revision: String(++clock) };
+    const sCart = sha256(`cart:bulk-s-${i}`);
+    const sRef = `${hexId("h", 2000 + i)}.${c2Id}`;
+    holds[`${sCart}:${c2Id}`] = { data: { coupon: c2Id, cart: sCart, ref: sRef, email: shopperHash, until: future }, revision: String(++clock) };
+  }
+  holds[`${ownHash}:${c1Id}`] = { data: { coupon: c1Id, cart: ownHash, ref: ownRef, email: shopperHash, until: future }, revision: String(++clock) };
+  holds[`${expHash}:${c1Id}`] = { data: { coupon: c1Id, cart: expHash, ref: expRef, email: sha256("email:exp@example.test"), until: past }, revision: String(++clock) };
+
+  const seeded = {
+    state: {
+      clock,
+      collections: {
+        coupons: {
+          [c1Id]: { data: couponRow("SATLEG", 106), revision: "1" },
+          [c2Id]: { data: couponRow("SATSHOP", 1000), revision: "2" },
+        },
+        holds,
+        uses: {},
+        guesses: {},
+      },
+      kv: { [BOOKMARK_KEY]: { value: AFTER, revision: "1" } },
+    },
+  };
+  const file = await startStore(t, seeded);
+
+  // 1. Saturated hold:false preview (both global and shopper queries overflow > 100) succeeds for own cart.
+  const preview = visit(file, {
+    op: "checkout",
+    input: { cart: ownCart, email: shopperEmail, codes: ["SATLEG", "SATSHOP"], lines: checkoutLines(), hold: false },
+  });
+  assert.equal(preview.error, null);
+  assert.ok(preview.calls <= CAP, `saturated legacy preview spent ${preview.calls} calls`);
+  assert.equal(preview.result.codes[0].ok, true);
+  assert.equal(preview.result.codes[1].reason, "used_by_you");
+  assert.deepEqual(preview.result.answer?.codes, ["SATLEG"]);
+
+  // 2. Different cart and expired legacy cart still get used_up under cap.
+  const rival = visit(file, {
+    op: "checkout",
+    input: { cart: "rival-sat-cart", email: "rival@example.test", codes: ["SATLEG"], lines: checkoutLines(), hold: false },
+  });
+  assert.equal(rival.error, null);
+  assert.ok(rival.calls <= CAP);
+  assert.equal(rival.result.codes[0].reason, "used_up");
+
+  const expired = visit(file, {
+    op: "checkout",
+    input: { cart: expCart, email: "exp@example.test", codes: ["SATLEG"], lines: checkoutLines(), hold: true },
+  });
+  assert.equal(expired.error, null);
+  assert.ok(expired.calls <= CAP);
+  assert.equal(expired.result.codes[0].reason, "used_up");
+
+  // 3. Saturated hold:true migration succeeds for own cart, upgrades to h1., deletes legacy row, and preserves deadline.
+  const migrated = visit(file, {
+    op: "checkout",
+    input: { cart: ownCart, email: shopperEmail, codes: ["SATLEG"], lines: checkoutLines(), hold: true },
+  });
+  assert.equal(migrated.error, null);
+  assert.ok(migrated.calls <= CAP, `saturated legacy migration spent ${migrated.calls} calls`);
+  assert.match(migrated.result.answer.ref, new RegExp(`^h1\\.${ownHash}\\.1\\.[0-9a-f]{16}$`));
+  assert.equal(migrated.result.couponDeadlineAt, expectedDeadline);
+  const finalState = await readState(file);
+  assert.equal(finalState.collections.holds[`${ownHash}:${c1Id}`], undefined);
+  assert.ok(finalState.collections.holds[`${migrated.result.answer.ref}:${c1Id}`]);
+  assert.equal(finalState.collections.guesses[`cart:${ownHash}`]?.data.legacyImported, true);
+});

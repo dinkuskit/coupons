@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
-import { courier, lines, owner, store, storeCode } from "./store.mjs";
+import { assertPlainPrototypes, courier, lines, owner, store, storeCode } from "./store.mjs";
 
 const routes = plugin.routes;
 const ask = (ctx, input) => routes["checkout/answer"].handler(storeCode({ cart: "cart-1", lines: lines(), ...input }), ctx);
@@ -1136,5 +1136,145 @@ test("snap ordering regression: interrupted snap:<ref> write aborts replacing be
       paid("ord-snap-late", { from: "dinkus-coupons", ref: ref2, codes: ["SNAPORD1"] }),
     ]);
     assert.deepEqual(lateSettled, { courier: 1, saved: 1, moved: true });
+  });
+});
+
+// ============================================================================
+// Regression: Saturated pre-upgrade legacy h_ hold preserves own priorSelf credit
+// ============================================================================
+test("saturated legacy h_ hold regression: limit=106 (105 other + 1 own legacy) succeeds on hold:false preview and hold:true migration for global and oncePerShopper scope", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async () => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "LEGSAT1", limit: "106", oncePerShopper: true, combinesWithOrder: true });
+    const c2 = await save(ctx, { code: "LEGSAT2", limit: "1000", oncePerShopper: true, combinesWithOrder: true });
+
+    const cart = "cart-leg-sat";
+    const cartHash = sha256(`cart:${cart}`);
+    const shopperEmail = "sam@example.test";
+    const shopperHash = sha256(`email:${shopperEmail}`);
+    const otherEmail = "other@example.test";
+    const otherEmailHash = sha256(`email:${otherEmail}`);
+    const future = new Date(t0 + 45 * 60_000).toISOString();
+    const expectedDeadline = Math.floor(Date.parse(future) / 1000);
+
+    // Seed 105 other live holds on c1 (overflows global holds query > 100) and 105 other live shopper holds on c2
+    // for sam@example.test (overflows shopper holds query > 100 when both c1 and c2 are checked).
+    for (let i = 0; i < 105; i++) {
+      const refG = `h1.${"1".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
+      await ctx.storage.holds.put(`${refG}:${c1.id}`, {
+        coupon: c1.id, cart: `other-global-${i}`, ref: refG, until: future,
+      });
+      const refS = `h1.${"2".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
+      await ctx.storage.holds.put(`${refS}:${c2.id}`, {
+        coupon: c2.id, cart: `other-shopper-${i}`, ref: refS, email: shopperHash, until: future,
+      });
+    }
+
+    // Seed this cart's 1 unexpired pre-upgrade legacy h_ hold on c1 (no CartEnvelope yet!).
+    const legRef = `h_${"a".repeat(20)}.${c1.id}`;
+    await ctx.storage.holds.put(`${cartHash}:${c1.id}`, {
+      coupon: c1.id, cart: cartHash, ref: legRef, email: shopperHash, until: future,
+    });
+
+    // 1. Saturated hold:false preview (global + matching-email shopper overflow) succeeds within Gate(30).
+    const mPrev = measured(ctx, 30);
+    const prev = await ask(mPrev.ctx, { cart, connection: "conn-sat", email: shopperEmail, codes: ["LEGSAT1", "LEGSAT2"], hold: false });
+    assert.ok(mPrev.calls.length <= 28, `saturated legacy hold:false preview used ${mPrev.calls.length} calls`);
+    assert.equal(prev.codes[0].ok, true, "own unexpired legacy h_ hold must not get used_up/used_by_you on saturated preview");
+    assert.equal(prev.codes[1].reason, "used_by_you", "shopper overflow still blocks c2 held by other carts");
+    assert.deepEqual(prev.answer?.codes, ["LEGSAT1"]);
+
+    // 2. Wrong-code preview creates idle CartEnvelope with legacyImported: false; subsequent preview STILL preserves legacy credit.
+    const badPrev = await ask(ctx, { cart, connection: "conn-sat", email: shopperEmail, codes: ["NOPE"], hold: false });
+    assert.equal(badPrev.codes[0].reason, "not_found");
+    assert.equal(ctx.storage.guesses.rows.get(`cart:${cartHash}`)?.data.legacyImported, false);
+    const mPrev2 = measured(ctx, 30);
+    const prevAfterGuess = await ask(mPrev2.ctx, { cart, connection: "conn-sat", email: shopperEmail, codes: ["LEGSAT1"], hold: false });
+    assert.ok(mPrev2.calls.length <= 28);
+    assert.equal(prevAfterGuess.codes[0].ok, true, "legacy credit survives idle guess envelope before import");
+
+    // 3. Different cart gets used_up on both hold:false preview and hold:true checkout within Gate(30).
+    const mDiffPrev = measured(ctx, 30);
+    const diffPrev = await ask(mDiffPrev.ctx, { cart: "different-cart", email: otherEmail, codes: ["LEGSAT1"], hold: false });
+    assert.ok(mDiffPrev.calls.length <= 28);
+    assert.equal(diffPrev.codes[0].reason, "used_up");
+
+    const mDiffHold = measured(ctx, 30);
+    const diffHold = await ask(mDiffHold.ctx, { cart: "different-cart", email: otherEmail, codes: ["LEGSAT1"], hold: true });
+    assert.ok(mDiffHold.calls.length <= 28);
+    assert.equal(diffHold.codes[0].reason, "used_up");
+    assert.equal(diffHold.answer, null);
+
+    // 4. Mismatched email on this cart does NOT receive shopper credit when another cart holds c2 for otherEmail (overflowed).
+    for (let i = 0; i < 105; i++) {
+      const refO = `h1.${"3".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`;
+      await ctx.storage.holds.put(`${refO}:${c2.id}`, {
+        coupon: c2.id, cart: `other-email-shop-${i}`, ref: refO, email: otherEmailHash, until: future,
+      });
+    }
+    // Add 1 hold by another cart on c1 with otherEmailHash would push total to 107; instead verify on a dedicated c3 (limit=1000, oncePerShopper)
+    // where this cart holds a legacy h_ hold for shopperHash and another cart holds c3 for otherEmailHash:
+    const c3 = await save(ctx, { code: "LEGSAT3", limit: "1000", oncePerShopper: true, combinesWithOrder: true });
+    const legRef3 = `h_${"b".repeat(20)}.${c3.id}`;
+    await ctx.storage.holds.put(`${cartHash}:${c3.id}`, {
+      coupon: c3.id, cart: cartHash, ref: legRef3, email: shopperHash, until: future,
+    });
+    await ctx.storage.holds.put(`h1.${"4".repeat(64)}.1.${"0".repeat(16)}:${c3.id}`, {
+      coupon: c3.id, cart: "rival-email-cart", ref: `h1.${"4".repeat(64)}.1.${"0".repeat(16)}`, email: otherEmailHash, until: future,
+    });
+    const mMismatch = measured(ctx, 30);
+    const mismatchPrev = await ask(mMismatch.ctx, { cart, email: otherEmail, codes: ["LEGSAT2", "LEGSAT3"], hold: false });
+    assert.ok(mMismatch.calls.length <= 28);
+    assert.equal(mismatchPrev.codes[0].reason, "used_by_you");
+    assert.equal(mismatchPrev.codes[1].reason, "used_by_you", "mismatched email must not subtract legacy shopper credit");
+    // Clean up extra c3 holds before migrating c1.
+    await ctx.storage.holds.delete(`${cartHash}:${c3.id}`);
+    await ctx.storage.holds.delete(`h1.${"4".repeat(64)}.1.${"0".repeat(16)}:${c3.id}`);
+
+    // 5. Saturated hold:true migration succeeds (107 total - 1 staged - 1 legacy prior = 105 < 106),
+    //    migrates cleanly to h1., deletes legacy row, fences old ref, and uses plain prototypes.
+    const mHold = measured(ctx, 30);
+    const held = await ask(mHold.ctx, { cart, connection: "conn-sat", email: shopperEmail, codes: ["LEGSAT1"], hold: true });
+    assert.ok(mHold.calls.length <= 28, `saturated legacy hold:true migration used ${mHold.calls.length} calls`);
+    assert.equal(held.codes[0].ok, true);
+    assert.match(held.answer?.ref ?? "", new RegExp(`^h1\\.${cartHash}\\.1\\.[0-9a-f]{16}$`));
+    assert.equal(held.couponDeadlineAt, expectedDeadline);
+    assert.equal(ctx.storage.holds.rows.has(`${cartHash}:${c1.id}`), false, "migrated legacy h_ hold row deleted");
+    assert.equal(ctx.storage.holds.rows.has(`${held.answer.ref}:${c1.id}`), true, "new h1. hold row persisted");
+    assert.equal(ctx.storage.guesses.rows.get(`marker:${sha256(legRef)}`)?.data.marker?.state, "replaced");
+    const migratedEnv = ctx.storage.guesses.rows.get(`cart:${cartHash}`)?.data;
+    assert.equal(migratedEnv?.legacyImported, true);
+    assert.equal(migratedEnv?.phase, "open");
+    assertPlainPrototypes(migratedEnv);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`snap:${held.answer.ref}`)?.data);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`marker:${sha256(legRef)}`)?.data);
+    assertPlainPrototypes(ctx.storage.holds.rows.get(`${held.answer.ref}:${c1.id}`)?.data);
+
+    // 6. Expired legacy h_ hold gets zero priorSelf credit -> used_up on BOTH hold:false preview and hold:true checkout
+    //    (105 bulk + 1 migrated hold from cart = 106 live holds on c1).
+    const expCart = "cart-leg-expired";
+    const expHash = sha256(`cart:${expCart}`);
+    const expRef = `h_${"e".repeat(20)}.${c1.id}`;
+    const past = new Date(t0 - 1000).toISOString();
+    await ctx.storage.holds.put(`${expHash}:${c1.id}`, {
+      coupon: c1.id, cart: expHash, ref: expRef, email: otherEmailHash, until: past,
+    });
+
+    const mExpPrev = measured(ctx, 30);
+    const expPrev = await ask(mExpPrev.ctx, { cart: expCart, email: otherEmail, codes: ["LEGSAT1"], hold: false });
+    assert.ok(mExpPrev.calls.length <= 28);
+    assert.equal(expPrev.codes[0].reason, "used_up", "expired legacy h_ hold must fail closed on preview");
+
+    const mExpHold = measured(ctx, 30);
+    const expHold = await ask(mExpHold.ctx, { cart: expCart, email: otherEmail, codes: ["LEGSAT1"], hold: true });
+    assert.ok(mExpHold.calls.length <= 28);
+    assert.equal(expHold.codes[0].reason, "used_up", "expired legacy h_ hold must fail closed on hold");
+    assert.equal(expHold.answer, null);
+    assert.equal(
+      [...ctx.storage.holds.rows.keys()].some(k => k.startsWith(`h1.${expHash}.`)),
+      false,
+      "refused expired-legacy checkout leaves zero leaked candidate rows",
+    );
   });
 });
