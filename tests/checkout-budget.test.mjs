@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
 import { owner, store, storeCode } from "./store.mjs";
@@ -705,4 +706,91 @@ test("holds.hasMore fallback still completes every hold read before any uses rea
   const lastHold = meter.calls.findLastIndex(call => call.startsWith("holds."));
   assert.ok(firstUse !== -1, "expected uses.* read in Phase 2");
   assert.ok(lastHold < firstUse, `expected all holds reads before uses reads, saw: ${meter.calls.join(", ")}`);
+});
+
+test("replacement reserves batched marker fallback read before writing lineage or fencing outgoing refs", async () => {
+  const { ctx, ids } = await setup("150");
+  const cartHash = createHash("sha256").update("cart:original-cart").digest("hex");
+  const emailHash = createHash("sha256").update(`email:${email}`).digest("hex");
+  await seedBulkUses(ctx, [ids.get("TRAIL")], 101);
+  // Seed two distinct outgoing hold references on this cart, with one pre-existing non-pinned marker
+  // (as left by an interrupted release/replacement) and an incoming coupon ("RIDGE") needing a new lineage entry.
+  const until = new Date(Date.now() + 30 * 60_000).toISOString();
+  const refA = `h_old_a.${ids.get("TRAIL")}`;
+  const refB = `h_old_b.${ids.get("CAMP")}`;
+  await ctx.storage.holds.put(`${cartHash}:${ids.get("TRAIL")}`, { coupon: ids.get("TRAIL"), cart: cartHash, ref: refA, email: emailHash, until });
+  await ctx.storage.holds.put(`${cartHash}:${ids.get("CAMP")}`, { coupon: ids.get("CAMP"), cart: cartHash, ref: refB, email: emailHash, until });
+  const markerKeyA = `marker:${createHash("sha256").update(refA).digest("hex")}`;
+  await ctx.storage.guesses.put(markerKeyA, {
+    wrong: 0, blocked: false, until,
+    marker: { state: "replaced", orderId: cartHash, at: new Date().toISOString() },
+  });
+
+  const beforeHolds = [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]);
+  const beforeMarkers = markerEntries(ctx).map(([id, row]) => [id, structuredClone(row.data)]);
+  const beforeLineage = lineageEntries(ctx);
+
+  // Six limited codes with single uses overflow + 2 outgoing refs + new lineage write would exceed 30 calls
+  // once the reserved batched marker fallback read is counted, so it must fail closed before ANY mutation.
+  const meter = measured(ctx, 30);
+  await assert.rejects(() => ask(meter.ctx, { codes: replacement }), isBudgetExceeded);
+  assert.ok(meter.calls.length <= 30, `expected <= 30 calls, got ${meter.calls.length}`);
+  assert.deepEqual(claimIds(ctx), [], "all claims must be released");
+  assert.deepEqual(lineageEntries(ctx), beforeLineage, "lineage must not be mutated before budget refusal");
+  assert.deepEqual(
+    markerEntries(ctx).map(([id, row]) => [id, structuredClone(row.data)]),
+    beforeMarkers,
+    "outgoing ref markers must not be fenced before budget refusal",
+  );
+  assert.deepEqual(
+    [...ctx.storage.holds.rows.entries()].map(([id, row]) => [id, structuredClone(row.data)]),
+    beforeHolds,
+    "prior cart holds must remain intact after budget refusal",
+  );
+
+  // With 1 outgoing ref (already marked), the batched guesses.getMany fits inside the exact 30-call budget.
+  await ctx.storage.holds.delete(`${cartHash}:${ids.get("CAMP")}`);
+  const oneRefMeter = measured(ctx, 30);
+  const ok = await ask(oneRefMeter.ctx, { codes: replacement });
+  assert.ok(ok.answer?.ref);
+  assert.ok(oneRefMeter.calls.length <= 30, `expected <= 30 calls for 1-ref replacement, got ${oneRefMeter.calls.length}`);
+  assert.equal(oneRefMeter.calls.filter(c => c === "guesses.get").length, 0, "marker fallback must use guesses.getMany");
+});
+
+test("replacement with multiple existing non-pinned markers uses one batched guesses.getMany and still refuses pinned markers", async () => {
+  const { ctx, ids } = await setup("10");
+  const cartHash = createHash("sha256").update("cart:original-cart").digest("hex");
+  const emailHash = createHash("sha256").update(`email:${email}`).digest("hex");
+  const until = new Date(Date.now() + 30 * 60_000).toISOString();
+  const refA = `h_multi_a.${ids.get("TRAIL")}`;
+  const refB = `h_multi_b.${ids.get("CAMP")}`;
+  await ctx.storage.holds.put(`${cartHash}:${ids.get("TRAIL")}`, { coupon: ids.get("TRAIL"), cart: cartHash, ref: refA, email: emailHash, until });
+  await ctx.storage.holds.put(`${cartHash}:${ids.get("CAMP")}`, { coupon: ids.get("CAMP"), cart: cartHash, ref: refB, email: emailHash, until });
+  const keyA = `marker:${createHash("sha256").update(refA).digest("hex")}`;
+  const keyB = `marker:${createHash("sha256").update(refB).digest("hex")}`;
+  await ctx.storage.guesses.put(keyA, { wrong: 0, blocked: false, until, marker: { state: "replaced", orderId: cartHash, at: new Date().toISOString() } });
+  await ctx.storage.guesses.put(keyB, { wrong: 0, blocked: false, until, marker: { state: "released", orderId: cartHash, at: new Date().toISOString() } });
+
+  const meter = measured(ctx, 30);
+  const res = await ask(meter.ctx, { codes: replacement });
+  assert.ok(res.answer?.ref);
+  assert.ok(meter.calls.length <= 28, `expected <= 28 calls with batched marker check, got ${meter.calls.length}`);
+  assert.equal(meter.calls.filter(c => c === "guesses.get").length, 0, "marker fallback must use guesses.getMany, not per-ref guesses.get");
+
+  // Now verify a pinned marker among multiple outgoing refs is still rejected cleanly.
+  const pinnedCartHash = createHash("sha256").update("cart:pinned-cart").digest("hex");
+  const pinnedEmail = "pinned-shopper@example.test";
+  const pinnedEmailHash = createHash("sha256").update(`email:${pinnedEmail}`).digest("hex");
+  const refC = `h_pinned_c.${ids.get("TRAIL")}`;
+  const refD = `h_pinned_d.${ids.get("CAMP")}`;
+  await ctx.storage.holds.put(`${pinnedCartHash}:${ids.get("TRAIL")}`, { coupon: ids.get("TRAIL"), cart: pinnedCartHash, ref: refC, email: pinnedEmailHash, until });
+  await ctx.storage.holds.put(`${pinnedCartHash}:${ids.get("CAMP")}`, { coupon: ids.get("CAMP"), cart: pinnedCartHash, ref: refD, email: pinnedEmailHash, until });
+  const keyC = `marker:${createHash("sha256").update(refC).digest("hex")}`;
+  const keyD = `marker:${createHash("sha256").update(refD).digest("hex")}`;
+  await ctx.storage.guesses.put(keyC, { wrong: 0, blocked: false, until, marker: { state: "replaced", orderId: pinnedCartHash, at: new Date().toISOString() } });
+  await ctx.storage.guesses.put(keyD, { wrong: 0, blocked: false, until, marker: { state: "pinned", orderId: "ord-1", at: new Date().toISOString() } });
+  await assert.rejects(
+    () => ask(ctx, { cart: "pinned-cart", email: pinnedEmail, codes: replacement }),
+    err => err?.name === "PluginRouteError" && err?.code === "HOLD_PINNED" && err?.status === 409,
+  );
 });

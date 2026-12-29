@@ -639,7 +639,8 @@ async function hold(
   }
   if (hasPinned) holdPinnedError();
   const oldRefs = !same && items.length ? [...new Set(items.map(item => item.data.ref))] : [];
-  const mutationCalls = same ? 0 : oldRefs.length + (items.length ? 1 : 0) + 1;
+  // Reserve 1 CAS per outgoing ref, 1 batched getMany for any already-present markers, deleteMany, and putMany.
+  const mutationCalls = same ? 0 : oldRefs.length + (oldRefs.length ? 1 : 0) + (items.length ? 1 : 0) + 1;
   if (gate && !same) requireBudget(gate, 1 + mutationCalls);
   // Seed missing lineage entries for both incoming and outgoing live holds so legacy deadlines survive replacement.
   const seedDeadlines = new Map<string, number>();
@@ -659,12 +660,16 @@ async function hold(
     const guesses = db(ctx).guesses;
     const nowIso = new Date(now).toISOString();
     const markerUntil = new Date(now + MARKER_TTL_MS).toISOString();
+    const unapplied: string[] = [];
     for (const oldRef of oldRefs) {
       const refKey = await holdRefMarkerKey(oldRef);
       const fenced = await guesses.compareAndSet(refKey, null, markerRow({ state: "replaced", orderId: cart, at: nowIso }, markerUntil));
-      if (!fenced.applied) {
-        const existing = markerOf(await guesses.get(refKey));
-        if (existing?.state === "pinned") holdPinnedError();
+      if (!fenced.applied) unapplied.push(refKey);
+    }
+    if (unapplied.length) {
+      const existing = await guesses.getMany(unapplied);
+      for (const row of existing.values()) {
+        if (markerOf(row)?.state === "pinned") holdPinnedError();
       }
     }
     if (gate) requireBudget(gate, 2);
