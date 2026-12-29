@@ -422,9 +422,10 @@ const definiteCommittedCount = (byCart: Map<string, Set<string>> | undefined): n
  * Reads all active `holds` strictly before any `uses` read; in saturated `holds.count()` fallbacks,
  * subtracts at most `1` for the prior generation ONLY when the already-read `CartEnvelope` is `open`/`pinned`
  * or an unimported pre-upgrade legacy `h_` hold for this cart is unexpired and unequivocally holds that exact scope.
- * When exact hold reads see competing `h1.` holds pushing a coupon to/over limit, resolves them via one batched
- * `guesses.getMany` against each cart's `CartEnvelope` authority so in-flight staged (`replacing`) holds yield
- * retryable `CONTENTION` rather than false `used_up` / `used_by_you`.
+ * When live `h1.` holds push a coupon to/over limit while paid uses are still below limit (including after a combined
+ * `holds.query` overflows `hasMore`), resolves competing holds via budget-checked targeted `holds.query` and one
+ * batched `guesses.getMany` against each cart's `CartEnvelope` authority so in-flight staged (`replacing`) holds or
+ * unproven targeted overflows yield retryable `CONTENTION` rather than false permanent `used_up` / `used_by_you`.
  */
 async function checkLimits(
   ctx: PluginContext,
@@ -436,6 +437,7 @@ async function checkLimits(
   hold: boolean,
   stagedIds: ReadonlySet<string>,
   getLegacyHolds: () => Promise<readonly Hold[]>,
+  gate: Gate,
 ): Promise<Map<number, Reason | null>> {
   const taken = new Map<number, Reason | null>();
   if (!entries.length) return taken;
@@ -446,6 +448,7 @@ async function checkLimits(
   const shopperIds = email
     ? [...new Set(entries.filter(e => e.coupon.oncePerShopper).map(e => e.id))]
     : [];
+  const remainingBudget = (): number => gate.limit - gate.used - (gate.reserve ? gate.reserve() : 0);
 
   // Phase 1 (Holds ONLY): finish every active-hold read and fallback before any paid-use read starts.
   const [holdsPage, shopperHoldsPage] = await Promise.all([
@@ -457,12 +460,77 @@ async function checkLimits(
   const otherShopperHeldById = new Map<string, number>();
   const otherRefsById = new Map<string, Map<string, Set<string>>>();
   const otherShopperRefsById = new Map<string, Map<string, Set<string>>>();
+  const creditedGlobalSelf = new Map<string, number>();
+  const uncreditedSelfById = new Map<string, number>();
+  const uncreditedSelfShopperById = new Map<string, number>();
+  const overflowedGlobalIds = new Set<string>();
+  const overflowedShopperIds = new Set<string>();
   const addOtherRef = (map: Map<string, Map<string, Set<string>>>, couponId: string, otherCart: string, ref: string) => {
     let byCart = map.get(couponId);
     if (!byCart) { byCart = new Map(); map.set(couponId, byCart); }
     let refs = byCart.get(otherCart);
     if (!refs) { refs = new Set(); byCart.set(otherCart, refs); }
     refs.add(ref);
+  };
+
+  const inspectTargetedHolds = async (
+    scope: "global" | "shopper",
+    id: string,
+    targetCount: number,
+    creditedSelf: number,
+    initialPage: { items: { id: string; data: Hold }[]; cursor?: string; hasMore: boolean } | null,
+    minReserveAfter: number,
+  ): Promise<void> => {
+    const refsMap = scope === "global" ? otherRefsById : otherShopperRefsById;
+    const uncreditedMap = scope === "global" ? uncreditedSelfById : uncreditedSelfShopperById;
+    const overflowSet = scope === "global" ? overflowedGlobalIds : overflowedShopperIds;
+    const byCart = new Map<string, Set<string>>();
+    refsMap.set(id, byCart);
+    let selfRows = 0;
+
+    const consume = (items: { id: string; data: Hold }[]) => {
+      for (const { data } of items) {
+        if (data.coupon !== id) continue;
+        if (data.cart === cartHash) {
+          selfRows++;
+          continue;
+        }
+        let refs = byCart.get(data.cart);
+        if (!refs) { refs = new Set(); byCart.set(data.cart, refs); }
+        refs.add(data.ref);
+      }
+    };
+
+    const where = scope === "global"
+      ? { coupon: id, until: { gt: at } }
+      : { coupon: id, email: email!, until: { gt: at } };
+
+    let page = initialPage;
+    if (page) {
+      consume(page.items);
+    } else {
+      if (remainingBudget() < 1 + minReserveAfter) {
+        overflowSet.add(id);
+        return;
+      }
+      page = await holds.query({ where, limit: 100 });
+      consume(page.items);
+    }
+
+    let pages = 1;
+    while (pages < 2 && page.hasMore && page.cursor) {
+      const uncreditedNow = Math.max(0, selfRows - creditedSelf);
+      if (definiteCommittedCount(byCart) + uncreditedNow >= targetCount) break;
+      if (scope === "shopper" && byCart.size > 0) break;
+      if (byCart.size + uncreditedNow >= targetCount) break;
+      if (remainingBudget() < 1 + minReserveAfter) break;
+      page = await holds.query({ where, limit: 100, cursor: page.cursor });
+      consume(page.items);
+      pages++;
+    }
+
+    uncreditedMap.set(id, Math.max(0, selfRows - creditedSelf));
+    if (page.hasMore) overflowSet.add(id);
   };
 
   if (limitIds.length && holdsPage && !holdsPage.hasMore) {
@@ -488,7 +556,24 @@ async function checkLimits(
         priorOpenHoldsGlobal(priorOpenEnv, id, checkNowMs) || legacyHoldsGlobal(legacyHolds, cartHash, id, checkNowMs, at)
           ? 1
           : 0;
+      creditedGlobalSelf.set(id, stagedSelf + priorSelf);
       otherHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
+    }
+    const phase1GlobalReserve = 2 + (shopperIds.length > 0 ? 1 : 0);
+    for (const { id, total } of totals) {
+      const limit = couponById.get(id)!.limit!;
+      const otherHeld = otherHeldById.get(id) ?? 0;
+      if (otherHeld === 0) continue;
+      if (otherHeld >= limit || (limitIds.length === 1 && total <= 200)) {
+        await inspectTargetedHolds(
+          "global",
+          id,
+          limit,
+          creditedGlobalSelf.get(id) ?? 0,
+          limitIds.length === 1 ? holdsPage : null,
+          phase1GlobalReserve,
+        );
+      }
     }
   }
 
@@ -500,6 +585,7 @@ async function checkLimits(
     }
     for (const [id, byCart] of otherShopperRefsById) otherShopperHeldById.set(id, byCart.size);
   } else if (email && shopperIds.length) {
+    const creditedShopperSelf = new Map<string, number>();
     for (const id of shopperIds) {
       const coupon = couponById.get(id)!;
       if (coupon.limit !== undefined && (otherHeldById.get(id) ?? 0) >= coupon.limit) continue;
@@ -511,27 +597,47 @@ async function checkLimits(
         priorShopper || (total > stagedSelf && legacyHoldsShopper(await getLegacyHolds(), cartHash, id, email, checkNowMs, at))
           ? 1
           : 0;
+      creditedShopperSelf.set(id, stagedSelf + priorSelf);
       otherShopperHeldById.set(id, Math.max(0, total - stagedSelf - priorSelf));
+    }
+    const phase1ShopperReserve = 2 + (limitIds.length > 0 ? 1 : 0);
+    for (const id of shopperIds) {
+      const otherShopper = otherShopperHeldById.get(id) ?? 0;
+      if (otherShopper === 0) continue;
+      await inspectTargetedHolds(
+        "shopper",
+        id,
+        1,
+        creditedShopperSelf.get(id) ?? 0,
+        shopperIds.length === 1 ? shopperHoldsPage : null,
+        phase1ShopperReserve,
+      );
     }
   }
 
-  // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by committed/overflow holds.
+  // Phase 2 (Uses ONLY): all authoritative hold counts are complete; skip coupons already refused by proven committed holds.
   const limitUseIds = limitIds.filter(id => {
     const limit = couponById.get(id)!.limit!;
     const byCart = otherRefsById.get(id);
-    if (byCart) return definiteCommittedCount(byCart) < limit;
-    return (otherHeldById.get(id) ?? 0) < limit;
+    if (byCart) return definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) < limit;
+    return (otherHeldById.get(id) ?? 0) < limit || overflowedGlobalIds.has(id);
   });
   const shopperUseIds = shopperIds.filter(id => {
     const coupon = couponById.get(id)!;
     if (coupon.limit !== undefined) {
       const byCart = otherRefsById.get(id);
-      if (byCart ? definiteCommittedCount(byCart) >= coupon.limit : (otherHeldById.get(id) ?? 0) >= coupon.limit) return false;
+      if (byCart) {
+        if (definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) >= coupon.limit) return false;
+      } else if ((otherHeldById.get(id) ?? 0) >= coupon.limit && !overflowedGlobalIds.has(id)) {
+        return false;
+      }
     }
     const shopperByCart = otherShopperRefsById.get(id);
-    if (shopperByCart) return definiteCommittedCount(shopperByCart) === 0;
-    return (otherShopperHeldById.get(id) ?? 0) === 0;
+    if (shopperByCart) return definiteCommittedCount(shopperByCart) + (uncreditedSelfShopperById.get(id) ?? 0) === 0;
+    return (otherShopperHeldById.get(id) ?? 0) === 0 || overflowedShopperIds.has(id);
   });
+  const limitUseSet = new Set(limitUseIds);
+  const shopperUseSet = new Set(shopperUseIds);
 
   const [usesPage, shopperUsesPage] = await Promise.all([
     limitUseIds.length ? uses.query({ where: { coupon: { in: limitUseIds }, test: false }, limit: 100 }) : Promise.resolve(null),
@@ -563,40 +669,56 @@ async function checkLimits(
     const otherHeld = otherHeldById.get(id) ?? 0;
     if (coupon.limit !== undefined) {
       let used: number | undefined;
-      if (limitUsesExact) {
+      if (limitUsesExact && limitUseSet.has(id)) {
         used = usedTotalById.get(id) ?? 0;
         resolvedUsed.set(id, used);
       } else if (otherHeld < coupon.limit) {
         used = await uses.count({ coupon: id, test: false });
         resolvedUsed.set(id, used);
+      } else if (definiteCommittedCount(otherRefsById.get(id)) + (uncreditedSelfById.get(id) ?? 0) < coupon.limit && remainingBudget() >= 2) {
+        used = await uses.count({ coupon: id, test: false });
+        resolvedUsed.set(id, used);
+      }
+      if (used !== undefined && used >= coupon.limit) continue;
+      if (!otherRefsById.has(id) && otherHeld > 0 && used !== undefined && otherHeld + used >= coupon.limit) {
+        await inspectTargetedHolds(
+          "global",
+          id,
+          coupon.limit - used,
+          creditedGlobalSelf.get(id) ?? 0,
+          limitIds.length === 1 ? holdsPage : null,
+          1,
+        );
       }
       const byCart = otherRefsById.get(id);
-      if (byCart && byCart.size > 0 && (used === undefined || (used < coupon.limit && otherHeld + used >= coupon.limit))) {
-        if (definiteCommittedCount(byCart) + (used ?? 0) < coupon.limit) {
+      if (byCart && byCart.size > 0 && (used === undefined || otherHeld + used >= coupon.limit)) {
+        if (definiteCommittedCount(byCart) + (uncreditedSelfById.get(id) ?? 0) + (used ?? 0) < coupon.limit) {
           for (const [otherCart, refs] of byCart) {
             if (isPotentiallyStagedCart(refs)) cartsToInspect.add(cartEnvelopeKey(otherCart));
           }
         }
       }
-      if (used !== undefined && used >= coupon.limit) continue;
-      if (!byCart && otherHeld + (used ?? 0) >= coupon.limit) continue;
+      if (otherHeld + (used ?? 0) >= coupon.limit) continue;
     }
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
       let usedByYou: number | undefined;
-      if (shopperUsesExact) {
+      if (shopperUsesExact && shopperUseSet.has(id)) {
         usedByYou = usedShopperById.get(id) ?? 0;
         resolvedShopperUsed.set(id, usedByYou);
-      } else if (limitUsesExact && coupon.limit !== undefined) {
+      } else if (limitUsesExact && limitUseSet.has(id) && coupon.limit !== undefined) {
         usedByYou = usedShopperById.get(id) ?? 0;
         resolvedShopperUsed.set(id, usedByYou);
       } else if (otherShopper === 0) {
         usedByYou = await uses.count({ coupon: id, email, test: false });
         resolvedShopperUsed.set(id, usedByYou);
+      } else if (definiteCommittedCount(otherShopperRefsById.get(id)) + (uncreditedSelfShopperById.get(id) ?? 0) === 0 && remainingBudget() >= 2) {
+        usedByYou = await uses.count({ coupon: id, email, test: false });
+        resolvedShopperUsed.set(id, usedByYou);
       }
       const byCart = otherShopperRefsById.get(id);
       if (byCart && byCart.size > 0 && (usedByYou === undefined || usedByYou === 0)) {
-        if (definiteCommittedCount(byCart) === 0) {
+        if (definiteCommittedCount(byCart) + (uncreditedSelfShopperById.get(id) ?? 0) === 0) {
           for (const [otherCart, refs] of byCart) {
             if (isPotentiallyStagedCart(refs)) cartsToInspect.add(cartEnvelopeKey(otherCart));
           }
@@ -606,18 +728,25 @@ async function checkLimits(
   }
 
   // Phase 3 (Authority check): single batched CartEnvelope read ONLY when competing h1. holds push a coupon to/over limit.
-  const otherEnvs = cartsToInspect.size > 0
+  const canInspectEnvs = cartsToInspect.size > 0 && remainingBudget() >= 1;
+  const otherEnvs = canInspectEnvs
     ? await db(ctx).guesses.getMany([...cartsToInspect])
     : new Map<string, GuessDoc>();
+  const inspectedCartKeys: ReadonlySet<string> = canInspectEnvs ? cartsToInspect : new Set<string>();
 
   const splitOtherHolds = (byCart: Map<string, Set<string>>): { committed: number; staged: number } => {
     let committed = 0;
     let staged = 0;
     for (const [otherCart, refs] of byCart) {
-      const otherEnv = otherEnvs.get(cartEnvelopeKey(otherCart));
+      const otherCartKey = cartEnvelopeKey(otherCart);
+      const otherEnv = otherEnvs.get(otherCartKey);
       let isCommitted = false;
       for (const ref of refs) {
-        if (isCommittedHoldRef(ref, otherEnv, checkNowMs)) {
+        if (parseHoldRef(ref) === null) {
+          isCommitted = true;
+          break;
+        }
+        if (inspectedCartKeys.has(otherCartKey) && isCommittedHoldRef(ref, otherEnv, checkNowMs)) {
           isCommitted = true;
           break;
         }
@@ -633,6 +762,7 @@ async function checkLimits(
     const otherHeld = otherHeldById.get(id) ?? 0;
     if (coupon.limit !== undefined) {
       const byCart = otherRefsById.get(id);
+      const uncreditedSelf = uncreditedSelfById.get(id) ?? 0;
       let committedOther = otherHeld;
       let stagedOther = 0;
       if (byCart) {
@@ -643,7 +773,7 @@ async function checkLimits(
         }
         if (preUsed === undefined || otherHeld + preUsed >= coupon.limit) {
           const split = splitOtherHolds(byCart);
-          committedOther = split.committed;
+          committedOther = split.committed + uncreditedSelf;
           stagedOther = split.staged;
         }
       }
@@ -651,12 +781,20 @@ async function checkLimits(
         taken.set(index, "used_up");
         continue;
       }
-      const used = resolvedUsed.has(id) ? resolvedUsed.get(id)! : await uses.count({ coupon: id, test: false });
+      let used: number;
+      if (resolvedUsed.has(id)) {
+        used = resolvedUsed.get(id)!;
+      } else if (otherHeld >= coupon.limit && remainingBudget() < 1) {
+        stagedContention = true;
+        continue;
+      } else {
+        used = await uses.count({ coupon: id, test: false });
+      }
       if (committedOther + used >= coupon.limit) {
         taken.set(index, "used_up");
         continue;
       }
-      if (committedOther + used + stagedOther >= coupon.limit) {
+      if (committedOther + used + stagedOther >= coupon.limit || otherHeld + used >= coupon.limit) {
         stagedContention = true;
         continue;
       }
@@ -664,6 +802,7 @@ async function checkLimits(
     if (coupon.oncePerShopper && email) {
       const otherShopper = otherShopperHeldById.get(id) ?? 0;
       const byCart = otherShopperRefsById.get(id);
+      const uncreditedSelf = uncreditedSelfShopperById.get(id) ?? 0;
       let committedShopper = otherShopper;
       let stagedShopper = 0;
       if (byCart) {
@@ -674,7 +813,7 @@ async function checkLimits(
         }
         if (otherShopper > 0) {
           const split = splitOtherHolds(byCart);
-          committedShopper = split.committed;
+          committedShopper = split.committed + uncreditedSelf;
           stagedShopper = split.staged;
         }
       }
@@ -682,14 +821,20 @@ async function checkLimits(
         taken.set(index, "used_by_you");
         continue;
       }
-      const usedByYou = resolvedShopperUsed.has(id)
-        ? resolvedShopperUsed.get(id)!
-        : await uses.count({ coupon: id, email, test: false });
+      let usedByYou: number;
+      if (resolvedShopperUsed.has(id)) {
+        usedByYou = resolvedShopperUsed.get(id)!;
+      } else if (otherShopper > 0 && remainingBudget() < 1) {
+        stagedContention = true;
+        continue;
+      } else {
+        usedByYou = await uses.count({ coupon: id, email, test: false });
+      }
       if (usedByYou > 0) {
         taken.set(index, "used_by_you");
         continue;
       }
-      if (stagedShopper > 0) {
+      if (stagedShopper > 0 || otherShopper > 0) {
         stagedContention = true;
         continue;
       }
@@ -1161,7 +1306,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     }
 
     const checkNowMs = Date.now();
-    const checked = await checkLimits(ctx, fresh, cartHash, priorOpenEnv, email, checkNowMs, input.hold, stagedIds, getLegacyHolds);
+    const checked = await checkLimits(ctx, fresh, cartHash, priorOpenEnv, email, checkNowMs, input.hold, stagedIds, getLegacyHolds, gate);
 
     let sawUsedByYou = false;
     for (const [index, reason] of checked) {

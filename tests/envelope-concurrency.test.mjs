@@ -1368,3 +1368,234 @@ test("staged hold contention regression: simultaneous replacing carts return ret
     assert.equal(ctx.storage.holds.rows.size, 1, `${scenario.name}: only winner hold remains`);
   }
 });
+
+// ============================================================================
+// Regression: Retryable CONTENTION under combined holds.query overflow (hasMore)
+// ============================================================================
+test("overflow staged hold contention regression: combined holds.query overflow (global, paidUses+staged, oncePerShopper, and single-coupon targeted overflow) yields retryable CONTENTION then used_up/used_by_you on commit within <=30 calls", async () => {
+  const isRetryableContention = err =>
+    err?.name === "PluginRouteError" &&
+    err?.code === "CONTENTION" &&
+    err?.status === 409 &&
+    err?.retryable === true &&
+    typeof err?.message === "string" &&
+    err.message.startsWith("CONTENTION:");
+
+  const future = new Date(Date.now() + 45 * 60_000).toISOString();
+  const seedCommittedH1Holds = async (ctx, coupon, count, { prefix, emailHash } = {}) => {
+    for (let i = 0; i < count; i++) {
+      const cartHash = sha256(`cart:${prefix}-${i}`);
+      const ref = `h1.${cartHash}.1.${i.toString(16).padStart(16, "0")}`;
+      await ctx.storage.holds.put(`${ref}:${coupon.id}`, {
+        coupon: coupon.id,
+        cart: cartHash,
+        ref,
+        ...(emailHash ? { email: emailHash } : {}),
+        until: future,
+      });
+      await ctx.storage.guesses.put(`cart:${cartHash}`, {
+        kind: "cart",
+        cart: cartHash,
+        generation: 1,
+        lastGen: 1,
+        legacyImported: true,
+        phase: "open",
+        nonce: null,
+        currentRef: ref,
+        pendingRef: null,
+        emailHash: emailHash ?? null,
+        holdDeadline: future,
+        leaseUntil: null,
+        couponSnapshot: [{
+          id: coupon.id,
+          code: coupon.code,
+          version: coupon.version,
+          ...(coupon.limit !== undefined ? { limit: coupon.limit } : {}),
+          oncePerShopper: coupon.oncePerShopper,
+        }],
+        lineage: {},
+        owner: null,
+        wrong: 0,
+        blocked: false,
+        until: future,
+      });
+    }
+  };
+
+  const raceStagingBarrier = (ctx, fn) => {
+    const realPutMany = ctx.storage.holds.putMany;
+    let stagedCount = 0;
+    const bothStaged = Promise.withResolvers();
+    ctx.storage.holds.putMany = async items => {
+      const res = await realPutMany.call(ctx.storage.holds, items);
+      stagedCount++;
+      if (stagedCount === 2) {
+        ctx.storage.holds.putMany = realPutMany;
+        bothStaged.resolve();
+      } else {
+        await bothStaged.promise;
+      }
+      return res;
+    };
+    return fn();
+  };
+
+  // --- Case 1: Global overflow (CAMP limit:1000 with 105 committed holds + TRAIL limit:1 with 0 paid uses) ---
+  {
+    const ctx = store();
+    const camp = await save(ctx, { code: "CAMP", limit: "1000", combinesWithOrder: true });
+    const trail = await save(ctx, { code: "TRAIL", limit: "1", combinesWithOrder: true });
+    await seedCommittedH1Holds(ctx, camp, 105, { prefix: "camp-global" });
+
+    const mA = measured(ctx, 30);
+    const mB = measured(ctx, 30);
+    const [resA, resB] = await raceStagingBarrier(ctx, () => Promise.allSettled([
+      ask(mA.ctx, { cart: "ovf-cart-a", email: "alice@example.test", codes: ["CAMP", "TRAIL"], hold: true }),
+      ask(mB.ctx, { cart: "ovf-cart-b", email: "bob@example.test", codes: ["CAMP", "TRAIL"], hold: true }),
+    ]));
+
+    assert.equal(resA.status, "rejected", "global overflow: cart-a must reject with CONTENTION, not used_up");
+    assert.equal(resB.status, "rejected", "global overflow: cart-b must reject with CONTENTION, not used_up");
+    assert.equal(isRetryableContention(resA.reason), true, "global overflow: cart-a must be retryable CONTENTION");
+    assert.equal(isRetryableContention(resB.reason), true, "global overflow: cart-b must be retryable CONTENTION");
+    assert.ok(mA.calls.length <= 30, `global overflow: cart-a used ${mA.calls.length} calls`);
+    assert.ok(mB.calls.length <= 30, `global overflow: cart-b used ${mB.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 105, "global overflow: zero leaked staged rows after CONTENTION abort");
+
+    const envA = ctx.storage.guesses.rows.get(`cart:${sha256("cart:ovf-cart-a")}`)?.data;
+    const envB = ctx.storage.guesses.rows.get(`cart:${sha256("cart:ovf-cart-b")}`)?.data;
+    assert.equal(envA?.phase, "idle");
+    assert.equal(envB?.phase, "idle");
+    assertPlainPrototypes(envA);
+    assertPlainPrototypes(envB);
+
+    // Retry: cart-a commits CAMP + TRAIL cleanly within <= 30 calls.
+    const mWin = measured(ctx, 30);
+    const winner = await ask(mWin.ctx, { cart: "ovf-cart-a", email: "alice@example.test", codes: ["CAMP", "TRAIL"], hold: true });
+    assert.equal(winner.codes[0].ok, true);
+    assert.equal(winner.codes[1].ok, true);
+    assert.ok(winner.answer?.ref);
+    assert.ok(mWin.calls.length <= 30, `global overflow winner used ${mWin.calls.length} calls`);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:ovf-cart-a")}`)?.data);
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`snap:${winner.answer.ref}`)?.data);
+    assertPlainPrototypes(ctx.storage.holds.rows.get(`${winner.answer.ref}:${trail.id}`)?.data);
+
+    // Once cart-a commits TRAIL, cart-b gets permanent used_up on TRAIL (not CONTENTION) within <= 30 calls.
+    const mLose = measured(ctx, 30);
+    const loser = await ask(mLose.ctx, { cart: "ovf-cart-b", email: "bob@example.test", codes: ["CAMP", "TRAIL"], hold: true });
+    assert.equal(loser.answer, null);
+    assert.equal(loser.codes[0].ok, true);
+    assert.equal(loser.codes[1].ok, false);
+    assert.equal(loser.codes[1].reason, "used_up", "committed TRAIL must yield used_up under overflow");
+    assert.ok(mLose.calls.length <= 30, `global overflow loser used ${mLose.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 107, "only CAMP's 105 holds + winner's 2 holds remain");
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:ovf-cart-b")}`)?.data);
+  }
+
+  // --- Case 2: Global overflow where paidUses < limit and otherHeld + paidUses >= limit (TRAIL limit:2, 1 paid use) ---
+  {
+    const ctx = store();
+    const camp = await save(ctx, { code: "CAMP", limit: "1000", combinesWithOrder: true });
+    const trail = await save(ctx, { code: "TRAIL", limit: "2", combinesWithOrder: true });
+    await seedCommittedH1Holds(ctx, camp, 105, { prefix: "camp-used" });
+    await ctx.storage.uses.put("paid-1", { coupon: trail.id, order: "ord-paid-1", test: false, at: "2026-01-01T00:00:00.000Z" });
+
+    const mA = measured(ctx, 30);
+    const mB = measured(ctx, 30);
+    const [resA, resB] = await raceStagingBarrier(ctx, () => Promise.allSettled([
+      ask(mA.ctx, { cart: "used-cart-a", email: "alice@example.test", codes: ["CAMP", "TRAIL"], hold: true }),
+      ask(mB.ctx, { cart: "used-cart-b", email: "bob@example.test", codes: ["CAMP", "TRAIL"], hold: true }),
+    ]));
+    assert.equal(resA.status, "rejected");
+    assert.equal(resB.status, "rejected");
+    assert.equal(isRetryableContention(resA.reason), true);
+    assert.equal(isRetryableContention(resB.reason), true);
+    assert.ok(mA.calls.length <= 30);
+    assert.ok(mB.calls.length <= 30);
+    assert.equal(ctx.storage.holds.rows.size, 105);
+
+    const winner = await ask(ctx, { cart: "used-cart-a", email: "alice@example.test", codes: ["CAMP", "TRAIL"], hold: true });
+    assert.ok(winner.answer?.ref);
+    const mLose = measured(ctx, 30);
+    const loser = await ask(mLose.ctx, { cart: "used-cart-b", email: "bob@example.test", codes: ["CAMP", "TRAIL"], hold: true });
+    assert.equal(loser.answer, null);
+    assert.equal(loser.codes[1].reason, "used_up");
+    assert.ok(mLose.calls.length <= 30);
+  }
+
+  // --- Case 3: oncePerShopper overflow (CAMP has 105 committed shopper holds for email + TRAIL oncePerShopper) ---
+  {
+    const ctx = store();
+    const camp = await save(ctx, { code: "CAMP", limit: "1000", oncePerShopper: true, combinesWithOrder: true });
+    const trail = await save(ctx, { code: "TRAIL", oncePerShopper: true, combinesWithOrder: true });
+    const shopperEmail = "same@example.test";
+    const shopperHash = sha256(`email:${shopperEmail}`);
+    await seedCommittedH1Holds(ctx, camp, 105, { prefix: "camp-shopper", emailHash: shopperHash });
+
+    const mA = measured(ctx, 30);
+    const mB = measured(ctx, 30);
+    const [resA, resB] = await raceStagingBarrier(ctx, () => Promise.allSettled([
+      ask(mA.ctx, { cart: "shop-cart-a", email: shopperEmail, codes: ["CAMP", "TRAIL"], hold: true }),
+      ask(mB.ctx, { cart: "shop-cart-b", email: "SAME@example.test", codes: ["CAMP", "TRAIL"], hold: true }),
+    ]));
+
+    assert.equal(resA.status, "rejected", "shopper overflow: cart-a must reject with CONTENTION, not used_by_you");
+    assert.equal(resB.status, "rejected", "shopper overflow: cart-b must reject with CONTENTION, not used_by_you");
+    assert.equal(isRetryableContention(resA.reason), true);
+    assert.equal(isRetryableContention(resB.reason), true);
+    assert.ok(mA.calls.length <= 30, `shopper overflow: cart-a used ${mA.calls.length} calls`);
+    assert.ok(mB.calls.length <= 30, `shopper overflow: cart-b used ${mB.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 105, "shopper overflow: zero leaked staged rows");
+
+    const envA = ctx.storage.guesses.rows.get(`cart:${sha256("cart:shop-cart-a")}`)?.data;
+    const envB = ctx.storage.guesses.rows.get(`cart:${sha256("cart:shop-cart-b")}`)?.data;
+    assert.equal(envA?.phase, "idle");
+    assert.equal(envB?.phase, "idle");
+    assertPlainPrototypes(envA);
+    assertPlainPrototypes(envB);
+
+    // Once cart-a commits TRAIL for shopperEmail, cart-b gets used_by_you on both CAMP and TRAIL within <= 30 calls.
+    const mWin = measured(ctx, 30);
+    const winner = await ask(mWin.ctx, { cart: "shop-cart-a", email: shopperEmail, codes: ["TRAIL"], hold: true });
+    assert.equal(winner.codes[0].ok, true);
+    assert.ok(winner.answer?.ref);
+    assert.ok(mWin.calls.length <= 30);
+    assertPlainPrototypes(ctx.storage.holds.rows.get(`${winner.answer.ref}:${trail.id}`)?.data);
+
+    const mLose = measured(ctx, 30);
+    const loser = await ask(mLose.ctx, { cart: "shop-cart-b", email: "SAME@example.test", codes: ["CAMP", "TRAIL"], hold: true });
+    assert.equal(loser.answer, null);
+    assert.equal(loser.codes[0].reason, "used_by_you");
+    assert.equal(loser.codes[1].reason, "used_by_you", "committed shopper TRAIL must yield used_by_you under overflow");
+    assert.ok(mLose.calls.length <= 30, `shopper overflow loser used ${mLose.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 106);
+  }
+
+  // --- Case 4: Single-coupon targeted overflow (>200 holds, limit:250): fail-closed CONTENTION when unproven, used_up when paidUses + committed >= limit ---
+  {
+    const ctx = store();
+    const huge = await save(ctx, { code: "HUGE", limit: "250" });
+    await seedCommittedH1Holds(ctx, huge, 250, { prefix: "huge-ovf" });
+
+    // With 0 paid uses, bounded 2-page targeted inspection (200 rows) cannot prove 250 committed holds -> retryable CONTENTION <= 30 calls.
+    const mUnproven = measured(ctx, 30);
+    await assert.rejects(
+      ask(mUnproven.ctx, { cart: "huge-cart", codes: ["HUGE"], hold: true }),
+      isRetryableContention,
+    );
+    assert.ok(mUnproven.calls.length <= 30, `unproven targeted overflow used ${mUnproven.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 250, "zero leaked staged rows on targeted overflow CONTENTION");
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(`cart:${sha256("cart:huge-cart")}`)?.data);
+
+    // With 60 paid uses (limit - paidUses = 190 <= 200 committed on inspected pages), committed + paidUses >= 250 -> permanent used_up!
+    for (let i = 0; i < 60; i++) {
+      await ctx.storage.uses.put(`huge-u-${i}`, { coupon: huge.id, order: `huge-o-${i}`, test: false, at: "2026-01-01T00:00:00.000Z" });
+    }
+    const mProven = measured(ctx, 30);
+    const proven = await ask(mProven.ctx, { cart: "huge-cart", codes: ["HUGE"], hold: true });
+    assert.equal(proven.answer, null);
+    assert.equal(proven.codes[0].reason, "used_up");
+    assert.ok(mProven.calls.length <= 30, `proven targeted overflow used ${mProven.calls.length} calls`);
+    assert.equal(ctx.storage.holds.rows.size, 250);
+  }
+});
