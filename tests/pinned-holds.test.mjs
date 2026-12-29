@@ -300,6 +300,55 @@ test("holds/pin refuses a partly expired hold reference missing any encoded coup
   });
 });
 
+for (const swept of [false, true]) {
+  test(`retry with only the later coupon counts just that use ${swept ? "after" : "before"} sweep`, async t => {
+    const start = Date.parse("2026-12-28T12:00:00Z");
+    t.mock.timers.enable({ apis: ["Date"], now: start });
+    const ctx = store();
+    const early = await save(ctx, { code: "EARLY", limit: "1", combinesWithOrder: true });
+    const later = await save(ctx, { code: "LATER", limit: "1", combinesWithOrder: true });
+    await ask(ctx, { codes: ["EARLY"], hold: true });
+    t.mock.timers.tick(30 * 60_000);
+    const both = await ask(ctx, { codes: ["EARLY", "LATER"], hold: true });
+    const reordered = await ask(ctx, { codes: ["LATER", "EARLY"], hold: true });
+    assert.equal(reordered.answer.ref, both.answer.ref);
+
+    t.mock.timers.tick(31 * 60_000);
+    if (swept) await plugin.hooks.cron({ name: "sweep" }, ctx);
+    assert.equal(ctx.storage.holds.rows.size, swept ? 1 : 2);
+    const retry = await ask(ctx, { codes: ["LATER"], hold: true });
+    assert.deepEqual(retry.answer.codes, ["LATER"]);
+    assert.equal(retry.couponDeadlineAt, (start + 90 * 60_000) / 1000);
+    assert.deepEqual(retry.answer.ref.split(".").slice(1), [later.id]);
+    const request = { orderId: "order:later", attemptId: "pay", operationKey: "pin", holdRef: retry.answer.ref };
+    assert.equal((await pin(ctx, request)).pinned, true);
+    assert.equal((await deliver(ctx, request.orderId, retry.answer)).saved, 1);
+    assert.equal((await counts(ctx, early.id)).used, 0);
+    assert.equal((await counts(ctx, later.id)).used, 1);
+  });
+}
+
+test("a partially released pinned hold cannot become a checkout for the remaining code", async () => {
+  const ctx = store();
+  const one = await save(ctx, { code: "ONE", limit: "1", combinesWithOrder: true });
+  await save(ctx, { code: "TWO", limit: "1", combinesWithOrder: true });
+  const { answer } = await ask(ctx, { codes: ["ONE", "TWO"], hold: true });
+  const request = { orderId: "order:pair", attemptId: "pay", operationKey: "pin", holdRef: answer.ref };
+  await pin(ctx, request);
+  const release = { ...request, operationKey: "release" };
+  const holds = ctx.storage.holds;
+  const remove = holds.compareAndDelete;
+  holds.compareAndDelete = async (...args) => {
+    if (holds.rows.size === 1) throw new Error("interrupted");
+    return remove(...args);
+  };
+  await assert.rejects(releaseHold(ctx, release), /interrupted/);
+  holds.compareAndDelete = remove;
+  const remaining = (await counts(ctx, one.id)).held ? "ONE" : "TWO";
+  await assert.rejects(ask(ctx, { codes: [remaining], hold: true }), /HOLD_PINNED/);
+  assert.equal((await releaseHold(ctx, release)).released, 1);
+});
+
 test("pre-upgrade hold without lineage KV seeds its persisted expiry instead of sliding forward", async () => {
   const legacyUntil = "2026-12-28T13:00:00.000Z";
   const expectedDeadline = Math.floor(Date.parse(legacyUntil) / 1000);

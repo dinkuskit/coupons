@@ -722,8 +722,13 @@ async function hold(
   const items = prefetched ?? (await db(ctx).holds.query({ where: { cart }, limit: 20 })).items;
   const live = items.filter(item => item.data.pinned || Date.parse(item.data.until) > now);
   const hasPinned = live.some(item => item.data.pinned);
-  const same = live.length === coupons.length && live.every(item => coupons.includes(item.data.coupon)) &&
-    new Set(live.map(item => item.data.ref)).size === 1 && live.every(item => item.data.email === email);
+  // Expiry or a partial release can leave just the requested rows under a larger ref.
+  // Pinning and paid orders use the ids in that ref, not just the rows still here.
+  const priorRef = live[0]?.data.ref;
+  const named = priorRef?.split(".").slice(1) ?? [];
+  const same = live.length === coupons.length && named.length === coupons.length &&
+    coupons.every(id => named.includes(id) && live.some(item => item.data.coupon === id)) &&
+    live.every(item => item.data.ref === priorRef && item.data.email === email);
   if (same && hasPinned) {
     const pinnedDeadline = earliestDeadline(live.flatMap(item => item.data.pinned?.deadlineAt !== undefined ? [item.data.pinned.deadlineAt] : []));
     return { ref: live[0]!.data.ref, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
