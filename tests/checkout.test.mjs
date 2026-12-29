@@ -501,16 +501,17 @@ test("oncePerShopper email probing is throttled per cart and connection without 
   // Expired probe rows sweep cleanly across bounded cron ticks and restore normal checking.
   const past = new Date(Date.now() - 1).toISOString();
   for (const row of ctx.storage.guesses.rows.values()) {
-    if (row.data.kind === "receipt") continue;
+    if (row.data.kind === "receipt" || row.data.kind === "snap") continue;
     row.data.until = past;
     if ("guessUntil" in row.data) row.data.guessUntil = past;
     if ("holdDeadline" in row.data && row.data.holdDeadline) row.data.holdDeadline = past;
     if ("lineage" in row.data && row.data.lineage) row.data.lineage = {};
   }
-  for (let tick = 0; tick < 12 && [...ctx.storage.guesses.rows.keys()].some(k => !k.startsWith("receipt:")); tick++) {
+  const isProtected = k => k.startsWith("receipt:") || k.startsWith("snap:");
+  for (let tick = 0; tick < 12 && [...ctx.storage.guesses.rows.keys()].some(k => !isProtected(k)); tick++) {
     await plugin.hooks.cron({ name: "sweep" }, ctx);
   }
-  assert.equal([...ctx.storage.guesses.rows.keys()].some(k => !k.startsWith("receipt:")), false);
+  assert.equal([...ctx.storage.guesses.rows.keys()].some(k => !isProtected(k)), false);
   assert.equal((await ask(ctx, { cart: "probe-cart", connection: "203.0.113.77", codes: ["REAL"] })).codes[0].ok, true);
 });
 

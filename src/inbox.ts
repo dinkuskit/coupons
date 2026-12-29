@@ -1,5 +1,5 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
-import { ADDON, PluginRouteError } from "./checkout.js";
+import { ADDON, HOLD_MS, PluginRouteError } from "./checkout.js";
 import {
   cartEnvelopeKey,
   db,
@@ -7,22 +7,29 @@ import {
   envelopeRowIds,
   findCode,
   findCodes,
+  holdSnapshotKey,
   isCartEnvelope,
+  isHoldSnapshotRecord,
   isQuarantineRecord,
   isReceiptRecord,
+  legacyMarkerKey,
   metered,
   newNonce,
   OverBudget,
   parseHoldRef,
+  parseLegacyHoldRef,
   PINNED_UNTIL,
+  readCoupons,
   sha256,
   toIdleEnvelope,
   TRANSITIONAL_LEASE_MS,
   type CartEnvelope,
   type CouponSnapshot,
   type Gate,
+  type GuessDoc,
   type QuarantineReason,
   type QuarantineRecord,
+  type ReceiptReconcileState,
   type ReceiptRecord,
 } from "./store.js";
 import { keyOf, type Coupon } from "./terms.js";
@@ -88,9 +95,10 @@ class DeterministicMismatchError extends Error {
   }
 }
 
-/** What one batch learned about its ref-less codes, so later orders avoid re-querying unchanged coupons. */
+/** What one batch learned about ref-less codes and legacy coupon IDs, so later orders avoid re-querying unchanged coupons. */
 interface Seen {
   code: Map<string, CouponSnapshot | null>;
+  coupon: Map<string, boolean>;
 }
 
 /** Uses persisted so far in this delivery, counted as each write lands so a budget pause mid-order still reports them. */
@@ -180,17 +188,107 @@ async function writeUsesFromSnapshot(
   return writtenIds;
 }
 
+const LEGACY_SETTLE_MARKER_TTL_MS = 2 * HOLD_MS;
+
+async function settleLegacyOrder(
+  ctx: PluginContext,
+  use: NonNullable<ReturnType<typeof paidUse>>,
+  legacyCoupons: string[],
+  emailHash: string | undefined,
+  at: string,
+  seen: Seen,
+  progress: Progress,
+  rKey: string,
+  receiptSnap: { value: GuessDoc; revision: string } | null,
+): Promise<void> {
+  const { guesses, holds, uses } = db(ctx);
+  const ref = use.ref!;
+  // 1. Inspect any live legacy holds BEFORE writing uses so foreign pinned holds or email mismatches quarantine cleanly.
+  const page = await holds.query({ where: { ref }, limit: 20 });
+  let hasPinned = false;
+  for (const { data } of page.items) {
+    if (data.pinned && data.pinned.orderId !== use.order) {
+      throw new DeterministicMismatchError("owner_mismatch", `Legacy hold belongs to order ${data.pinned.orderId}, not ${use.order}.`);
+    }
+    if (data.email !== undefined && data.email !== (emailHash ?? null)) {
+      throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match legacy held email.");
+    }
+    if (data.pinned) hasPinned = true;
+  }
+
+  // 2. Verify coupon IDs named in the legacy ref exist (cached across the batch so tall upgrades stay within Gate(30)).
+  const unseen = legacyCoupons.filter(id => !seen.coupon.has(id));
+  if (unseen.length) {
+    const found = await readCoupons(ctx, unseen);
+    for (const id of unseen) seen.coupon.set(id, found.has(id));
+  }
+  const validIds = legacyCoupons.filter(id => seen.coupon.get(id));
+  if (!validIds.length) {
+    throw new DeterministicMismatchError("missing_hold", "Legacy hold reference names no existing coupons.");
+  }
+
+  // 3. Write deterministic paid uses (idempotent on pre-upgrade already-counted uses).
+  for (const id of validIds) {
+    const row = { coupon: id, order: use.order, ...(emailHash ? { email: emailHash } : {}), test: use.test, at };
+    if ((await uses.compareAndSet(`${use.order}:${id}`, null, row)).applied) progress.saved++;
+  }
+
+  // 4. Fence delayed holds/pin if pinned, and conditionally delete only rows still owned by this exact legacy ref.
+  let markedSettled = false;
+  const markSettled = async () => {
+    if (markedSettled) return;
+    markedSettled = true;
+    const base = Number.isNaN(Date.parse(at)) ? Date.now() : Date.parse(at);
+    const markerUntil = new Date(base + LEGACY_SETTLE_MARKER_TTL_MS).toISOString();
+    await guesses.put(await legacyMarkerKey(ref), {
+      wrong: 0,
+      blocked: false,
+      until: markerUntil,
+      marker: { state: "settled", orderId: use.order, at },
+    });
+  };
+  if (hasPinned) await markSettled();
+  for (const { id } of page.items) {
+    const current = await holds.getVersioned(id);
+    if (current?.value.ref === ref) {
+      if (current.value.pinned) {
+        if (current.value.pinned.orderId !== use.order) continue;
+        await markSettled();
+      }
+      await holds.compareAndDelete(id, current.revision);
+    }
+  }
+
+  // 5. Persist completion receipt so future replays and holds/release see settled: true in O(1).
+  const receipt: ReceiptRecord = {
+    kind: "receipt",
+    completed: true,
+    orderId: use.order,
+    ref,
+    ...(emailHash ? { emailHash } : {}),
+    test: use.test,
+    couponIds: validIds,
+    at,
+    until: PINNED_UNTIL,
+  };
+  const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
+  if (!recCas.applied) throw new TransientSettlementError("CAS contention writing legacy completion receipt.");
+}
+
 /**
  * Settles one paid order:
  * - Checks receipt first (`D13`, Blocker #5): matching hits finalize any lingering `settling -> idle` envelope
  *   without touching newer generations; conflicting payloads quarantine (`receipt_conflict`).
  * - Ref-backed orders validate exact `(generation, ref)`, `owner.orderId`, and `emailHash` against `CartEnvelope`,
- *   claim `settling`, write `uses` from `couponSnapshot`, delete capacity rows, persist receipt, then transition to `idle`.
- * - Ref-less orders resolve codes to an immutable snapshot first (`D12`), record an explicit anomaly on over-limit
- *   consumption (Blocker #1), persist `uses`, and finalize the standardized empty-ref receipt.
+ *   or resolve legitimate late payments after expiry/sweep/replacement/release via immutable `snap:<ref>` without
+ *   touching any newer generation's capacity rows or `CartEnvelope`. Pre-upgrade `h_` refs settle via the legacy handler.
+ * - Ref-less orders resolve codes to an immutable snapshot first (`D12`), checkpoint over-limit reconciliation
+ *   across ticks when queries overflow, record an explicit anomaly on over-limit consumption, persist `uses`,
+ *   and finalize the standardized empty-ref receipt.
  */
 async function settleOrder(
   ctx: PluginContext,
+  gate: Gate,
   use: NonNullable<ReturnType<typeof paidUse>>,
   at: string,
   seen: Seen,
@@ -224,21 +322,64 @@ async function settleOrder(
     return;
   }
 
-  // 2. Ref-backed settlement (D12, D13, D14, Blocker #6).
+  // 2. Ref-backed settlement (D12, D13, D14, Blocker #6, immutable snap:<ref> late recovery, and legacy h_ compatibility).
   if (use.ref) {
     const parsed = parseHoldRef(use.ref);
     if (!parsed) {
-      throw new DeterministicMismatchError("missing_hold", "Malformed hold reference on paid order.");
+      const legacyCoupons = parseLegacyHoldRef(use.ref);
+      if (!legacyCoupons) {
+        throw new DeterministicMismatchError("missing_hold", "Malformed hold reference on paid order.");
+      }
+      await settleLegacyOrder(ctx, use, legacyCoupons, emailHash, at, seen, progress, rKey, receiptSnap);
+      return;
     }
     const cartKey = cartEnvelopeKey(parsed.cartHash);
     const envSnap = await guesses.getVersioned(cartKey);
-    if (!envSnap || !isCartEnvelope(envSnap.value)) {
-      throw new DeterministicMismatchError("missing_hold", "No CartEnvelope found for paid order ref.");
+    const liveEnv = envSnap && isCartEnvelope(envSnap.value) ? envSnap.value : null;
+    const matchesLiveEnv = Boolean(
+      liveEnv && liveEnv.generation === parsed.generation && liveEnv.currentRef === use.ref && liveEnv.phase !== "idle",
+    );
+
+    if (!matchesLiveEnv) {
+      // Late payment after expiry+sweep, replacement, or release: resolve from immutable per-ref snap:<ref>
+      // without ever modifying CartEnvelope or any newer generation's capacity rows.
+      const snapDoc = await guesses.get(holdSnapshotKey(use.ref));
+      if (
+        !snapDoc ||
+        !isHoldSnapshotRecord(snapDoc) ||
+        snapDoc.ref !== use.ref ||
+        snapDoc.cartHash !== parsed.cartHash ||
+        snapDoc.generation !== parsed.generation ||
+        !snapDoc.couponSnapshot.length
+      ) {
+        throw new DeterministicMismatchError("missing_hold", "No CartEnvelope or hold snapshot found for paid order ref.");
+      }
+      if (snapDoc.emailHash !== null && snapDoc.emailHash !== (emailHash ?? null)) {
+        throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match held email.");
+      }
+      const couponIds = await writeUsesFromSnapshot(ctx, snapDoc.couponSnapshot, use.order, emailHash, use.test, at, progress);
+      // Clean up any leftover expired rows keyed strictly to this exact dead ref (disjoint from any newer generation).
+      const deadRowIds = envelopeRowIds(use.ref, snapDoc.couponSnapshot);
+      if (deadRowIds.length) await holds.deleteMany(deadRowIds);
+
+      const receipt: ReceiptRecord = {
+        kind: "receipt",
+        completed: true,
+        orderId: use.order,
+        ref: use.ref,
+        ...(emailHash ? { emailHash } : {}),
+        test: use.test,
+        couponIds,
+        couponSnapshot: snapDoc.couponSnapshot,
+        at,
+        until: PINNED_UNTIL,
+      };
+      const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
+      if (!recCas.applied) throw new TransientSettlementError("CAS contention writing late completion receipt.");
+      return;
     }
-    const env = envSnap.value;
-    if (env.generation !== parsed.generation || env.currentRef !== use.ref || env.phase === "idle") {
-      throw new DeterministicMismatchError("missing_hold", "CartEnvelope generation or ref does not match paid order.");
-    }
+
+    const env = liveEnv!;
     if (env.phase === "pinning") {
       if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil)) {
         throw new TransientSettlementError("Active foreign pinning lease in progress.");
@@ -275,7 +416,7 @@ async function settleOrder(
       abortTarget: undefined,
       until: leaseUntil,
     };
-    const claimed = await guesses.compareAndSet(cartKey, envSnap.revision, settlingEnv);
+    const claimed = await guesses.compareAndSet(cartKey, envSnap!.revision, settlingEnv);
     if (!claimed.applied) {
       throw new TransientSettlementError("CAS contention claiming settling on CartEnvelope.");
     }
@@ -307,16 +448,18 @@ async function settleOrder(
     return;
   }
 
-  // 3. Ref-less settlement (Blocker #1, D12, Blocker #5, Blocker #6).
+  // 3. Ref-less settlement (Blocker #1, D12, Blocker #5, Blocker #6, and bounded cross-tick checkpointed reconciliation).
   let snapshot: CouponSnapshot[] = [];
   let receiptRev = receiptSnap?.revision ?? null;
   let alreadyReconciled = false;
+  let reconcileState: ReceiptReconcileState | undefined = undefined;
   if (receiptSnap && isReceiptRecord(receiptSnap.value) && !receiptSnap.value.completed && receiptSnap.value.couponSnapshot) {
     if (!receiptMatchesPayload(receiptSnap.value, use.order, null, emailHash, use.test)) {
       throw new DeterministicMismatchError("receipt_conflict", "In-flight ref-less receipt payload mismatch.");
     }
     snapshot = receiptSnap.value.couponSnapshot;
     alreadyReconciled = receiptSnap.value.reconciled === true;
+    reconcileState = receiptSnap.value.reconcile;
   } else {
     const unseenKeys = [...new Set(use.codes.map(keyOf))].filter(k => !seen.code.has(k));
     if (unseenKeys.length === 1) {
@@ -362,79 +505,174 @@ async function settleOrder(
     alreadyReconciled = pendingReceipt.reconciled === true;
   }
 
-  // Blocker #1: Batched externally-committed over-limit reconciliation check (holds strictly before uses).
+  // Blocker #1 + P1 #3: Batched + checkpointed over-limit reconciliation check (holds strictly before uses).
   if (!alreadyReconciled && !use.test) {
-    const limitItems = snapshot.filter(s => s.limit !== undefined);
-    const shopperItems = emailHash ? snapshot.filter(s => s.oncePerShopper) : [];
-    const limitIds = limitItems.map(s => s.id);
-    const shopperIds = shopperItems.map(s => s.id);
+    const checkpointPending = async (nextState: { reconciled: boolean; reconcile?: ReceiptReconcileState }) => {
+      const nextDoc: ReceiptRecord = {
+        kind: "receipt",
+        completed: false,
+        reconciled: nextState.reconciled,
+        ...(nextState.reconcile ? { reconcile: nextState.reconcile } : {}),
+        orderId: use.order,
+        ref: null,
+        ...(emailHash ? { emailHash } : {}),
+        test: use.test,
+        couponIds: snapshot.map(s => s.id),
+        couponSnapshot: snapshot,
+        at,
+        until: PINNED_UNTIL,
+      };
+      const recCas = await guesses.compareAndSet(rKey, receiptRev, nextDoc);
+      if (!recCas.applied) throw new TransientSettlementError("CAS contention persisting reconciled receipt state.");
+      receiptRev = recCas.revision;
+    };
 
-    const [holdsPage, shopperHoldsPage] = await Promise.all([
-      limitIds.length ? holds.query({ where: { coupon: { in: limitIds }, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-      shopperIds.length ? holds.query({ where: { coupon: { in: shopperIds }, email: emailHash!, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
-    ]);
     const heldById = new Map<string, number>();
     const shopperHeldById = new Map<string, number>();
-    let anyHasMore = Boolean(holdsPage?.hasMore || shopperHoldsPage?.hasMore);
-
-    if (holdsPage && !holdsPage.hasMore) {
-      const seenCarts = new Set<string>();
-      for (const { data } of holdsPage.items) {
-        const pair = `${data.coupon}:${data.cart}`;
-        if (!seenCarts.has(pair)) {
-          seenCarts.add(pair);
-          heldById.set(data.coupon, (heldById.get(data.coupon) ?? 0) + 1);
-        }
-      }
-    } else if (limitIds.length) {
-      for (const id of limitIds) heldById.set(id, await holds.count({ coupon: id, until: { gt: at } }));
-    }
-
-    if (shopperHoldsPage && !shopperHoldsPage.hasMore) {
-      const seenCarts = new Set<string>();
-      for (const { data } of shopperHoldsPage.items) {
-        const pair = `${data.coupon}:${data.cart}`;
-        if (!seenCarts.has(pair)) {
-          seenCarts.add(pair);
-          shopperHeldById.set(data.coupon, (shopperHeldById.get(data.coupon) ?? 0) + 1);
-        }
-      }
-    } else if (shopperIds.length && emailHash) {
-      for (const id of shopperIds) shopperHeldById.set(id, await holds.count({ coupon: id, email: emailHash, until: { gt: at } }));
-    }
-
-    const [usesPage, shopperUsesPage] = await Promise.all([
-      limitIds.length ? uses.query({ where: { coupon: { in: limitIds }, test: false }, limit: 100 }) : Promise.resolve(null),
-      shopperIds.length ? uses.query({ where: { coupon: { in: shopperIds }, email: emailHash!, test: false }, limit: 100 }) : Promise.resolve(null),
-    ]);
-    if (usesPage?.hasMore || shopperUsesPage?.hasMore) anyHasMore = true;
-
     const usedById = new Map<string, number>();
     const shopperUsedById = new Map<string, number>();
-    if (usesPage && !usesPage.hasMore) {
-      for (const { data } of usesPage.items) usedById.set(data.coupon, (usedById.get(data.coupon) ?? 0) + 1);
-    } else if (limitIds.length) {
-      for (const id of limitIds) usedById.set(id, await uses.count({ coupon: id, test: false }));
+    let globalHoldsExact = false;
+    let shopperHoldsExact = false;
+    let globalUsesExact = false;
+    let shopperUsesExact = false;
+    let anyOverflow = Boolean(reconcileState);
+
+    let idx = reconcileState ? Math.max(0, Math.min(reconcileState.idx, snapshot.length)) : 0;
+    const overLimitSet = new Set<string>(reconcileState?.overLimit ?? []);
+
+    if (!reconcileState) {
+      const limitIds = snapshot.filter(s => s.limit !== undefined).map(s => s.id);
+      const shopperIds = emailHash ? snapshot.filter(s => s.oncePerShopper).map(s => s.id) : [];
+
+      // Phase 1 (Holds ONLY): finish batched active-hold queries before any uses query starts.
+      const [holdsPage, shopperHoldsPage] = await Promise.all([
+        limitIds.length ? holds.query({ where: { coupon: { in: limitIds }, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
+        shopperIds.length ? holds.query({ where: { coupon: { in: shopperIds }, email: emailHash!, until: { gt: at } }, limit: 100 }) : Promise.resolve(null),
+      ]);
+
+      if (!limitIds.length || (holdsPage && !holdsPage.hasMore)) {
+        globalHoldsExact = true;
+        if (holdsPage) {
+          const seenCarts = new Set<string>();
+          for (const { data } of holdsPage.items) {
+            const pair = `${data.coupon}:${data.cart}`;
+            if (!seenCarts.has(pair)) {
+              seenCarts.add(pair);
+              heldById.set(data.coupon, (heldById.get(data.coupon) ?? 0) + 1);
+            }
+          }
+        }
+      } else {
+        anyOverflow = true;
+      }
+
+      if (!shopperIds.length || (shopperHoldsPage && !shopperHoldsPage.hasMore)) {
+        shopperHoldsExact = true;
+        if (shopperHoldsPage) {
+          const seenCarts = new Set<string>();
+          for (const { data } of shopperHoldsPage.items) {
+            const pair = `${data.coupon}:${data.cart}`;
+            if (!seenCarts.has(pair)) {
+              seenCarts.add(pair);
+              shopperHeldById.set(data.coupon, (shopperHeldById.get(data.coupon) ?? 0) + 1);
+            }
+          }
+        }
+      } else {
+        anyOverflow = true;
+      }
+
+      // Phase 2 (Uses ONLY): only run batched uses queries when ALL holds queries completed without overflow
+      // so holds are strictly read before uses for every coupon.
+      if (globalHoldsExact && shopperHoldsExact) {
+        const [usesPage, shopperUsesPage] = await Promise.all([
+          limitIds.length ? uses.query({ where: { coupon: { in: limitIds }, test: false }, limit: 100 }) : Promise.resolve(null),
+          shopperIds.length ? uses.query({ where: { coupon: { in: shopperIds }, email: emailHash!, test: false }, limit: 100 }) : Promise.resolve(null),
+        ]);
+        if (!limitIds.length || (usesPage && !usesPage.hasMore)) {
+          globalUsesExact = true;
+          if (usesPage) {
+            for (const { data } of usesPage.items) usedById.set(data.coupon, (usedById.get(data.coupon) ?? 0) + 1);
+          }
+        } else {
+          anyOverflow = true;
+        }
+        if (!shopperIds.length || (shopperUsesPage && !shopperUsesPage.hasMore)) {
+          shopperUsesExact = true;
+          if (shopperUsesPage) {
+            for (const { data } of shopperUsesPage.items) shopperUsedById.set(data.coupon, (shopperUsedById.get(data.coupon) ?? 0) + 1);
+          }
+        } else {
+          anyOverflow = true;
+        }
+      }
     }
 
-    if (shopperUsesPage && !shopperUsesPage.hasMore) {
-      for (const { data } of shopperUsesPage.items) shopperUsedById.set(data.coupon, (shopperUsedById.get(data.coupon) ?? 0) + 1);
-    } else if (shopperIds.length && emailHash) {
-      for (const id of shopperIds) shopperUsedById.set(id, await uses.count({ coupon: id, email: emailHash, test: false }));
-    }
+    const startIdx = idx;
+    while (idx < snapshot.length) {
+      const item = snapshot[idx]!;
+      const needGlobalHold = item.limit !== undefined && !globalHoldsExact;
+      const needShopperHold = Boolean(item.oncePerShopper && emailHash && !shopperHoldsExact);
+      const needGlobalUse = item.limit !== undefined && !globalUsesExact;
+      const needShopperUse = Boolean(item.oncePerShopper && emailHash && !shopperUsesExact);
+      const maxCalls = (needGlobalHold ? 1 : 0) + (needShopperHold ? 1 : 0) + (needGlobalUse ? 1 : 0) + (needShopperUse ? 1 : 0);
 
-    const overLimitIds: string[] = [];
-    for (const item of snapshot) {
+      // Reserve 1 call to checkpoint progress before hitting gate.limit so saturated orders always advance forward.
+      if (maxCalls > 0 && gate.used + maxCalls + 1 > gate.limit) {
+        if (idx > startIdx || (!reconcileState && anyOverflow && gate.used + 1 <= gate.limit)) {
+          await checkpointPending({ reconciled: false, reconcile: { idx, overLimit: [...overLimitSet] } });
+        }
+        throw new OverBudget();
+      }
+
+      // Per-coupon holds strictly before uses.
+      let held = 0;
+      let shopperHeld = 0;
+      if (item.limit !== undefined) {
+        held = globalHoldsExact
+          ? (heldById.get(item.id) ?? 0)
+          : await holds.count({ coupon: item.id, until: { gt: at } });
+      }
+      if (item.oncePerShopper && emailHash) {
+        shopperHeld = shopperHoldsExact
+          ? (shopperHeldById.get(item.id) ?? 0)
+          : await holds.count({ coupon: item.id, email: emailHash, until: { gt: at } });
+      }
+
       let exceeded = false;
-      if (item.limit !== undefined && (heldById.get(item.id) ?? 0) + (usedById.get(item.id) ?? 0) >= item.limit) {
-        exceeded = true;
+      if (item.limit !== undefined) {
+        if (held >= item.limit) {
+          exceeded = true;
+        } else {
+          const used = globalUsesExact
+            ? (usedById.get(item.id) ?? 0)
+            : await uses.count({ coupon: item.id, test: false });
+          if (held + used >= item.limit) exceeded = true;
+        }
       }
-      if (!exceeded && item.oncePerShopper && emailHash && (shopperHeldById.get(item.id) ?? 0) + (shopperUsedById.get(item.id) ?? 0) > 0) {
-        exceeded = true;
+      if (!exceeded && item.oncePerShopper && emailHash) {
+        if (shopperHeld > 0) {
+          exceeded = true;
+        } else {
+          const shopperUsed = shopperUsesExact
+            ? (shopperUsedById.get(item.id) ?? 0)
+            : await uses.count({ coupon: item.id, email: emailHash, test: false });
+          if (shopperUsed > 0) exceeded = true;
+        }
       }
-      if (exceeded) overLimitIds.push(item.id);
+      if (exceeded) overLimitSet.add(item.id);
+      idx++;
     }
+
+    const overLimitIds = [...overLimitSet];
     if (overLimitIds.length) {
+      const neededForFinish = anyOverflow ? 3 : 2;
+      if (gate.used + neededForFinish > gate.limit) {
+        if (anyOverflow && gate.used + 1 <= gate.limit) {
+          await checkpointPending({ reconciled: false, reconcile: { idx: snapshot.length, overLimit: overLimitIds } });
+        }
+        throw new OverBudget();
+      }
       await writeQuarantine(
         ctx,
         use.order,
@@ -447,22 +685,8 @@ async function settleOrder(
         overLimitIds,
       );
     }
-    if (anyHasMore) {
-      const recCas = await guesses.compareAndSet(rKey, receiptRev, {
-        kind: "receipt",
-        completed: false,
-        reconciled: true,
-        orderId: use.order,
-        ref: null,
-        ...(emailHash ? { emailHash } : {}),
-        test: use.test,
-        couponIds: snapshot.map(s => s.id),
-        couponSnapshot: snapshot,
-        at,
-        until: PINNED_UNTIL,
-      });
-      if (!recCas.applied) throw new TransientSettlementError("CAS contention persisting reconciled receipt state.");
-      receiptRev = recCas.revision;
+    if (anyOverflow) {
+      await checkpointPending({ reconciled: true });
     }
   }
 
@@ -526,14 +750,14 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   const partial = await partialOf(inner, after, items);
   let done = partial.done;
   const partialRev = partial.revision;
-  const seen: Seen = { code: new Map() };
+  const seen: Seen = { code: new Map(), coupon: new Map() };
   let paused = false;
 
   for (let index = done; index < items.length; index++) {
     const use = paidUse(items[index]);
     if (use) {
       try {
-        await settleOrder(inner, use, now, seen, progress);
+        await settleOrder(inner, gate, use, now, seen, progress);
       } catch (error) {
         if (error instanceof OverBudget || error instanceof TransientSettlementError) {
           paused = true;

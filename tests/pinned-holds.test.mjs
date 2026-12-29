@@ -397,10 +397,14 @@ test("sweep deletes expired idle CartEnvelope and connection rows while preservi
       row.data.until = "2020-01-01T00:00:00.000Z";
     }
   }
-  assert.equal(ctx.storage.guesses.rows.size, 2);
+  const cartRows = () => [...ctx.storage.guesses.rows.entries()].filter(([k]) => k.startsWith("cart:"));
+  const snapRows = () => [...ctx.storage.guesses.rows.entries()].filter(([k]) => k.startsWith("snap:"));
+  assert.equal(cartRows().length, 2);
+  assert.equal(snapRows().length, 2);
   await plugin.hooks.cron({ name: "sweep" }, ctx);
-  assert.equal(ctx.storage.guesses.rows.size, 1);
-  const [remaining] = ctx.storage.guesses.rows.values();
+  assert.equal(cartRows().length, 1);
+  assert.equal(snapRows().length, 2, "immutable per-ref snapshots survive sweep");
+  const [, remaining] = cartRows()[0];
   assert.equal(remaining.data.phase, "pinned");
   assert.equal(await ctx.kv.get(`lineage:${first.answer.ref}`), null);
 });

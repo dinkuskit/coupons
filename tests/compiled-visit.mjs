@@ -147,6 +147,14 @@ try {
     result = await route("tools/get")(owner({ id: request.id }), ctx);
   } else if (request.op === "checkout") {
     result = await route("checkout/answer")(storeCode(request.input), ctx);
+  } else if (request.op === "pin") {
+    result = await route("holds/pin")(storeCode(request.input), ctx);
+  } else if (request.op === "releaseHold") {
+    result = await route("holds/release")(storeCode(request.input), ctx);
+  } else if (request.op === "releaseCheckout") {
+    result = await route("checkout/release")(storeCode(request.input), ctx);
+  } else if (request.op === "sweep") {
+    result = await plugin.hooks.cron({ name: "sweep" }, ctx);
   } else {
     throw new Error(`unknown visit op ${request.op}`);
   }

@@ -13,14 +13,19 @@ import {
   emptyCartEnvelope,
   envelopeRowIds,
   holdRowId,
+  holdSnapshotKey,
   isCartEnvelope,
   isReceiptRecord,
+  legacyLineageKey,
+  legacyMarkerKey,
+  legacyMarkerOf,
   makeHoldRef,
   maxLineageUntilIso,
   metered,
   newNonce,
   OverBudget,
   parseHoldRef,
+  parseLegacyHoldRef,
   PINNED_UNTIL,
   pruneLineage,
   requireBudget,
@@ -32,6 +37,10 @@ import {
   type CouponSnapshot,
   type Gate,
   type GuessDoc,
+  type Hold,
+  type HoldSnapshotRecord,
+  type LegacyHoldMarker,
+  type LegacyHoldPin,
 } from "./store.js";
 import { CODE_MAX, isCheckoutCode, isCoupon, keyOf, kindOf, type Coupon } from "./terms.js";
 
@@ -650,10 +659,20 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   let cartInitial: { value: GuessDoc; revision: string } | null | undefined = undefined;
   let cartDoc: GuessDoc | null = null;
   let connDoc: GuessDoc | null = null;
+  let legacyLineageDoc: GuessDoc | null = null;
   if (input.hold || !connKey) {
     cartInitial = await db(ctx).guesses.getVersioned(cartKey);
     cartDoc = cartInitial?.value ?? null;
-    if (connKey) connDoc = await db(ctx).guesses.get(connKey);
+    const needsLegacyLineage = input.hold && !isCartEnvelope(cartDoc);
+    if (connKey && needsLegacyLineage) {
+      const extra = await db(ctx).guesses.getMany([connKey, legacyLineageKey(cartHash)]);
+      connDoc = extra.get(connKey) ?? null;
+      legacyLineageDoc = extra.get(legacyLineageKey(cartHash)) ?? null;
+    } else if (connKey) {
+      connDoc = await db(ctx).guesses.get(connKey);
+    } else if (needsLegacyLineage) {
+      legacyLineageDoc = await db(ctx).guesses.get(legacyLineageKey(cartHash));
+    }
   } else {
     const guessRows = await db(ctx).guesses.getMany([cartKey, connKey]);
     cartDoc = guessRows.get(cartKey) ?? null;
@@ -662,6 +681,7 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
 
   let env = normalizeCartEnvelope(cartDoc, cartHash, now);
   let envRev = cartInitial?.revision ?? null;
+  const isNewEnvelope = !isCartEnvelope(cartDoc);
 
   let waiting = isGuessBlocked(cartDoc, now) || isGuessBlocked(connDoc, now);
   const cartWrong = guessWrongCount(cartDoc, now);
@@ -736,6 +756,9 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   // Check CartEnvelope phase before mutating anything on hold:true.
   let reuseExistingHold = false;
   let staleCleanupRowIds: string[] = [];
+  let legacyOldRefs: string[] = [];
+  let legacyRowIds: string[] = [];
+  const legacySeedDeadlines = new Map<string, number>();
   let pendingRef = "";
   let newGen = env.generation;
   const stagedIds = new Set<string>();
@@ -743,6 +766,53 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   let restoreOpenEnv: CartEnvelope | null = null;
 
   if (willHold && pool.length > 0) {
+    // One-time upgrade transition: check pre-upgrade legacy `h_` holds on carts without a CartEnvelope yet.
+    if (isNewEnvelope) {
+      const legacyPage = await db(ctx).holds.query({ where: { cart: cartHash }, limit: 20 });
+      const legacyRows = legacyPage.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
+      if (legacyRows.length) {
+        const pinnedLegacy = legacyRows.filter(item => item.data.pinned !== undefined);
+        if (pinnedLegacy.length) {
+          const initialEffective = pool.filter((_e, i) => !priced.displaced[i] && !priced.empty[i]);
+          const refs = new Set(pinnedLegacy.map(item => item.data.ref));
+          const sameIds =
+            refs.size === 1 &&
+            pinnedLegacy.length === legacyRows.length &&
+            pinnedLegacy.length === initialEffective.length &&
+            initialEffective.every(e => pinnedLegacy.some(r => r.data.coupon === e.id && (r.data.email ?? null) === (email ?? null)));
+          if (allFit(initialEffective) && sameIds) {
+            const legacyRef = pinnedLegacy[0]!.data.ref;
+            const pinnedDeadline = earliestDeadline(pinnedLegacy.flatMap(r => r.data.pinned?.deadlineAt !== undefined ? [r.data.pinned.deadlineAt] : []));
+            const answer: AddonAnswer = {
+              from: ADDON,
+              ref: legacyRef,
+              codes: initialEffective.map(e => e.coupon.code),
+              ...(initialEffective.some(e => e.coupon.freeShipping) ? { ship: "free" as const } : {}),
+              lines: input.lines.map((line, index) => ({ item: line.item, price: line.price, qty: line.quantity, off: String(priced.lines[index]) })),
+            };
+            initialEffective.forEach(entry => {
+              const idx = pool.findIndex(p => p.at === entry.at);
+              results[entry.at] = { code: entry.coupon.code, ok: true, off: String(priced.byCoupon[idx]), freeShipping: entry.coupon.freeShipping };
+            });
+            pool.forEach((entry, idx) => {
+              if (priced.displaced[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false, reason: "displaced", message: DISPLACED_MESSAGE };
+              else if (priced.empty[idx]) results[entry.at] = { code: entry.coupon.code, ok: true, off: "0", freeShipping: false };
+            });
+            return { codes: results as CodeResult[], answer, ...(pinnedDeadline !== undefined ? { couponDeadlineAt: pinnedDeadline } : {}) };
+          }
+          holdPinnedError();
+        }
+        legacyOldRefs = [...new Set(legacyRows.map(item => item.data.ref))];
+        legacyRowIds = legacyRows.map(item => item.id);
+        for (const { data } of legacyRows) {
+          const untilMs = Date.parse(data.until);
+          if (!Number.isNaN(untilMs) && untilMs > now) {
+            legacySeedDeadlines.set(data.coupon, Math.floor(untilMs / 1000));
+          }
+        }
+      }
+    }
+
     // Handle inline recovery of expired transitional phases if needed (D4).
     if (env.phase === "pinned") {
       const initialEffective = pool.filter((_e, i) => !priced.displaced[i] && !priced.empty[i]);
@@ -838,7 +908,16 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   }
 
   const nowSec = Math.floor(now / 1000);
-  const existingLineage = pruneLineage(env.lineage, nowSec);
+  const inheritedLegacyLineage = pruneLineage(
+    legacyLineageDoc && "lineage" in legacyLineageDoc ? legacyLineageDoc.lineage : undefined,
+    nowSec,
+  );
+  const existingLineage = { ...inheritedLegacyLineage, ...pruneLineage(env.lineage, nowSec) };
+  for (const [id, deadline] of legacySeedDeadlines) {
+    if (deadline > nowSec && (existingLineage[id] === undefined || deadline < existingLineage[id]!)) {
+      existingLineage[id] = deadline;
+    }
+  }
   const freshEpochSec = Math.floor((now + HOLD_MS) / 1000);
   const rowUntilFor = (couponId: string): string => {
     const deadlineSec = existingLineage[couponId] ?? freshEpochSec;
@@ -1038,7 +1117,26 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
     until: holdDeadline,
   };
 
-  // Switch gate to finalization mode (limit = 30) for the reserved finalization calls.
+  // Fence any outgoing pre-upgrade legacy `h_` refs before committing so a concurrent holds/pin cannot pin rows we delete.
+  if (legacyOldRefs.length) {
+    const guesses = db(ctx).guesses;
+    const nowIso = new Date(now).toISOString();
+    const markerUntil = new Date(now + LEGACY_MARKER_TTL_MS).toISOString();
+    const unapplied: string[] = [];
+    for (const oldRef of legacyOldRefs) {
+      const mKey = await legacyMarkerKey(oldRef);
+      const fenced = await guesses.compareAndSet(mKey, null, legacyMarkerRow({ state: "replaced", orderId: cartHash, at: nowIso }, markerUntil));
+      if (!fenced.applied) unapplied.push(mKey);
+    }
+    if (unapplied.length) {
+      const existing = await guesses.getMany(unapplied);
+      for (const row of existing.values()) {
+        if (legacyMarkerOf(row)?.state === "pinned") holdPinnedError();
+      }
+    }
+  }
+
+  // Switch gate to finalization mode (limit = 30) for the reserved finalization calls (commit CAS + snap CAS + deleteMany).
   activeState.finalizing = true;
   gate.limit = BRIDGE_CAP;
   const cas = await db(ctx).guesses.compareAndSet(cartKey, envRev, committedEnv);
@@ -1048,15 +1146,322 @@ async function check(ctx: PluginContext, input: Ask, gate: Gate, activeState: Ac
   }
   activeState.claimedReplacing = false;
 
-  // Delete prior generation rows + any stale expired-lease rows + staged-then-refused rows in one deleteMany call.
+  // Persist immutable per-ref coupon snapshot so legitimate late payments survive expiry, sweep, replacement, or release.
+  const snapDoc: HoldSnapshotRecord = {
+    kind: "snap",
+    ref: pendingRef,
+    cartHash,
+    generation: newGen,
+    emailHash: email ?? null,
+    couponSnapshot: committedEnv.couponSnapshot,
+    until: PINNED_UNTIL,
+  };
+  await db(ctx).guesses.compareAndSet(holdSnapshotKey(pendingRef), null, snapDoc);
+
+  // Delete prior generation rows + any stale expired-lease rows + staged-then-refused rows + replaced legacy rows in one deleteMany call.
   const keptRowSet = new Set(kept.map(e => holdRowId(pendingRef, e.id)));
   const refusedStagedIds = [...activeState.stagedRowIds].filter(id => !keptRowSet.has(id));
   const priorRowIds = restoreOpenEnv ? envelopeRowIds(restoreOpenEnv.currentRef, restoreOpenEnv.couponSnapshot) : [];
-  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds])];
+  const toDelete = [...new Set([...priorRowIds, ...staleCleanupRowIds, ...refusedStagedIds, ...legacyRowIds])];
   if (toDelete.length) await db(ctx).holds.deleteMany(toDelete);
 
   answer.ref = pendingRef;
   return { codes, answer, ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}) };
+}
+
+const LEGACY_MARKER_TTL_MS = 2 * HOLD_MS;
+const legacyMarkerRow = (marker: LegacyHoldMarker, until: string): ConnectionGuess => ({ wrong: 0, blocked: false, until, marker });
+
+async function ensureLegacyLineage(
+  ctx: PluginContext,
+  cartHash: string,
+  coupons: string[],
+  nowMs: number,
+  seedDeadlines: ReadonlyMap<string, number> = new Map(),
+): Promise<Map<string, number>> {
+  const key = legacyLineageKey(cartHash);
+  const guesses = db(ctx).guesses;
+  const nowSec = Math.floor(nowMs / 1000);
+  const fresh = Math.floor((nowMs + HOLD_MS) / 1000);
+  for (let tries = 0; tries < 4; tries++) {
+    const current = await guesses.getVersioned(key);
+    const rawLineage = current?.value && "lineage" in current.value ? current.value.lineage : undefined;
+    const map = pruneLineage(rawLineage, nowSec);
+    let dirty = rawLineage ? Object.keys(rawLineage).length !== Object.keys(map).length : false;
+    for (const id of coupons) {
+      if (map[id] === undefined) {
+        const seeded = seedDeadlines.get(id);
+        map[id] = seeded !== undefined && seeded > nowSec ? Math.min(fresh, seeded) : fresh;
+        dirty = true;
+      }
+    }
+    if (!dirty) return new Map(coupons.map(id => [id, map[id]!]));
+    const values = Object.values(map);
+    const maxDeadline = values.length ? Math.max(...values) : fresh;
+    const next: ConnectionGuess = { wrong: 0, blocked: false, until: new Date(maxDeadline * 1000).toISOString(), lineage: { ...map } };
+    if ((await guesses.compareAndSet(key, current?.revision ?? null, next)).applied) {
+      return new Map(coupons.map(id => [id, map[id]!]));
+    }
+  }
+  contention();
+}
+
+async function seedLegacyHoldLineage(ctx: PluginContext, items: { id: string; data: Hold }[], nowMs: number): Promise<void> {
+  const live = items.filter(item => !item.data.pinned && Date.parse(item.data.until) > nowMs);
+  if (!live.length) return;
+  const byCart = new Map<string, { ids: Set<string>; seeds: Map<string, number> }>();
+  for (const item of live) {
+    let bucket = byCart.get(item.data.cart);
+    if (!bucket) { bucket = { ids: new Set(), seeds: new Map() }; byCart.set(item.data.cart, bucket); }
+    bucket.ids.add(item.data.coupon);
+    bucket.seeds.set(item.data.coupon, Math.floor(Date.parse(item.data.until) / 1000));
+  }
+  for (const [cartHash, { ids, seeds }] of byCart) {
+    await ensureLegacyLineage(ctx, cartHash, [...ids], nowMs, seeds);
+  }
+}
+
+async function deleteLegacyHoldRows(
+  ctx: PluginContext,
+  holdRef: string,
+  items: { id: string; data: Hold }[],
+  orderId: string,
+  attemptId: string,
+  nowMs: number,
+): Promise<number> {
+  const holds = db(ctx).holds;
+  await seedLegacyHoldLineage(ctx, items, nowMs);
+  let released = 0;
+  for (const { id } of items) {
+    let settled = false;
+    for (let tries = 0; tries < 3; tries++) {
+      const current = await holds.getVersioned(id);
+      if (current?.value.ref !== holdRef) { settled = true; break; }
+      if (current.value.pinned && (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId)) {
+        settled = true;
+        break;
+      }
+      if ((await holds.compareAndDelete(id, current.revision)).applied) {
+        released++;
+        settled = true;
+        break;
+      }
+    }
+    if (!settled) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold changed while releasing; retry cleanup.", 409, { retryable: true });
+    }
+  }
+  return released;
+}
+
+async function pinLegacyHold(
+  ctx: PluginContext,
+  input: HoldControlInput,
+  legacyCoupons: string[],
+): Promise<{ ok: true; holdRef: string; pinned: true; couponDeadlineAt: number | null; alreadyPinned: boolean }> {
+  const { orderId, attemptId, operationKey, holdRef } = input;
+  const gate: Gate = { used: 0, limit: BRIDGE_CAP };
+  const inner = metered(ctx, gate);
+  const { guesses, holds } = db(inner);
+  const expectedSet = new Set(legacyCoupons);
+  const now = Date.now(), nowIso = new Date(now).toISOString();
+
+  try {
+    const refKey = await legacyMarkerKey(holdRef);
+    const markerRecord = await guesses.getVersioned(refKey);
+    const marker = legacyMarkerOf(markerRecord?.value);
+    if (marker?.state === "released" || marker?.state === "settled" || marker?.state === "replaced") {
+      pinFailed("This hold has already ended.");
+    }
+    if (marker?.state === "pinned" && (marker.orderId !== orderId || marker.attemptId !== attemptId || marker.operationKey !== operationKey)) {
+      pinFailed("This hold is already pinned to another checkout operation.");
+    }
+
+    const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+    if (!page.items.length || page.hasMore) pinFailed();
+    const presentCoupons = new Set(page.items.map(({ data }) => data.coupon));
+    if (legacyCoupons.some(id => !presentCoupons.has(id)) || page.items.some(({ data }) => !expectedSet.has(data.coupon))) {
+      pinFailed("One or more coupons in this hold reference are no longer held.");
+    }
+    for (const { data } of page.items) {
+      if (data.pinned) {
+        if (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId || data.pinned.operationKey !== operationKey) {
+          pinFailed("This hold is already pinned to another checkout operation.");
+        }
+      } else if (Date.parse(data.until) <= now) {
+        pinFailed("This hold expired before it could be pinned.");
+      }
+    }
+
+    const cartHash = page.items[0]!.data.cart;
+    const seedDeadlines = new Map<string, number>();
+    for (const { data } of page.items) {
+      if (data.pinned?.deadlineAt !== undefined) {
+        seedDeadlines.set(data.coupon, data.pinned.deadlineAt);
+      } else {
+        const untilMs = Date.parse(data.until);
+        if (!Number.isNaN(untilMs) && untilMs > now) seedDeadlines.set(data.coupon, Math.floor(untilMs / 1000));
+      }
+    }
+    const allAlreadyPinned = marker?.state === "pinned" && page.items.every(({ data }) => data.pinned !== undefined);
+    const lineage = allAlreadyPinned
+      ? new Map(page.items.map(({ data }) => [data.coupon, seedDeadlines.get(data.coupon)]).filter((entry): entry is [string, number] => entry[1] !== undefined))
+      : await ensureLegacyLineage(inner, cartHash, page.items.map(({ data }) => data.coupon), now, seedDeadlines);
+    const deadlineFor = (couponId: string, existing?: LegacyHoldPin, fallbackUntil?: string): number | undefined => {
+      if (existing?.deadlineAt !== undefined) return existing.deadlineAt;
+      const fromLineage = lineage.get(couponId);
+      if (fromLineage !== undefined) return fromLineage;
+      if (fallbackUntil && !Number.isNaN(Date.parse(fallbackUntil))) return Math.floor(Date.parse(fallbackUntil) / 1000);
+      return undefined;
+    };
+    const couponDeadlineAt = earliestDeadline(
+      page.items.map(({ data }) => deadlineFor(data.coupon, data.pinned, data.until)).filter((v): v is number => v !== undefined),
+    ) ?? null;
+
+    if (allAlreadyPinned) {
+      return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned: true };
+    }
+
+    const markerRev = markerRecord?.revision ?? null;
+    if (marker?.state !== "pinned") {
+      const claimed = await guesses.compareAndSet(refKey, markerRev, legacyMarkerRow({
+        state: "pinned", orderId, attemptId, operationKey, at: nowIso,
+      }, PINNED_UNTIL));
+      if (!claimed.applied) {
+        const latest = await guesses.getVersioned(refKey);
+        const latestMarker = legacyMarkerOf(latest?.value);
+        if (!(latestMarker?.state === "pinned" && latestMarker.orderId === orderId && latestMarker.attemptId === attemptId && latestMarker.operationKey === operationKey)) {
+          pinFailed("This hold changed while pinning.");
+        }
+      }
+    }
+
+    const pinnedRows: { id: string; priorUntil: string }[] = [];
+    let alreadyPinned = marker?.state === "pinned";
+    try {
+      for (const { id } of page.items) {
+        const current = await holds.getVersioned(id);
+        if (!current || current.value.ref !== holdRef) pinFailed("Hold vanished before pinning completed.");
+        if (current.value.pinned) {
+          if (current.value.pinned.orderId !== orderId || current.value.pinned.attemptId !== attemptId || current.value.pinned.operationKey !== operationKey) {
+            pinFailed("This hold is already pinned to another checkout operation.");
+          }
+          alreadyPinned = true;
+          continue;
+        }
+        if (Date.parse(current.value.until) <= now) pinFailed("This hold expired before it could be pinned.");
+        const deadlineAt = deadlineFor(current.value.coupon, undefined, current.value.until);
+        const pinMeta: LegacyHoldPin = {
+          orderId, attemptId, operationKey, pinnedAt: nowIso, holdUntil: current.value.until,
+          ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        };
+        const updated = await holds.compareAndSet(id, current.revision, { ...current.value, until: PINNED_UNTIL, pinned: pinMeta });
+        if (!updated.applied) pinFailed("This hold changed before pinning completed.");
+        pinnedRows.push({ id, priorUntil: pinMeta.holdUntil });
+        alreadyPinned = false;
+      }
+    } catch (error) {
+      for (const { id, priorUntil } of pinnedRows) {
+        const current = await holds.getVersioned(id).catch(() => null);
+        if (current?.value.pinned?.operationKey === operationKey && current.value.ref === holdRef) {
+          const { pinned: _removed, ...rest } = current.value;
+          await holds.compareAndSet(id, current.revision, { ...rest, until: priorUntil }).catch(() => {});
+        }
+      }
+      if (marker?.state !== "pinned") {
+        const currentMarker = await guesses.getVersioned(refKey).catch(() => null);
+        const value = legacyMarkerOf(currentMarker?.value);
+        if (currentMarker && value?.state === "pinned" && value.operationKey === operationKey) {
+          await guesses.compareAndDelete(refKey, currentMarker.revision).catch(() => {});
+        }
+      }
+      throw error;
+    }
+
+    return { ok: true, holdRef, pinned: true, couponDeadlineAt, alreadyPinned };
+  } catch (error) {
+    if (error instanceof OverBudget) pinFailed("Pinning exceeded bridge call budget.");
+    throw error;
+  }
+}
+
+async function releaseLegacyHold(
+  ctx: PluginContext,
+  input: HoldControlInput,
+  checkReceiptSettled: () => Promise<boolean>,
+): Promise<{ ok: true; holdRef: string; released: number; alreadyReleased: boolean; settled?: boolean }> {
+  const { orderId, attemptId, operationKey, holdRef } = input;
+  const now = Date.now(), nowIso = new Date(now).toISOString();
+  const markerUntil = new Date(now + LEGACY_MARKER_TTL_MS).toISOString();
+  const { guesses, holds } = db(ctx);
+  const refKey = await legacyMarkerKey(holdRef);
+
+  const expireMarker = async (expectedRev: string, marker: LegacyHoldMarker) => {
+    if ((await guesses.compareAndSet(refKey, expectedRev, legacyMarkerRow(marker, markerUntil))).applied) return;
+    const latest = await guesses.getVersioned(refKey);
+    const latestMarker = legacyMarkerOf(latest?.value);
+    if (latest && latestMarker?.state === "released" && latest.value.until === PINNED_UNTIL) {
+      await guesses.compareAndSet(refKey, latest.revision, legacyMarkerRow(latestMarker, markerUntil));
+    }
+  };
+
+  try {
+    const refRecord = await guesses.getVersioned(refKey);
+    const refMarker = legacyMarkerOf(refRecord?.value);
+    if (refMarker?.state === "settled") {
+      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    }
+    if (refMarker?.state === "released" || refMarker?.state === "replaced") {
+      if (refMarker.state === "released" && (refMarker.orderId !== orderId || (refMarker.attemptId !== undefined && refMarker.attemptId !== attemptId))) {
+        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+      }
+      const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+      const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+      if (refRecord && refRecord.value.until === PINNED_UNTIL) await expireMarker(refRecord.revision, refMarker);
+      return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+    }
+
+    const page = await holds.query({ where: { ref: holdRef }, limit: 20 });
+    if (!page.items.length && !refMarker && await checkReceiptSettled()) {
+      return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+    }
+    for (const { data } of page.items) {
+      if (data.pinned && (data.pinned.orderId !== orderId || data.pinned.attemptId !== attemptId)) {
+        throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+      }
+    }
+    if (refMarker?.state === "pinned" && (refMarker.orderId !== orderId || refMarker.attemptId !== attemptId)) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+    }
+
+    const marker: LegacyHoldMarker = { state: "released", orderId, attemptId, operationKey, at: nowIso };
+    const marked = await guesses.compareAndSet(refKey, refRecord?.revision ?? null, legacyMarkerRow(marker, PINNED_UNTIL));
+    if (!marked.applied) {
+      const latest = await guesses.getVersioned(refKey);
+      const latestMarker = legacyMarkerOf(latest?.value);
+      if (latestMarker?.state === "settled") {
+        return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
+      }
+      if (latestMarker?.state === "released" || latestMarker?.state === "replaced") {
+        if (latestMarker.state === "released" && (latestMarker.orderId !== orderId || (latestMarker.attemptId !== undefined && latestMarker.attemptId !== attemptId))) {
+          throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold belongs to a different checkout.", 409);
+        }
+        const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+        if (latest && latest.value.until === PINNED_UNTIL) await expireMarker(latest.revision, latestMarker);
+        return { ok: true, holdRef, released, alreadyReleased: released === 0 };
+      }
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "This hold changed while releasing.", 409, { retryable: true });
+    }
+
+    const released = page.items.length ? await deleteLegacyHoldRows(ctx, holdRef, page.items, orderId, attemptId, now) : 0;
+    await expireMarker(marked.revision, marker);
+    return { ok: true, holdRef, released, alreadyReleased: false };
+  } catch (error) {
+    if (error instanceof OverBudget) {
+      throw new PluginRouteError("HOLD_RELEASE_FAILED", "Hold release exceeded bridge call budget.", 409, { retryable: true });
+    }
+    throw error;
+  }
 }
 
 async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number> {
@@ -1064,7 +1469,21 @@ async function releaseCart(ctx: PluginContext, cartHash: string): Promise<number
   const cartKey = cartEnvelopeKey(cartHash);
   const { guesses, holds } = db(ctx);
   const snap = await guesses.getVersioned(cartKey);
-  if (!snap || !isCartEnvelope(snap.value)) return 0;
+  if (!snap || !isCartEnvelope(snap.value)) {
+    const page = await holds.query({ where: { cart: cartHash }, limit: 20 });
+    const legacyRows = page.items.filter(item => parseLegacyHoldRef(item.data.ref) !== null);
+    if (!legacyRows.length) return 0;
+    if (legacyRows.some(item => item.data.pinned)) holdPinnedError();
+    await seedLegacyHoldLineage(ctx, legacyRows, nowMs);
+    let released = 0;
+    for (const { id } of legacyRows) {
+      const current = await holds.getVersioned(id);
+      if (!current) continue;
+      if (current.value.pinned) holdPinnedError();
+      if ((await holds.compareAndDelete(id, current.revision)).applied) released++;
+    }
+    return released;
+  }
   const env = snap.value;
   if (env.phase === "idle") return 0;
   if (env.phase === "pinned" || env.phase === "settling") holdPinnedError();
@@ -1154,7 +1573,11 @@ export async function pinHold(route: SandboxedRouteContext, ctx: PluginContext):
 }> {
   const { orderId, attemptId, operationKey, holdRef } = parseHoldControl(route);
   const parsed = parseHoldRef(holdRef);
-  if (!parsed) pinFailed("Invalid hold reference.");
+  if (!parsed) {
+    const legacyCoupons = parseLegacyHoldRef(holdRef);
+    if (!legacyCoupons) pinFailed("Invalid hold reference.");
+    return pinLegacyHold(ctx, { orderId, attemptId, operationKey, holdRef }, legacyCoupons);
+  }
 
   let aborting = false;
   const pinState = {
@@ -1380,6 +1803,10 @@ export async function releaseHold(route: SandboxedRouteContext, ctx: PluginConte
 
   const parsed = parseHoldRef(holdRef);
   if (!parsed) {
+    const legacyCoupons = parseLegacyHoldRef(holdRef);
+    if (legacyCoupons) {
+      return releaseLegacyHold(inner, { orderId, attemptId, operationKey, holdRef }, checkReceiptSettled);
+    }
     if (await checkReceiptSettled()) return { ok: true, holdRef, released: 0, alreadyReleased: true, settled: true };
     return { ok: true, holdRef, released: 0, alreadyReleased: true };
   }

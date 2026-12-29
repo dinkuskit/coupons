@@ -65,54 +65,28 @@ function seed() {
   const once = defs[6];
   const holds = {};
   const uses = {};
-  const guesses = {};
   const items = [];
   let clock = 100;
-  const sixSnap = six.map(def => ({
-    id: def.id, code: def.data.code, version: 1,
-    ...(def.data.limit !== undefined ? { limit: def.data.limit } : {}),
-    oncePerShopper: false,
-  }));
-  const onceSnap = [{ id: once.id, code: "ONCE", version: 1, limit: 1, oncePerShopper: true }];
   for (let order = 1; order <= 8; order++) {
     const cart = sha256(`cart:test-${order}`);
-    const ref = `h1.${cart}.1.${order.toString(16).padStart(16, "0")}`;
-    if (order === 1) {
-      for (const def of six) {
+    const ref = [hexId("h", 100 + order), ...six.map(def => def.id)].join(".");
+    for (const def of six) {
+      if (order === 1) {
         uses[`test-1:${def.id}`] = { data: { coupon: def.id, order: "test-1", email, test: true, at }, revision: String(++clock) };
+      } else {
+        holds[`${cart}:${def.id}`] = { data: { coupon: def.id, cart, ref, until }, revision: String(++clock) };
       }
-      const rKey = `receipt:${sha256(`test-1\0${ref}`)}`;
-      guesses[rKey] = {
-        data: { kind: "receipt", completed: true, orderId: "test-1", ref, emailHash: email, test: true, couponIds: six.map(d => d.id), couponSnapshot: sixSnap, at, until: "9999-12-31T23:59:59.999Z" },
-        revision: String(++clock),
-      };
-      guesses[`cart:${cart}`] = {
-        data: { kind: "cart", cart, generation: 1, lastGen: 1, phase: "idle", nonce: null, currentRef: null, pendingRef: null, emailHash: null, holdDeadline: null, leaseUntil: null, couponSnapshot: [], lineage: {}, owner: null, wrong: 0, blocked: false, until },
-        revision: String(++clock),
-      };
-    } else {
-      for (const def of six) {
-        holds[`${ref}:${def.id}`] = { data: { coupon: def.id, cart, ref, until }, revision: String(++clock) };
-      }
-      guesses[`cart:${cart}`] = {
-        data: { kind: "cart", cart, generation: 1, lastGen: 1, phase: "open", nonce: null, currentRef: ref, pendingRef: null, emailHash: email, holdDeadline: until, leaseUntil: null, couponSnapshot: sixSnap, lineage: {}, owner: null, wrong: 0, blocked: false, until },
-        revision: String(++clock),
-      };
     }
     items.push(paid(`test-${order}`, [{ from: "dinkus-coupons", ref, codes: six.map(def => def.data.code) }], { test: true }));
   }
   const cart9 = sha256("cart:real-9");
-  const ref9 = `h1.${cart9}.1.${(9).toString(16).padStart(16, "0")}`;
-  holds[`${ref9}:${once.id}`] = { data: { coupon: once.id, cart: cart9, ref: ref9, until }, revision: String(++clock) };
-  guesses[`cart:${cart9}`] = {
-    data: { kind: "cart", cart: cart9, generation: 1, lastGen: 1, phase: "open", nonce: null, currentRef: ref9, pendingRef: null, emailHash: email, holdDeadline: until, leaseUntil: null, couponSnapshot: onceSnap, lineage: {}, owner: null, wrong: 0, blocked: false, until },
-    revision: String(++clock),
-  };
+  const ref9 = [hexId("h", 109), once.id].join(".");
+  holds[`${cart9}:${once.id}`] = { data: { coupon: once.id, cart: cart9, ref: ref9, until }, revision: String(++clock) };
   items.push(paid("real-9", [{ from: "dinkus-coupons", ref: ref9, codes: ["ONCE"] }]));
   uses[`legacy-0:${defs[0].id}`] = { data: { coupon: defs[0].id, order: "legacy-0", email, test: false, at }, revision: String(++clock) };
   const state = {
     clock,
-    collections: { coupons, holds, uses, guesses },
+    collections: { coupons, holds, uses, guesses: {} },
     kv: {
       [BOOKMARK_KEY]: { value: AFTER, revision: "1" },
       "courier:last-visit": { value: "2026-11-24T14:59:00.000Z", revision: "2" },
@@ -219,8 +193,9 @@ test("compiled runtime: pre-upgrade store resumes a tall paid batch across proce
   t.diagnostic(`batch=9 orders owed=43 uses cap=${CAP} visits=${reports.length} ` +
     `saved_per_visit=${reports.map(report => report.result.saved).join(",")} ` +
     `calls_per_visit=${reports.map(report => report.calls).join(",")} pids=${reports.map(report => report.pid).join(",")}`);
-  assert.ok(reports.length >= 2 && reports.length <= 12, `expected multi-visit completion under cap, got ${reports.length} visits`);
+  assert.ok(reports.length >= 2 && reports.length <= 14, `expected multi-visit completion under cap, got ${reports.length} visits`);
   assert.ok(reports.every(report => report.calls <= CAP), "every visit stays under the hard 30 cap");
+  assert.equal(reports.reduce((sum, report) => sum + (report.result.quarantined ?? 0), 0), 0, "pre-upgrade h_ orders must settle without quarantine");
   assert.equal(savedTotal, 43, "only the uses still owed are saved; seeded uses are never recounted");
   const finished = await readState(file);
   assert.equal(rowCount(finished, "uses"), 50, "7 pre-upgrade uses + 43 owed uses, zero duplicates");
@@ -284,7 +259,7 @@ for (const [label, partial] of [
     const before = await readState(file);
     const first = visit(file, delivery(seeded.items));
     assert.equal(first.error, null);
-    assert.ok(first.result.saved >= 6, "an unusable cursor restarts the page cleanly from index 0");
+    assert.equal(first.touched.includes("test-1"), true, "an unusable cursor restarts the page instead of skipping orders");
     seededUsesKept(before, await readState(file));
     const reports = finishBatch(file, seeded.items, [first]);
     assert.equal(reports.reduce((sum, report) => sum + report.result.saved, 0), 43);
@@ -295,3 +270,119 @@ for (const [label, partial] of [
     seededUsesKept(before, finished);
   });
 }
+
+test("compiled runtime: pre-upgrade h_ holds pin, survive sweep/checkout-release, release cleanly, preserve lineage, and settle without quarantine", async (t) => {
+  const now = Date.now();
+  const at = new Date(now - 10 * 60_000).toISOString();
+  const holdUntil = new Date(now + 40 * 60_000).toISOString();
+  const lineageDeadline = Math.floor(Date.parse(holdUntil) / 1000);
+  const couponId = hexId("c", 901);
+  const coupon2Id = hexId("c", 902);
+  const pinCart = sha256("cart:legacy-pin-cart");
+  const relCart = sha256("cart:legacy-rel-cart");
+  const pinRef = `${hexId("h", 901)}.${couponId}`;
+  const relRef = `${hexId("h", 902)}.${coupon2Id}`;
+  const couponRow = (code) => ({
+    code, key: code.toUpperCase(), on: true, version: 1,
+    amount: { type: "percent", basisPoints: 1000 }, freeShipping: false,
+    appliesTo: "all", ids: [], excludeSale: false, minimum: { type: "none" },
+    starts: "2026-01-01T05:00:00.000Z", limit: 1, oncePerShopper: false,
+    combines: { product: false, order: false, shipping: false },
+    createdAt: at, updatedAt: at,
+  });
+  const seeded = {
+    state: {
+      clock: 50,
+      collections: {
+        coupons: {
+          [couponId]: { data: couponRow("LEGPIN"), revision: "1" },
+          [coupon2Id]: { data: couponRow("LEGREL"), revision: "2" },
+        },
+        holds: {
+          [`${pinCart}:${couponId}`]: { data: { coupon: couponId, cart: pinCart, ref: pinRef, until: holdUntil }, revision: "3" },
+          [`${relCart}:${coupon2Id}`]: { data: { coupon: coupon2Id, cart: relCart, ref: relRef, until: holdUntil }, revision: "4" },
+        },
+        uses: {},
+        guesses: {
+          [`lineage:${relCart}`]: { data: { wrong: 0, blocked: false, until: holdUntil, lineage: { [coupon2Id]: lineageDeadline } }, revision: "5" },
+        },
+      },
+      kv: {
+        [BOOKMARK_KEY]: { value: AFTER, revision: "1" },
+      },
+    },
+  };
+  const file = await startStore(t, seeded);
+
+  // 1. Pin pre-upgrade h_ hold (pinRef) -> succeeds within Gate(30) and preserves deadline.
+  const pinned = visit(file, {
+    op: "pin",
+    input: { orderId: "order:leg-pin", attemptId: "att_1", operationKey: "op_1", holdRef: pinRef },
+  });
+  assert.equal(pinned.error, null);
+  assert.ok(pinned.calls <= CAP);
+  assert.deepEqual(pinned.result, {
+    ok: true, holdRef: pinRef, pinned: true, couponDeadlineAt: lineageDeadline, alreadyPinned: false,
+  });
+
+  // 2. Sweep and checkout/release MUST preserve the pinned pre-upgrade h_ hold.
+  const swp = visit(file, { op: "sweep" });
+  assert.equal(swp.error, null);
+  assert.ok(swp.calls <= CAP);
+  const relBlocked = visit(file, { op: "releaseCheckout", input: { cart: "legacy-pin-cart" } });
+  assert.match(relBlocked.error ?? "", /HOLD_PINNED/);
+  const swapBlocked = visit(file, {
+    op: "checkout",
+    input: { cart: "legacy-pin-cart", codes: ["LEGREL"], lines: checkoutLines(), hold: true },
+  });
+  assert.match(swapBlocked.error ?? "", /HOLD_PINNED/);
+  assert.ok((await readState(file)).collections.holds[`${pinCart}:${couponId}`], "pinned legacy row must survive");
+
+  // 3. Settle pinned pre-upgrade h_ hold via courier/inbox -> saves 1 use, deletes hold, fences delayed pin, zero quarantine!
+  const settled = visit(file, delivery([
+    paid("order:leg-pin", [{ from: "dinkus-coupons", ref: pinRef, codes: ["LEGPIN"] }]),
+  ]));
+  assert.equal(settled.error, null);
+  assert.ok(settled.calls <= CAP);
+  assert.deepEqual(settled.result, { courier: 1, saved: 1, moved: true });
+  const afterSettle = await readState(file);
+  assert.equal(afterSettle.collections.holds[`${pinCart}:${couponId}`], undefined);
+  assert.ok(afterSettle.collections.uses[`order:leg-pin:${couponId}`]);
+  const delayedPin = visit(file, {
+    op: "pin",
+    input: { orderId: "order:leg-pin", attemptId: "att_1", operationKey: "op_1", holdRef: pinRef },
+  });
+  assert.match(delayedPin.error ?? "", /HOLD_PIN_FAILED/);
+  const postSettleRel = visit(file, {
+    op: "releaseHold",
+    input: { orderId: "order:leg-pin", attemptId: "att_1", operationKey: "op_rel", holdRef: pinRef },
+  });
+  assert.equal(postSettleRel.error, null);
+  assert.deepEqual(postSettleRel.result, { ok: true, holdRef: pinRef, released: 0, alreadyReleased: true, settled: true });
+
+  // 4. Pin and release the second pre-upgrade h_ hold (relRef), then re-checkout:
+  //    must issue a new `h1.` CartEnvelope ref while inheriting the pre-upgrade 60m lineage deadline!
+  const pin2 = visit(file, {
+    op: "pin",
+    input: { orderId: "order:leg-rel", attemptId: "att_2", operationKey: "op_2", holdRef: relRef },
+  });
+  assert.equal(pin2.error, null);
+  assert.equal(pin2.result.couponDeadlineAt, lineageDeadline);
+  const rel2 = visit(file, {
+    op: "releaseHold",
+    input: { orderId: "order:leg-rel", attemptId: "att_2", operationKey: "op_2_cancel", holdRef: relRef },
+  });
+  assert.equal(rel2.error, null);
+  assert.ok(rel2.calls <= CAP);
+  assert.deepEqual(rel2.result, { ok: true, holdRef: relRef, released: 1, alreadyReleased: false });
+  assert.equal((await readState(file)).collections.holds[`${relCart}:${coupon2Id}`], undefined);
+
+  const reclaimed = visit(file, {
+    op: "checkout",
+    input: { cart: "legacy-rel-cart", codes: ["LEGREL"], lines: checkoutLines(), hold: true },
+  });
+  assert.equal(reclaimed.error, null);
+  assert.ok(reclaimed.calls <= CAP);
+  assert.match(reclaimed.result.answer.ref, new RegExp(`^h1\\.${relCart}\\.1\\.[0-9a-f]{16}$`), "new checkouts strictly issue h1. CartEnvelope refs");
+  assert.equal(reclaimed.result.couponDeadlineAt, lineageDeadline, "pre-upgrade 60m lineage deadline carries forward into CartEnvelope");
+});

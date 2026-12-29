@@ -66,7 +66,26 @@ export interface CartEnvelope {
   until: string;
 }
 
-/** Per-connection wrong-code and email-probe throttling document stored in `guesses['connection:' + connHash]`. */
+/** Legacy pin metadata attached to pre-upgrade `h_` hold rows. */
+export interface LegacyHoldPin {
+  orderId: string;
+  attemptId: string;
+  operationKey: string;
+  pinnedAt: string;
+  holdUntil: string;
+  deadlineAt?: number;
+}
+
+/** Legacy hold lifecycle marker stored in `guesses['marker:' + sha256(ref)]` for pre-upgrade `h_` holds. */
+export interface LegacyHoldMarker {
+  state: "pinned" | "released" | "settled" | "replaced";
+  orderId: string;
+  attemptId?: string;
+  operationKey?: string;
+  at: string;
+}
+
+/** Per-connection wrong-code and email-probe throttling document (and legacy lineage/marker rows). */
 export interface ConnectionGuess {
   kind?: "connection";
   wrong: number;
@@ -74,6 +93,25 @@ export interface ConnectionGuess {
   until: string;
   emailProbes?: number;
   emails?: string[];
+  lineage?: Record<string, number>;
+  marker?: LegacyHoldMarker;
+}
+
+/** Immutable per-ref coupon snapshot persisted on hold commit so late payments survive expiry, sweep, replacement, or release. */
+export interface HoldSnapshotRecord {
+  kind: "snap";
+  ref: string;
+  cartHash: string;
+  generation: number;
+  emailHash: string | null;
+  couponSnapshot: CouponSnapshot[];
+  until: string;
+}
+
+/** Bounded per-coupon checkpoint persisted inside an in-flight ref-less receipt when reconciliation queries overflow. */
+export interface ReceiptReconcileState {
+  idx: number;
+  overLimit: string[];
 }
 
 /** Durable settlement completion (or in-flight ref-less snapshot) receipt stored in `guesses['receipt:' + hash]`. */
@@ -81,6 +119,7 @@ export interface ReceiptRecord {
   kind: "receipt";
   completed: boolean;
   reconciled?: boolean;
+  reconcile?: ReceiptReconcileState;
   orderId: string;
   ref: string | null;
   emailHash?: string;
@@ -113,15 +152,16 @@ export interface QuarantineRecord {
   until: string;
 }
 
-export type GuessDoc = CartEnvelope | ConnectionGuess | ReceiptRecord | QuarantineRecord;
+export type GuessDoc = CartEnvelope | ConnectionGuess | HoldSnapshotRecord | ReceiptRecord | QuarantineRecord;
 
-/** Generation-scoped capacity projection row in `holds['${ref}:${couponId}']` (D5). */
+/** Generation-scoped capacity projection row in `holds['${ref}:${couponId}']` (D5), or legacy pre-upgrade `holds['${cart}:${couponId}']`. */
 export interface Hold {
   coupon: string;
   cart: string;
   ref: string;
   email?: string;
   until: string;
+  pinned?: LegacyHoldPin;
 }
 
 /** One paid order's use of one coupon. Test orders are kept but never count toward a limit. */
@@ -240,7 +280,20 @@ export function parseHoldRef(ref: string): { cartHash: string; generation: numbe
 }
 
 export const cartEnvelopeKey = (cartHash: string) => `cart:${cartHash}`;
+export const holdSnapshotKey = (ref: string) => `snap:${ref}`;
 export const holdRowId = (ref: string, couponId: string) => `${ref}:${couponId}`;
+export const legacyLineageKey = (cartHash: string) => `lineage:${cartHash}`;
+export const legacyMarkerKey = async (holdRef: string) => `marker:${await sha256(holdRef)}`;
+
+/** Parses pre-upgrade `h_<id>.<couponId>[.<couponId>...]` hold references, returning unique coupon IDs or null. */
+export function parseLegacyHoldRef(ref: string): string[] | null {
+  if (!ref.startsWith("h_")) return null;
+  const parts = ref.split(".");
+  if (parts.length < 2 || !parts[0]) return null;
+  const coupons = parts.slice(1);
+  if (!coupons.every(id => id.length > 0 && id.length <= 64)) return null;
+  return [...new Set(coupons)];
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -253,6 +306,26 @@ export function isCartEnvelope(value: unknown): value is CartEnvelope {
   if (typeof value.phase !== "string" || !VALID_PHASES.has(value.phase as EnvelopePhase)) return false;
   if (!Array.isArray(value.couponSnapshot) || !isRecord(value.lineage)) return false;
   return typeof value.wrong === "number" && typeof value.blocked === "boolean" && typeof value.until === "string";
+}
+
+export function isHoldSnapshotRecord(value: unknown): value is HoldSnapshotRecord {
+  return isRecord(value) && value.kind === "snap" &&
+    typeof value.ref === "string" &&
+    typeof value.cartHash === "string" &&
+    typeof value.generation === "number" &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation >= 1 &&
+    (value.emailHash === null || typeof value.emailHash === "string") &&
+    Array.isArray(value.couponSnapshot);
+}
+
+export function legacyMarkerOf(doc: unknown): LegacyHoldMarker | null {
+  if (!doc || !isRecord(doc) || !isRecord(doc.marker)) return null;
+  const m = doc.marker;
+  if ((m.state === "pinned" || m.state === "released" || m.state === "settled" || m.state === "replaced") && typeof m.orderId === "string") {
+    return m as unknown as LegacyHoldMarker;
+  }
+  return null;
 }
 
 export function isReceiptRecord(value: unknown): value is ReceiptRecord {
@@ -651,12 +724,13 @@ export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
           if (!current) continue;
           if (name === "holds") {
             const hold = current.value as Hold;
-            if (hold.until > now || hold.until === PINNED_UNTIL) continue;
+            if (hold.until > now || hold.until === PINNED_UNTIL || hold.pinned) continue;
             if ((await db(inner).holds.compareAndDelete(id, current.revision)).applied) gone++;
             continue;
           }
-          // Discriminate guesses prefixes (D4, D16).
-          if (id.startsWith("receipt:") || id.startsWith("quarantine:")) continue;
+          // Discriminate guesses prefixes (D4, D16, immutable per-ref snapshots, and legacy pinned markers).
+          if (id.startsWith("receipt:") || id.startsWith("quarantine:") || id.startsWith("snap:")) continue;
+          if (legacyMarkerOf(current.value)?.state === "pinned") continue;
           if (id.startsWith("cart:") && isCartEnvelope(current.value)) {
             if (current.value.until > now) continue;
             gone += await sweepEnvelope(inner, id, current.revision, current.value, nowMs);

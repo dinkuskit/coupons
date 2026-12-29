@@ -689,3 +689,198 @@ test("P0 #3 & P0 #4 & P1 #9 regressions: quarantine CAS loss pauses BOOKMARK; sw
   );
   assert.equal(pinCtx.storage.holds.rows.size, 0);
 });
+
+// ============================================================================
+// P1 #2: Immutable snap:<ref> late settlement after expiry+sweep,
+// replacement, and release (over limit + after rename, zero newer-gen mutation)
+// ============================================================================
+test("P1 #2 regression: late order.paid resolves from snap:<ref> after expiry+sweep, replacement, and release without touching newer generations", async () => {
+  const t0 = Date.parse("2026-12-29T12:00:00.000Z");
+  await withFakeNow(t0, async setNow => {
+    const ctx = store();
+    const c1 = await save(ctx, { code: "SNAP1", limit: "1" });
+    const c2 = await save(ctx, { code: "SNAP2", limit: "2" });
+
+    // Case 1: Expiry + sweep (CartEnvelope deleted, hold swept) + coupon renamed + limit consumed by rival.
+    const heldExp = await ask(ctx, { cart: "exp-cart", email: "sam@example.test", codes: ["SNAP1"], hold: true });
+    const expRef = heldExp.answer.ref;
+    assert.equal(ctx.storage.guesses.rows.has(`snap:${expRef}`), true, "commit persists immutable snap:<ref>");
+
+    setNow(t0 + 2 * 60 * 60_000);
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+    assert.equal(ctx.storage.holds.rows.size, 0, "expired hold swept");
+    assert.equal(ctx.storage.guesses.rows.has(`cart:${sha256("cart:exp-cart")}`), false, "expired idle CartEnvelope deleted");
+    assert.equal(ctx.storage.guesses.rows.has(`snap:${expRef}`), true, "snap:<ref> survives sweep");
+
+    // Rival claims & pays the 1 use and owner renames SNAP1 -> SNAP1NEW before exp-cart's late payment arrives.
+    const rival = await ask(ctx, { cart: "rival-cart", email: "other@example.test", codes: ["SNAP1"], hold: true });
+    await routes["tools/save"].handler(owner({ id: c1.id, version: c1.version, code: "SNAP1NEW", limit: "1" }), ctx);
+    const rivalPaid = await deliver(ctx, [
+      paid("ord-rival", { from: "dinkus-coupons", ref: rival.answer.ref, codes: ["SNAP1"] }, { email: "other@example.test" }),
+    ], { after: null, next: "k-r1" });
+    assert.deepEqual(rivalPaid, { courier: 1, saved: 1, moved: true });
+
+    // Late order.paid for expRef settles cleanly from snap:<ref> even over limit and after rename!
+    const lateExp = await deliver(ctx, [
+      paid("ord-late-exp", { from: "dinkus-coupons", ref: expRef, codes: ["SNAP1"] }, { email: "sam@example.test" }),
+    ], { after: "k-r1", next: "k-r2" });
+    assert.deepEqual(lateExp, { courier: 1, saved: 1, moved: true });
+    assert.equal((await counts(ctx, c1.id)).used, 2, "late payment counted even over limit and after rename");
+    assert.equal(ctx.storage.guesses.rows.get(`receipt:${sha256(`ord-late-exp\0${expRef}`)}`)?.data.completed, true);
+
+    // Case 2: Replacement (cart moved from gen 1 -> gen 2): late payment for gen 1 MUST count and NEVER touch gen 2!
+    const repGen1 = await ask(ctx, { cart: "rep-cart", email: "sam@example.test", codes: ["SNAP2"], hold: true });
+    const repGen2 = await ask(ctx, { cart: "rep-cart", email: "sam@example.test", codes: ["SNAP2"], hold: true });
+    assert.equal(repGen2.answer.ref, repGen1.answer.ref, "same code reuses gen 1");
+    const c3 = await save(ctx, { code: "SNAP3", limit: "2" });
+    const replaced = await ask(ctx, { cart: "rep-cart", email: "sam@example.test", codes: ["SNAP3"], hold: true });
+    assert.notEqual(replaced.answer.ref, repGen1.answer.ref);
+    const repCartKey = `cart:${sha256("cart:rep-cart")}`;
+    const gen2EnvBefore = structuredClone(ctx.storage.guesses.rows.get(repCartKey)?.data);
+
+    const lateRep = await deliver(ctx, [
+      paid("ord-late-rep", { from: "dinkus-coupons", ref: repGen1.answer.ref, codes: ["SNAP2"] }, { email: "sam@example.test" }),
+    ], { after: "k-r2", next: "k-r3" });
+    assert.deepEqual(lateRep, { courier: 1, saved: 1, moved: true });
+    assert.equal((await counts(ctx, c2.id)).used, 1);
+    assert.deepEqual(ctx.storage.guesses.rows.get(repCartKey)?.data, gen2EnvBefore, "gen 2 CartEnvelope untouched");
+    assert.equal(ctx.storage.holds.rows.has(`${replaced.answer.ref}:${c3.id}`), true, "gen 2 capacity row untouched");
+
+    // Case 3: Release (checkout/release AND holds/release): late payment still counts, wrong email quarantines!
+    const relHeld = await ask(ctx, { cart: "rel-cart", email: "sam@example.test", codes: ["SNAP2"], hold: true });
+    await releaseCheckout(ctx, "rel-cart");
+    assert.equal(ctx.storage.holds.rows.has(`${relHeld.answer.ref}:${c2.id}`), false);
+
+    // Wrong email on released ref -> email_mismatch quarantine, zero uses written.
+    const wrongEmail = await deliver(ctx, [
+      paid("ord-late-bad-email", { from: "dinkus-coupons", ref: relHeld.answer.ref, codes: ["SNAP2"] }, { email: "attacker@example.test" }),
+    ], { after: "k-r3", next: "k-r4" });
+    assert.deepEqual(wrongEmail, { courier: 1, saved: 0, moved: true, quarantined: 1 });
+    assert.equal(ctx.storage.uses.rows.has(`ord-late-bad-email:${c2.id}`), false);
+
+    // Legitimate email on released ref -> counts cleanly and persists receipt.
+    const lateRel = await deliver(ctx, [
+      paid("ord-late-rel", { from: "dinkus-coupons", ref: relHeld.answer.ref, codes: ["SNAP2"] }, { email: "sam@example.test" }),
+    ], { after: "k-r4", next: "k-r5" });
+    assert.deepEqual(lateRel, { courier: 1, saved: 1, moved: true });
+    assert.equal((await counts(ctx, c2.id)).used, 2);
+
+    // Prefix protection: even if snap:<ref> had a past `until`, sweep must never delete it.
+    ctx.storage.guesses.rows.get(`snap:${relHeld.answer.ref}`).data.until = "2020-01-01T00:00:00.000Z";
+    await plugin.hooks.cron({ name: "sweep" }, ctx);
+    assert.equal(ctx.storage.guesses.rows.has(`snap:${relHeld.answer.ref}`), true, "snap: protected by prefix in sweep");
+  });
+});
+
+// ============================================================================
+// P1 #3: Checkpointed saturated ref-less reconciliation across ticks
+// ============================================================================
+test("P1 #3 regression: 6-code ref-less order with 3-overflow and 4-overflow settles without livelock under hard 30-call meter", async () => {
+  for (const mode of ["3-overflow", "4-overflow"]) {
+    const ctx = store();
+    const codes = ["OV1", "OV2", "OV3", "OV4", "OV5", "OVSHIP"];
+    const coupons = [];
+    for (const code of codes) {
+      coupons.push(await save(ctx, {
+        code, limit: "200", oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
+        ...(code === "OVSHIP" ? { discount: "none", freeShipping: true } : { discount: "percent", percent: "1" }),
+      }));
+    }
+    const shopperEmail = "saturated@example.test";
+    const shopperHash = sha256(`email:${shopperEmail}`);
+    const future = new Date(Date.now() + 60 * 60_000).toISOString();
+
+    // Seed 105 live global holds (plus 105 shopper holds in 4-overflow mode) and 105 historical shopper uses
+    // (which overflows BOTH global uses AND shopper uses queries!).
+    for (let i = 0; i < 105; i++) {
+      const target = coupons[i % coupons.length];
+      await ctx.storage.holds.put(`bulk-h-${i}:${target.id}`, {
+        coupon: target.id,
+        cart: `bulk-cart-${i}`,
+        ref: `h1.${"f".repeat(64)}.1.${i.toString(16).padStart(16, "0")}`,
+        ...(mode === "4-overflow" ? { email: shopperHash } : {}),
+        until: future,
+      });
+      await ctx.storage.uses.put(`hist-${i}:${target.id}`, {
+        coupon: target.id,
+        order: `hist-${i}`,
+        email: shopperHash,
+        test: false,
+        at: "2026-01-01T00:00:00.000Z",
+      });
+    }
+
+    const items = [paid(`ord-${mode}`, { from: "dinkus-coupons", codes }, { email: shopperEmail })];
+    let moved = false;
+    let ticks = 0;
+    let totalSaved = 0;
+    while (!moved && ticks < 10) {
+      const m = measured(ctx, 30);
+      const res = await deliver(m.ctx, items, { after: null, next: `k-${mode}` });
+      assert.ok(m.calls.length <= 28, `${mode} tick ${ticks} used ${m.calls.length} calls (must stay <= 28 under cap 30)`);
+      totalSaved += res.saved;
+      moved = res.moved;
+      ticks++;
+    }
+    assert.equal(moved, true, `${mode}: must settle across ticks without livelock (took ${ticks} ticks)`);
+    assert.ok(ticks >= 2 && ticks <= 4, `${mode}: settled in ${ticks} bounded ticks`);
+    assert.equal(totalSaved, 6, `${mode}: all 6 uses written exactly once`);
+    const rKey = `receipt:${sha256(`ord-${mode}\0`)}`;
+    assert.equal(ctx.storage.guesses.rows.get(rKey)?.data.completed, true);
+    const qKey = `quarantine:${sha256(`ord-${mode}\0`)}`;
+    assert.equal(ctx.storage.guesses.rows.get(qKey)?.data.reason, "refless_over_limit");
+    assert.equal(ctx.storage.guesses.rows.get(qKey)?.data.couponIds.length, 6);
+  }
+});
+
+// ============================================================================
+// P1 #1: Legacy h_ compatibility under Gate(30)
+// ============================================================================
+test("P1 #1 regression: 6-code legacy h_ hold pin, release, and settlement enforce Gate(30) and isolate foreign pinned owners", async () => {
+  const ctx = store();
+  const codes = ["LG1", "LG2", "LG3", "LG4", "LG5", "LGSHIP"];
+  const coupons = [];
+  for (const code of codes) {
+    coupons.push(await save(ctx, {
+      code, limit: "2", combinesWithOrder: true, combinesWithShipping: true,
+      ...(code === "LGSHIP" ? { discount: "none", freeShipping: true } : { discount: "percent", percent: "1" }),
+    }));
+  }
+  const until = new Date(Date.now() + 45 * 60_000).toISOString();
+  const cartA = sha256("cart:leg6-a");
+  const refA = `h_${"a".repeat(20)}.${coupons.map(c => c.id).join(".")}`;
+  const cartB = sha256("cart:leg6-b");
+  const refB = `h_${"b".repeat(20)}.${coupons.map(c => c.id).join(".")}`;
+  for (const c of coupons) {
+    await ctx.storage.holds.put(`${cartA}:${c.id}`, { coupon: c.id, cart: cartA, ref: refA, until });
+    await ctx.storage.holds.put(`${cartB}:${c.id}`, { coupon: c.id, cart: cartB, ref: refB, until });
+  }
+
+  // 6-code legacy pin + release within 30 calls.
+  const pinA = measured(ctx, 30);
+  const pinnedA = await pin(pinA.ctx, { orderId: "ord-leg-a", attemptId: "att-a", operationKey: "op-a", holdRef: refA });
+  assert.equal(pinnedA.ok, true);
+  assert.ok(pinA.calls.length <= 30, `6-code legacy pin used ${pinA.calls.length} calls`);
+
+  // Foreign order.paid against pinned legacy hold quarantines as owner_mismatch without touching pinned rows!
+  const badSettle = await deliver(ctx, [
+    paid("ord-wrong-leg", { from: "dinkus-coupons", ref: refA, codes }),
+  ], { after: null, next: "k-leg-1" });
+  assert.deepEqual(badSettle, { courier: 1, saved: 0, moved: true, quarantined: 1 });
+  assert.equal(ctx.storage.holds.rows.has(`${cartA}:${coupons[0].id}`), true, "foreign pinned legacy hold preserved");
+
+  const relA = measured(ctx, 30);
+  const releasedA = await releaseHold(relA.ctx, { orderId: "ord-leg-a", attemptId: "att-a", operationKey: "op-a-rel", holdRef: refA });
+  assert.equal(releasedA.released, 6);
+  assert.ok(relA.calls.length <= 30, `6-code legacy release used ${relA.calls.length} calls`);
+
+  // 6-code legacy pin + settle within 30 calls.
+  await pin(ctx, { orderId: "ord-leg-b", attemptId: "att-b", operationKey: "op-b", holdRef: refB });
+  const setB = measured(ctx, 30);
+  const settledB = await deliver(setB.ctx, [
+    paid("ord-leg-b", { from: "dinkus-coupons", ref: refB, codes }),
+  ], { after: "k-leg-1", next: "k-leg-2" });
+  assert.deepEqual(settledB, { courier: 1, saved: 6, moved: true });
+  assert.ok(setB.calls.length <= 28, `6-code legacy pinned settle used ${setB.calls.length} calls`);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+});
