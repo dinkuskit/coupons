@@ -1,47 +1,39 @@
-# coupons
+# DinkusKit Coupons
 
-`@dinkuskit/coupons` is DinkusKit Coupons, the `dinkus-coupons` EmDash
-Registry plugin: discount codes shoppers type at checkout, for stores running
-DinkusKit Commerce. Coupons and their uses stay in the store's own database;
-there is no hosted service and nothing to sign up for.
+Give shoppers a discount code they can enter at checkout. For example,
+offer 10% off selected products for a weekend, exclude sale items and
+limit the code to one use per shopper.
 
-EmDash plugins cannot call each other, so the store's own checkout code asks
-Coupons for an answer and hands it to Commerce's add-ons door. Commerce keeps
-setting prices and doing the totals, and checks every line again. Commerce's
-paid news, carried by the store's courier, counts each use.
+**In development.** The sandboxed EmDash plugin is built and tested locally.
+The package is private at `0.0.0`. It has no native entry or hosted service.
 
-What a coupon can do is the set Shopify and WooCommerce share: percent off,
-dollars off the order or off each item, free shipping, every product or chosen
-products or categories, a minimum order amount or item count, an "exclude sale
-items" box, first and last days, a total uses limit and one use per shopper.
-Up to 5 money codes and 1 free shipping code combine Shopify's way.
+## How a code reaches checkout
 
-See [how the plugin works](docs/plugin.md).
+1. An administrator creates the code in **Coupons**. The code, limits and
+   usage records stay in the store’s database.
+2. The storefront asks Coupons which discounts apply and holds a use when
+   the shopper starts payment. [Commerce](https://github.com/dinkuskit/commerce)
+   checks the items and prices and calculates the final total.
+3. [Courier](https://github.com/dinkuskit/courier) delivers the paid order
+   event so Coupons can count each use once.
 
-## Development
+Codes can take a percentage or fixed amount off an order or item, or
+cover shipping. Set eligible products or categories, dates, minimum spend
+or item count, and usage limits. A checkout can combine up to five money
+discounts and one free shipping code when their rules allow it.
+
+## Try the checkout rules locally
+
+Use the Node version in [`.nvmrc`](.nvmrc).
 
 ```sh
 npm ci
 npm run typecheck
-npm test        # builds the plugin, runs the Registry packaging check, then the tests
+npm test
 ```
 
-The package is private at `0.0.0` until its release gates pass.
+The suite builds the plugin, checks Registry packaging and exercises the
+[checkout rules](tests/checkout.test.mjs). See the [integration guide](docs/plugin.md)
+for the storefront calls, holds, limits and administrator tools.
 
-## Install type
-
-See [what ships and where it runs](https://dinkuskit.com/docs/developers/contribute#what-ships-and-where-it-runs)
-for the boundaries between Registry plugins, hosted services, the template,
-the playground and developer-only test tools. Beta and stable plugin artifacts
-do not include those developer preview controls.
-
-DinkusKit plugins ship as EmDash Registry plugins: sandboxed and installed
-from the plugin Registry, which is how most EmDash sites add plugins. The
-Registry build is the supported product, and features are designed, tested and
-documented for it first. A native entry (code a site registers in its own
-configuration or Astro routes) is a developer and test setup only. It may not
-offer features the Registry build lacks, except temporary gaps listed here with
-the work that closes them. The project owner set this rule on 2026-10-08.
-
-The Coupons plugin ships as a Registry plugin, as the Agent Contract
-requires (sandboxed, with no native escape). It has no native entry.
+[Plugin packaging](https://dinkuskit.com/docs/developers/contribute#what-ships-and-where-it-runs) · [DinkusKit](https://github.com/dinkuskit)
