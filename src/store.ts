@@ -131,6 +131,7 @@ export interface ReceiptRecord {
   reconcile?: ReceiptReconcileState;
   orderId: string;
   ref: string | null;
+  linkedHoldRef?: string;
   emailHash?: string;
   test: boolean;
   couponIds: string[];

@@ -4,6 +4,7 @@ import { db, PINNED_UNTIL, sha256 } from "./store.js";
 export const CHECKOUT_HOLD_PROTOCOL_VERSION = 1 as const;
 export const CHECKOUT_HOLD_REF_VERSION = 1 as const;
 export const CHECKOUT_HOLD_REF_FORMAT = "dkh1:<kind>:<generation>:<uri_encoded_order_id>" as const;
+export const MAX_DETERMINISTIC_HOLD_REF_LENGTH = 512 as const;
 export const CHECKOUT_HOLD_CAPABILITIES_SCHEMA = "dinkuskit.coupons.checkout-hold-capabilities/v1" as const;
 export const CHECKOUT_HOLD_RECEIPT_SCHEMA = "dinkuskit.coupons.checkout-hold-receipt/v1" as const;
 export const CHECKOUT_HOLD_NOT_HELD_RECEIPT_SCHEMA = "dinkuskit.coupons.checkout-hold-not-held/v1" as const;
@@ -217,7 +218,11 @@ export function formatDeterministicCheckoutHoldRef(input: {
   const orderId = assertBoundedTrimmedText(input.orderId, "orderId", 200);
   const generation = assertGeneration(input.generation, "generation");
   const kind = input.kind === undefined ? "coupon" : normalizeHoldKind(input.kind, "kind");
-  return `dkh1:${kind}:${generation}:${encodeURIComponent(orderId)}`;
+  const holdRef = `dkh1:${kind}:${generation}:${encodeURIComponent(orderId)}`;
+  if (holdRef.length > MAX_DETERMINISTIC_HOLD_REF_LENGTH) {
+    failBadRequest(`Encoded deterministic holdRef must be at most ${MAX_DETERMINISTIC_HOLD_REF_LENGTH} characters.`);
+  }
+  return holdRef;
 }
 
 /** Parses a canonical `dkh1:coupon:<generation>:<uri_encoded_order_id>` hold reference, or returns `null`. */
@@ -226,7 +231,9 @@ export function parseDeterministicCheckoutHoldRef(holdRef: string): {
   generation: number;
   holdKind: CheckoutHoldKind;
 } | null {
-  if (typeof holdRef !== "string" || !holdRef.startsWith("dkh1:")) return null;
+  if (typeof holdRef !== "string" || holdRef.length > MAX_DETERMINISTIC_HOLD_REF_LENGTH || !holdRef.startsWith("dkh1:")) {
+    return null;
+  }
   const parts = holdRef.split(":");
   if (parts.length !== 4 || parts[0] !== "dkh1") return null;
   const [, rawKind, rawGeneration, rawOrderId] = parts;
@@ -372,7 +379,7 @@ function normalizeDeterministicControlInput(
   const rawHoldRef =
     input.holdRef === undefined
       ? undefined
-      : assertBoundedTrimmedText(input.holdRef, "holdRef", 512);
+      : assertBoundedTrimmedText(input.holdRef, "holdRef", MAX_DETERMINISTIC_HOLD_REF_LENGTH);
   let parsedRef: ReturnType<typeof parseDeterministicCheckoutHoldRef> = null;
   if (rawHoldRef !== undefined) {
     parsedRef = parseDeterministicCheckoutHoldRef(rawHoldRef);

@@ -5,6 +5,7 @@ import {
   findDeterministicSlot,
   isDeterministicHoldRecord,
   markDeterministicHoldConsumed,
+  MAX_DETERMINISTIC_HOLD_REF_LENGTH,
   parseDeterministicCheckoutHoldRef,
 } from "./holds.js";
 import {
@@ -78,7 +79,7 @@ export function paidUse(item: unknown): { order: string; email?: string; test: b
     ...(text(data.email, 254) ? { email: data.email } : {}),
     // An order is a test order unless Commerce says otherwise.
     test: data.test !== false,
-    ...(text(mine.ref, 512) ? { ref: mine.ref } : {}),
+    ...(text(mine.ref, MAX_DETERMINISTIC_HOLD_REF_LENGTH) ? { ref: mine.ref } : {}),
     codes,
   };
 }
@@ -350,6 +351,7 @@ async function settleLegacyOrder(
     completed: true,
     orderId: use.order,
     ref: receiptRef,
+    ...(ref !== receiptRef ? { linkedHoldRef: ref } : {}),
     ...(emailHash ? { emailHash } : {}),
     test: use.test,
     couponIds: validIds,
@@ -419,6 +421,7 @@ async function settleCartEnvelopeOrder(
       completed: true,
       orderId: use.order,
       ref: receiptRef,
+      ...(targetRef !== receiptRef ? { linkedHoldRef: targetRef } : {}),
       ...(emailHash ? { emailHash } : {}),
       test: use.test,
       couponIds,
@@ -498,6 +501,7 @@ async function settleCartEnvelopeOrder(
     completed: true,
     orderId: use.order,
     ref: receiptRef,
+    ...(targetRef !== receiptRef ? { linkedHoldRef: targetRef } : {}),
     ...(emailHash ? { emailHash } : {}),
     test: use.test,
     couponIds,
@@ -542,13 +546,40 @@ async function settleOrder(
       throw new DeterministicMismatchError("receipt_conflict", "Receipt payload mismatch on replay.");
     }
     if (use.ref) {
-      const parsed = parseHoldRef(use.ref);
+      let targetHoldRef: string | null = null;
+      let parsed = parseHoldRef(use.ref);
       if (parsed) {
+        targetHoldRef = use.ref;
+      } else {
+        const parsedDhold = parseDeterministicCheckoutHoldRef(use.ref);
+        if (parsedDhold && parsedDhold.orderId === use.order) {
+          let candidate: string | null = typeof receiptSnap.value.linkedHoldRef === "string"
+            ? receiptSnap.value.linkedHoldRef
+            : null;
+          if (candidate === null) {
+            const dSnap = await guesses.get(await deterministicHoldKey(use.order, "coupon"));
+            const existingDhold = isDeterministicHoldRecord(dSnap) ? dSnap : null;
+            const slot = findDeterministicSlot(existingDhold, parsedDhold.generation);
+            const pendingLink = existingDhold?.pendingLinks?.find(p => p.generation === parsedDhold.generation);
+            candidate = slot?.linkedHoldRef ?? pendingLink?.linkedHoldRef ?? null;
+          }
+          if (candidate) {
+            parsed = parseHoldRef(candidate);
+            if (parsed) targetHoldRef = candidate;
+          }
+        }
+      }
+      if (parsed && targetHoldRef) {
         const cartKey = cartEnvelopeKey(parsed.cartHash);
         const envSnap = await guesses.getVersioned(cartKey);
         if (envSnap && isCartEnvelope(envSnap.value)) {
           const env = envSnap.value;
-          if (env.phase === "settling" && env.generation === parsed.generation && env.currentRef === use.ref) {
+          if (
+            env.phase === "settling" &&
+            env.generation === parsed.generation &&
+            env.currentRef === targetHoldRef &&
+            (!env.owner || env.owner.orderId === use.order)
+          ) {
             const pending = pendingCleanupOf(env);
             if (pending.length) await holds.deleteMany(pending);
             const idle = await guesses.compareAndSet(cartKey, envSnap.revision, toIdleEnvelope(env, nowMs));

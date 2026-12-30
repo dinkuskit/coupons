@@ -830,3 +830,277 @@ test("markPendingPinned CAS contention retries before deleting CartEnvelope and 
   );
   assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data);
 });
+
+test("interrupted dkh1 courier/inbox settlement after completed receipt finalizes matching CartEnvelope generation on replay without touching newer generations", async () => {
+  // Case A: new completed receipt with linkedHoldRef -> replay finalizes settling -> idle within 30 bridge calls
+  {
+    const ctx = store();
+    await save(ctx, { code: "CS_P1A", limit: "2" });
+    const held = await ask(ctx, { cart: "cart-csp1a", codes: ["CS_P1A"], hold: true });
+    const cartKey = `cart:${sha256("cart:cart-csp1a")}`;
+    const orderId = "order:csp1a";
+    const pinned = await pin(ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_csp1a",
+      attemptId: "att_csp1a",
+      linkedHoldRef: held.answer.ref,
+    });
+
+    // Interrupt right after completed ReceiptRecord write, before final CartEnvelope settling -> idle CAS
+    const origCas = ctx.storage.guesses.compareAndSet;
+    let interrupted = false;
+    ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+      if (!interrupted && id === cartKey && data.phase === "idle") {
+        interrupted = true;
+        throw new Error("simulated crash before final CartEnvelope idle CAS");
+      }
+      return origCas.call(ctx.storage.guesses, id, expected, data);
+    };
+    await assert.rejects(
+      () => deliver(ctx, [paidItem(orderId, { from: "dinkus-coupons", ref: pinned.holdRef, codes: ["CS_P1A"] })], { after: null, next: "k-csp1a" }),
+      /simulated crash before final CartEnvelope idle CAS/,
+    );
+    ctx.storage.guesses.compareAndSet = origCas;
+    assert.equal(interrupted, true);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "settling");
+
+    const rKey = `receipt:${sha256(`${orderId}${String.fromCharCode(0)}${pinned.holdRef}`)}`;
+    const receiptDoc = ctx.storage.guesses.rows.get(rKey)?.data;
+    assert.equal(receiptDoc?.completed, true);
+    assert.equal(receiptDoc?.linkedHoldRef, held.answer.ref);
+    assertPlainPrototypes(receiptDoc);
+
+    // Replay completes within 30 calls and finalizes CartEnvelope to idle
+    const m = metered(ctx, 30);
+    const replayed = await deliver(m.ctx, [
+      paidItem(orderId, { from: "dinkus-coupons", ref: pinned.holdRef, codes: ["CS_P1A"] }),
+    ], { after: null, next: "k-csp1a" });
+    assert.equal(replayed.moved, true);
+    assert.equal(replayed.saved, 0);
+    assert.ok(m.calls <= 30, `replay used ${m.calls} calls`);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
+    assertPlainPrototypes(ctx.storage.guesses.rows.get(cartKey)?.data);
+  }
+
+  // Case B: backwards-compatible completed receipt without linkedHoldRef still resolves via dKey and does not touch a different generation
+  {
+    const ctx = store();
+    await save(ctx, { code: "CS_P1B", limit: "2" });
+    const held = await ask(ctx, { cart: "cart-csp1b", codes: ["CS_P1B"], hold: true });
+    const cartKey = `cart:${sha256("cart:cart-csp1b")}`;
+    const orderId = "order:csp1b";
+    const pinned = await pin(ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_csp1b",
+      attemptId: "att_csp1b",
+      linkedHoldRef: held.answer.ref,
+    });
+
+    const origCas = ctx.storage.guesses.compareAndSet;
+    let interrupted = false;
+    ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+      if (!interrupted && id === cartKey && data.phase === "idle") {
+        interrupted = true;
+        throw new Error("simulated crash before idle CAS");
+      }
+      return origCas.call(ctx.storage.guesses, id, expected, data);
+    };
+    await assert.rejects(
+      () => deliver(ctx, [paidItem(orderId, { from: "dinkus-coupons", ref: pinned.holdRef, codes: ["CS_P1B"] })], { after: null, next: "k-csp1b" }),
+      /simulated crash before idle CAS/,
+    );
+    ctx.storage.guesses.compareAndSet = origCas;
+
+    // Strip linkedHoldRef from persisted receipt to exercise dKey fallback
+    const rKey = `receipt:${sha256(`${orderId}${String.fromCharCode(0)}${pinned.holdRef}`)}`;
+    const legacyReceipt = { ...ctx.storage.guesses.rows.get(rKey).data };
+    delete legacyReceipt.linkedHoldRef;
+    await ctx.storage.guesses.put(rKey, legacyReceipt);
+
+    // If CartEnvelope belongs to a DIFFERENT generation, replay must NOT touch it
+    const envBefore = ctx.storage.guesses.rows.get(cartKey).data;
+    await ctx.storage.guesses.put(cartKey, { ...envBefore, generation: envBefore.generation + 1 });
+    const replayOtherGen = await deliver(ctx, [
+      paidItem(orderId, { from: "dinkus-coupons", ref: pinned.holdRef, codes: ["CS_P1B"] }),
+    ], { after: null, next: "k-csp1b-1" });
+    assert.equal(replayOtherGen.moved, true);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey).data.phase, "settling");
+    assert.equal(ctx.storage.guesses.rows.get(cartKey).data.generation, envBefore.generation + 1);
+
+    // Restore matching generation -> replay via dKey fallback finalizes settling -> idle
+    await ctx.storage.guesses.put(cartKey, envBefore);
+    const m = metered(ctx, 30);
+    const replayMatch = await deliver(m.ctx, [
+      paidItem(orderId, { from: "dinkus-coupons", ref: pinned.holdRef, codes: ["CS_P1B"] }),
+    ], { after: "k-csp1b-1", next: "k-csp1b-2" });
+    assert.equal(replayMatch.moved, true);
+    assert.ok(m.calls <= 30, `fallback replay used ${m.calls} calls`);
+    assert.equal(ctx.storage.guesses.rows.get(cartKey).data.phase, "idle");
+  }
+});
+
+test("interrupted linked pin in pinning state preserves pendingLink on HOLD_PIN_IN_PROGRESS retry and releases frozen rows", async () => {
+  const ctx = store();
+  await save(ctx, { code: "CS_P2_PIN", limit: "1" });
+  const held = await ask(ctx, { cart: "cart-csp2-pin", codes: ["CS_P2_PIN"], hold: true });
+  const cartKey = `cart:${sha256("cart:cart-csp2-pin")}`;
+  const orderId = "order:csp2-pin";
+
+  // Simulate worker crash right after freezing the capacity row to PINNED_UNTIL while CartEnvelope is still in pinning
+  const origQuery = ctx.storage.holds.query;
+  const origCartCas = ctx.storage.guesses.compareAndSet;
+  let crashed = false;
+  ctx.storage.holds.query = async (...args) => {
+    if (!crashed && args[0]?.where?.ref === held.answer.ref) {
+      crashed = true;
+      throw new Error("simulated hard worker death after freezing row");
+    }
+    return origQuery.apply(ctx.storage.holds, args);
+  };
+  // Prevent abortPinningIfOwner from running (modeling sudden worker kill before catch cleanup can run)
+  ctx.storage.guesses.compareAndSet = async (id, expected, data) => {
+    if (crashed && id === cartKey && data.phase === "aborting") {
+      throw new Error("worker already dead");
+    }
+    return origCartCas.call(ctx.storage.guesses, id, expected, data);
+  };
+
+  await assert.rejects(
+    () => pin(ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_csp2",
+      attemptId: "att_csp2",
+      linkedHoldRef: held.answer.ref,
+    }),
+    /simulated hard worker death/,
+  );
+  ctx.storage.holds.query = origQuery;
+  ctx.storage.guesses.compareAndSet = origCartCas;
+
+  // Verify interrupted state: CartEnvelope in pinning, capacity row frozen to PINNED_UNTIL, pendingLink recorded
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "pinning");
+  assert.equal(ctx.storage.holds.rows.size, 1);
+  for (const row of ctx.storage.holds.rows.values()) {
+    assert.equal(row.data.until, "9999-12-31T23:59:59.999Z");
+  }
+  assert.equal(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data.pendingLinks?.length, 1);
+
+  // Immediate identical retry hits active pinning lease -> throws HOLD_PIN_IN_PROGRESS AND preserves pendingLink
+  await assert.rejects(
+    () => pin(ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_csp2",
+      attemptId: "att_csp2",
+      linkedHoldRef: held.answer.ref,
+    }),
+    /^PluginRouteError: HOLD_PIN_IN_PROGRESS:/,
+  );
+  assert.equal(
+    ctx.storage.guesses.rows.get(dholdKey(orderId))?.data.pendingLinks?.length,
+    1,
+    "pendingLink must be preserved on HOLD_PIN_IN_PROGRESS",
+  );
+
+  // Subsequent holds/release frees frozen rows and returns outcome: 'released' (NOT 'not-held')
+  const rel = await releaseHold(ctx, {
+    orderId,
+    generation: 1,
+    kind: "coupon",
+    operationKey: "rel_csp2",
+    attemptId: "att_csp2",
+  });
+  assert.equal(rel.outcome, "released");
+  assert.equal(rel.notHeld, false);
+  assert.equal(rel.released, 1);
+  assert.equal(rel.receipt.releasedRowIds.length, 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
+  assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data);
+
+  // Idempotent replay returns original durable 'released' receipt
+  const relReplay = await releaseHold(ctx, {
+    orderId,
+    generation: 1,
+    kind: "coupon",
+    operationKey: "rel_csp2",
+    attemptId: "att_csp2",
+  });
+  assert.deepEqual(relReplay, { ...rel, released: 0, alreadyReleased: true });
+});
+
+test("emitted deterministic holdRef enforces 512-char encoded limit across pin, replay, release, and courier/inbox", async () => {
+  const ctx = store();
+  await save(ctx, { code: "CS_LEN10", limit: "5" });
+
+  // Over-limit encoded refs (614 chars for ':'.repeat(200), 513 chars for ':'.repeat(166) + 'a') rejected upfront with 0 calls
+  const m = metered(ctx, 30);
+  for (const overOrderId of [":".repeat(200), `${":".repeat(166)}a`]) {
+    await assert.rejects(
+      () => pin(m.ctx, { orderId: overOrderId, generation: 1, kind: "coupon", operationKey: "op_over" }),
+      /^PluginRouteError: BAD_REQUEST:/,
+    );
+    await assert.rejects(
+      () => releaseHold(m.ctx, { orderId: overOrderId, generation: 1, kind: "coupon", operationKey: "rel_over" }),
+      /^PluginRouteError: BAD_REQUEST:/,
+    );
+  }
+  await assert.rejects(
+    () => pin(m.ctx, { holdRef: dholdRef(":".repeat(200), 1), operationKey: "op_over_ref" }),
+    /^PluginRouteError: BAD_REQUEST:/,
+  );
+  assert.equal(m.calls, 0);
+
+  // Exact 512-char encoded deterministic ref: 'dkh1:coupon:1:' (14) + '%3A'.repeat(166) (498) = 512
+  const maxOrderRel = ":".repeat(166);
+  const pinned1 = await pin(ctx, { orderId: maxOrderRel, generation: 1, kind: "coupon", operationKey: "op_max1" });
+  assert.equal(pinned1.holdRef.length, 512);
+  const replayed1 = await pin(ctx, {
+    orderId: maxOrderRel,
+    generation: 1,
+    kind: "coupon",
+    holdRef: pinned1.holdRef,
+    operationKey: "op_max1",
+  });
+  assert.equal(replayed1.alreadyPinned, true);
+  assert.deepEqual(replayed1.receipt, pinned1.receipt);
+  const released1 = await releaseHold(ctx, {
+    holdRef: pinned1.holdRef,
+    operationKey: "rel_max1",
+  });
+  assert.equal(released1.outcome, "released");
+  assert.equal(released1.orderId, maxOrderRel);
+  assert.equal(released1.generation, 1);
+
+  // Exact 512-char encoded ref also settles via courier/inbox with full generation validation intact
+  const maxOrderPay = ";".repeat(166);
+  const pinned2 = await pin(ctx, { orderId: maxOrderPay, generation: 1, kind: "coupon", operationKey: "op_max2" });
+  assert.equal(pinned2.holdRef.length, 512);
+  // Stale/wrong generation 512-char ref is NOT silently dropped to ref-less settlement; it quarantines as owner_mismatch
+  const wrongGenRef = `dkh1:coupon:2:${"%3B".repeat(166)}`;
+  assert.equal(wrongGenRef.length, 512);
+  const quarantined = await deliver(ctx, [
+    paidItem(maxOrderPay, { from: "dinkus-coupons", ref: wrongGenRef, codes: ["CS_LEN10"] }),
+  ], { after: null, next: "k-len-1" });
+  assert.equal(quarantined.quarantined, 1);
+  assert.equal(quarantined.saved, 0);
+
+  // Matching 512-char ref settles cleanly and consumes generation 1
+  const settled = await deliver(ctx, [
+    paidItem(maxOrderPay, { from: "dinkus-coupons", ref: pinned2.holdRef, codes: ["CS_LEN10"] }),
+  ], { after: "k-len-1", next: "k-len-2" });
+  assert.equal(settled.saved, 1);
+  assert.equal(settled.moved, true);
+  await assert.rejects(
+    () => releaseHold(ctx, { holdRef: pinned2.holdRef, operationKey: "rel_max2_late" }),
+    /^PluginRouteError: ALREADY_CONSUMED:/,
+  );
+  assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(maxOrderPay))?.data);
+});
