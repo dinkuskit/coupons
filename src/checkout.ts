@@ -2609,6 +2609,16 @@ function evaluateDeterministicPin(
         "Cannot supersede ownership while an earlier generation has an unresolved pending pin obligation.",
       );
     }
+    const samePending = existing.pendingLinks?.find(p => p.generation === norm.generation);
+    if (
+      samePending &&
+      (samePending.holdRef !== norm.holdRef ||
+        samePending.linkedHoldRef !== norm.linkedHoldRef ||
+        samePending.attemptId !== norm.attemptId ||
+        samePending.operationKey !== norm.operationKey)
+    ) {
+      rejectDeterministic("HOLD_CONFLICT", "Another pin with different parameters is already pending for this generation.");
+    }
     if (existing.currentGeneration >= 0 && norm.generation < existing.currentGeneration) {
       rejectDeterministic("STALE_GENERATION", "A newer generation already owns this checkout hold.");
     }

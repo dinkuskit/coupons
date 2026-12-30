@@ -1104,3 +1104,67 @@ test("emitted deterministic holdRef enforces 512-char encoded limit across pin, 
   );
   assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(maxOrderPay))?.data);
 });
+
+test("unlinked same-generation holds/pin rejects HOLD_CONFLICT when a linked pendingLink exists and preserves linked release", async () => {
+  const ctx = store();
+  await save(ctx, { code: "CS_UNLINK", limit: "1" });
+  const held = await ask(ctx, { cart: "cart-pending-unlinked", codes: ["CS_UNLINK"], hold: true });
+  const cartKey = `cart:${sha256("cart:cart-pending-unlinked")}`;
+  const orderId = "order:pending-unlinked";
+
+  // Interrupt linked holds/pin right after CartEnvelope pins and before final dKey commit.
+  const origCas = ctx.storage.guesses.compareAndSet;
+  let dKeyWrites = 0;
+  ctx.storage.guesses.compareAndSet = async (id, expected, value) => {
+    if (id === dholdKey(orderId)) {
+      dKeyWrites += 1;
+      if (dKeyWrites === 2) throw new Error("simulated crash before final dKey commit");
+    }
+    return origCas.call(ctx.storage.guesses, id, expected, value);
+  };
+  await assert.rejects(
+    () => pin(ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_unlinked_1",
+      attemptId: "att_unlinked_1",
+      linkedHoldRef: held.answer.ref,
+    }),
+    /simulated crash before final dKey commit/,
+  );
+  ctx.storage.guesses.compareAndSet = origCas;
+  assert.equal(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data.pendingLinks?.length, 1);
+
+  // An unlinked holds/pin for the same order and generation must reject HOLD_CONFLICT
+  // and must NOT strip pendingLinks[1] or create an unlinked slot.
+  const m = metered(ctx, 30);
+  await assert.rejects(
+    () => pin(m.ctx, {
+      orderId,
+      generation: 1,
+      kind: "coupon",
+      operationKey: "pin_unlinked_1",
+      attemptId: "att_unlinked_1",
+    }),
+    /^PluginRouteError: HOLD_CONFLICT:/,
+  );
+  assert.ok(m.calls <= 30, `unlinked conflict check used ${m.calls} calls`);
+  assert.equal(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data.pendingLinks?.length, 1);
+  assert.equal(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data.slots?.length, 0);
+
+  // Subsequent deterministic release still discovers pendingLinks[1], frees pinned rows, and returns released.
+  const rel = await releaseHold(ctx, {
+    orderId,
+    generation: 1,
+    kind: "coupon",
+    operationKey: "rel_unlinked_1",
+    attemptId: "att_unlinked_1",
+  });
+  assert.equal(rel.outcome, "released");
+  assert.equal(rel.notHeld, false);
+  assert.equal(rel.released, 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
+  assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data);
+});
