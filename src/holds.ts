@@ -637,15 +637,37 @@ export async function markDeterministicHoldConsumed(
       continue;
     }
 
+    const explicitLinked = params.generation === null && params.linkedHoldRef !== null;
+    const matchedSlotByLink = explicitLinked
+      ? existing.slots.find(s => s.linkedHoldRef === params.linkedHoldRef) ?? null
+      : null;
     const matchingPending =
       params.generation !== null
         ? existing.pendingLinks?.find(p => p.generation === params.generation) ?? null
-        : existing.pendingLinks?.[0] ?? null;
-    const targetGen =
-      params.generation ??
-      (existing.slots.length > 0 && existing.status === "pinned"
-        ? existing.currentGeneration
-        : matchingPending?.generation ?? null);
+        : explicitLinked
+          ? existing.pendingLinks?.find(p => p.linkedHoldRef === params.linkedHoldRef) ?? null
+          : existing.pendingLinks?.[0] ?? null;
+    let targetGen: number | null;
+    if (params.generation !== null) {
+      targetGen = params.generation;
+    } else if (explicitLinked) {
+      if (matchedSlotByLink !== null) {
+        targetGen = matchedSlotByLink.generation;
+      } else if (matchingPending !== null) {
+        targetGen = matchingPending.generation;
+      } else {
+        const currentSlot = existing.slots.length > 0 ? findDeterministicSlot(existing, existing.currentGeneration) : null;
+        targetGen =
+          currentSlot !== null && currentSlot.status === "pinned" && currentSlot.linkedHoldRef === null
+            ? existing.currentGeneration
+            : null;
+      }
+    } else {
+      targetGen =
+        existing.slots.length > 0 && existing.status === "pinned"
+          ? existing.currentGeneration
+          : matchingPending?.generation ?? null;
+    }
     if (targetGen === null) return { linkedHoldRef: null };
     if (existing.currentGeneration >= 0 && targetGen < existing.currentGeneration) {
       return { linkedHoldRef: null };

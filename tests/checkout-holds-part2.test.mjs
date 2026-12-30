@@ -1168,3 +1168,71 @@ test("unlinked same-generation holds/pin rejects HOLD_CONFLICT when a linked pen
   assert.equal(ctx.storage.guesses.rows.get(cartKey)?.data.phase, "idle");
   assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data);
 });
+
+test("late order.paid naming a released G=1 linked holdRef does not consume a newer pinned G=2 linked hold", async () => {
+  const ctx = store();
+  await save(ctx, { code: "CS_LATE", limit: "5" });
+  const orderId = "order:late-retry";
+
+  // Pin generation 1 against h1 reference A, then release generation 1.
+  const heldA = await ask(ctx, { cart: "cart-late-a", codes: ["CS_LATE"], hold: true });
+  const pin1 = await pin(ctx, {
+    orderId,
+    generation: 1,
+    kind: "coupon",
+    operationKey: "pin_late_1",
+    attemptId: "att_late_1",
+    linkedHoldRef: heldA.answer.ref,
+  });
+  assert.equal(pin1.outcome, "pinned");
+  const rel1 = await releaseHold(ctx, {
+    orderId,
+    generation: 1,
+    kind: "coupon",
+    operationKey: "rel_late_1",
+    attemptId: "att_late_1",
+  });
+  assert.equal(rel1.outcome, "released");
+
+  // Pin generation 2 against h1 reference B.
+  const heldB = await ask(ctx, { cart: "cart-late-b", codes: ["CS_LATE"], hold: true });
+  const cartKeyB = `cart:${sha256("cart:cart-late-b")}`;
+  const pin2 = await pin(ctx, {
+    orderId,
+    generation: 2,
+    kind: "coupon",
+    operationKey: "pin_late_2",
+    attemptId: "att_late_2",
+    linkedHoldRef: heldB.answer.ref,
+  });
+  assert.equal(pin2.outcome, "pinned");
+  assert.equal(ctx.storage.holds.rows.size, 1);
+
+  // Deliver a late order.paid naming A (snapshot path: generation=null, linkedHoldRef=A).
+  const m = metered(ctx, 30);
+  const settled = await deliver(m.ctx, [
+    paidItem(orderId, { from: "dinkus-coupons", ref: heldA.answer.ref, codes: ["CS_LATE"] }),
+  ], { after: null, next: "k-late-1" });
+  assert.equal(settled.saved, 1);
+  assert.equal(settled.moved, true);
+  assert.ok(m.calls <= 30, `late order.paid used ${m.calls} calls`);
+
+  // Generation 2 (reference B) must remain pinned — NOT marked consumed — so holds/release(G=2) frees B cleanly.
+  const dRec = ctx.storage.guesses.rows.get(dholdKey(orderId))?.data;
+  assert.equal(dRec.currentGeneration, 2);
+  assert.equal(dRec.status, "pinned");
+  assert.equal(dRec.slots.find(s => s.generation === 2)?.status, "pinned");
+
+  const rel2 = await releaseHold(ctx, {
+    orderId,
+    generation: 2,
+    kind: "coupon",
+    operationKey: "rel_late_2",
+    attemptId: "att_late_2",
+  });
+  assert.equal(rel2.outcome, "released");
+  assert.equal(rel2.released, 1);
+  assert.equal(ctx.storage.holds.rows.size, 0);
+  assert.equal(ctx.storage.guesses.rows.get(cartKeyB)?.data.phase, "idle");
+  assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey(orderId))?.data);
+});
