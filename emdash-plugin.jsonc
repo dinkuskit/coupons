@@ -5,6 +5,11 @@
   "name": "DinkusKit Coupons",
   "description": "Discount codes shoppers type at checkout, for DinkusKit Commerce stores on EmDash. Coupons and their uses stay in your store.",
   "keywords": ["coupons", "discount codes", "discounts", "ecommerce"],
+  "sections": {
+    "description": { "file": "./docs/registry-listing/description.md" },
+    "installation": { "file": "./docs/registry-listing/installation.md" },
+    "faq": { "file": "./docs/registry-listing/faq.md" }
+  },
   "license": "MIT",
   "author": {
     "name": "DinkusKit",

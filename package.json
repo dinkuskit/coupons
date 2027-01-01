@@ -1,9 +1,11 @@
 {
   "name": "@dinkuskit/coupons",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Discount codes for DinkusKit stores on EmDash",
   "type": "module",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=24.15.0 <25"
   },
@@ -15,6 +17,7 @@
   ],
   "scripts": {
     "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs",
+    "prepack": "npm run build 1>&2",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs tests/workflows/*.test.mjs"
   },
@@ -30,13 +33,22 @@
     "type": "git",
     "url": "git+https://github.com/dinkuskit/coupons.git"
   },
+  "homepage": "https://github.com/dinkuskit/coupons#readme",
+  "bugs": {
+    "url": "https://github.com/dinkuskit/coupons/issues"
+  },
+  "keywords": ["emdash", "emdash-plugin", "dinkuskit", "coupons", "discounts"],
   "main": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
       "default": "./dist/index.mjs"
     },
-    "./sandbox": "./dist/plugin.mjs"
+    "./sandbox": {
+      "types": "./dist/plugin.d.mts",
+      "default": "./dist/plugin.mjs"
+    }
   },
   "peerDependencies": {
     "emdash": "1.7.1"
