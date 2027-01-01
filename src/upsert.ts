@@ -2,8 +2,8 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { PROBLEM } from "./admin.js";
 import { PluginRouteError } from "./checkout.js";
 import { db, findCode, sha256, storeZone, writeCoupon } from "./store.js";
-import { draftFrom, draftOf, isCoupon, termsFrom, type Coupon } from "./terms.js";
-import { ADMINISTRATOR, denied, FIELDS } from "./tools.js";
+import { blankDraft, draftFrom, draftOf, ID_MAX, IDS_MAX, isCoupon, RULE_CHOICES, termsFrom, type Coupon } from "./terms.js";
+import { ADMINISTRATOR, denied } from "./tools.js";
 
 const PUBLIC_KEY = "state:coupons:approval-p256";
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -18,13 +18,16 @@ function checkExpiry(expiresAt: number) {
 
 // Private routes can also be called without MCP schema validation. Don't let an
 // invalid enum or a mistyped flag silently select a more generous form default.
+// Reuse the form's shape and choices without shipping manifest descriptions.
+const defaults = blankDraft();
+const choices: Partial<Record<string, readonly string[]>> = RULE_CHOICES;
 function validField([name, value]: [string, unknown]): boolean {
-  if (!Object.hasOwn(FIELDS, name)) return false;
-  const field = FIELDS[name as keyof typeof FIELDS];
-  if ("maxItems" in field) return Array.isArray(value) && value.length <= field.maxItems &&
-    value.every(id => typeof id === "string" && id.length <= field.items.maxLength && !id.includes(","));
-  if (typeof value === "boolean") return field.type === "boolean";
-  return typeof value === "string" && value.length <= 4000 && field.type === "string" && (!("enum" in field) || field.enum.includes(value));
+  if (!Object.hasOwn(defaults, name)) return false;
+  if (name === "ids") return Array.isArray(value) && value.length <= IDS_MAX &&
+    value.every(id => typeof id === "string" && id.length <= ID_MAX && !id.includes(","));
+  if (typeof defaults[name as keyof typeof defaults] === "boolean") return typeof value === "boolean";
+  if (typeof value !== "string" || value.length > 4000) return false;
+  return choices[name]?.includes(value) ?? true;
 }
 
 async function approve(route: SandboxedRouteContext, ctx: PluginContext) {

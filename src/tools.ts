@@ -1,7 +1,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { PluginRouteError } from "./checkout.js";
 import { countsOf, findCode, listCoupons, readCoupon, storeZone } from "./store.js";
-import { draftOf, factsOf, stateOf, type Coupon } from "./terms.js";
+import { draftOf, factsOf, ID_MAX, IDS_MAX, RULE_CHOICES, stateOf, type Coupon, type Draft } from "./terms.js";
 
 const EDITOR = 40;
 export const ADMINISTRATOR = 50;
@@ -52,16 +52,16 @@ export async function getTool(route: SandboxedRouteContext, ctx: PluginContext) 
   return { coupon: await view(ctx, found.id, found.coupon) };
 }
 
-export const FIELDS = {
+const FIELDS = {
   code: { type: "string", description: "The code shoppers type, 1 to 64 English letters, numbers, dashes or underscores. Use only ASCII letters (A-Z), numbers (0-9), dashes (-) and underscores (_). Not case-sensitive." },
-  discount: { type: "string", enum: ["percent", "order", "each", "none"], description: "percent off; dollars off the order; dollars off each item; or none (free shipping only)." },
+  discount: { type: "string", enum: RULE_CHOICES.discount, description: "percent off; dollars off the order; dollars off each item; or none (free shipping only)." },
   percent: { type: "string", description: "Percent off, such as \"15\" or \"12.5\", when discount is percent." },
   dollars: { type: "string", description: "Dollars off in US dollars, such as \"10\", \"12.50\" or \"1,200.50\", when discount is order or each. Commas only as thousands separators." },
   freeShipping: { type: "boolean" },
-  appliesTo: { type: "string", enum: ["all", "products", "categories"] },
-  ids: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 100, description: "Catalog product ids or category slugs, when appliesTo is not all." },
+  appliesTo: { type: "string", enum: RULE_CHOICES.appliesTo },
+  ids: { type: "array", items: { type: "string", maxLength: ID_MAX }, maxItems: IDS_MAX, description: "Catalog product ids or category slugs, when appliesTo is not all." },
   excludeSale: { type: "boolean", description: "Leave items already on sale undiscounted. Off by default." },
-  minimum: { type: "string", enum: ["none", "amount", "items"] },
+  minimum: { type: "string", enum: RULE_CHOICES.minimum },
   minimumDollars: { type: "string", description: "Minimum order in US dollars, such as \"12.50\" or \"50\", when minimum is amount. Commas only as thousands separators." },
   minimumItems: { type: "string" },
   startsOn: { type: "string", description: "First day as YYYY-MM-DD in the store's time zone; blank starts now on creation or keeps the current start on edit." },
@@ -72,7 +72,7 @@ export const FIELDS = {
   combinesWithOrder: { type: "boolean" },
   combinesWithShipping: { type: "boolean" },
   on: { type: "boolean", description: "Whether the coupon is enabled. Defaults to true on creation; unchanged if omitted on edit." },
-};
+} satisfies Record<keyof Draft, unknown>;
 
 /** Build-only: the manifest's MCP tools. The Registry build strips this from the runtime. */
 export const mcp = {

@@ -23,7 +23,7 @@ if (manifest.id !== "dinkus-coupons") throw new Error(`unexpected plugin id ${ma
 const open = manifest.routes.filter(route => route.public).map(route => route.name);
 if (open.length) throw new Error(`the Coupons plugin has no public routes, found: ${open.join()}`);
 const reads = ["tools/list", "tools/get"];
-const routes = ["admin", "checkout/answer", "checkout/release", "holds/pin", "holds/release", "courier/inbox", "tools/upsert", ...reads];
+const routes = ["admin", "checkout/answer", "checkout/release", "holds/capabilities", "holds/pin", "holds/release", "courier/inbox", "tools/upsert", ...reads];
 if (manifest.routes.length !== routes.length) throw new Error("unexpected route count");
 for (const name of routes) {
   const route = manifest.routes.find(entry => entry.name === name);

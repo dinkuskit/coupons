@@ -254,11 +254,11 @@ by, because uses are counted only then. Dollar amounts (`dollars` and
 allowed only as thousands separators. Amounts already saved as whole cents
 are read back unchanged.
 
-### Native MCP (draft change to `coupons-agent-tools-20261124`)
+### Native MCP (`coupons-native-mcp-20270101`)
 
-This changes the earlier Administrator-only read policy. Review the new tool
-set and enable it in EmDash; the old unsigned save and toggle routes are
-removed, not aliases. EmDash prefixes tool names with `dinkus-coupons__`.
+This decision supersedes `coupons-agent-tools-20261124` for agent access.
+Review the new tool set and enable it in EmDash; the old unsigned save and
+toggle routes are removed, not aliases. EmDash prefixes tool names with `dinkus-coupons__`.
 All three routes are private JSON POSTs. The human admin page is unchanged.
 
 | Tool | Route / permission | Contract |
