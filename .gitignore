@@ -9,3 +9,4 @@ coverage/
 .cursor/skills/
 .wrangler/
 .tmp/
+.emdash-release/

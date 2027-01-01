@@ -4,8 +4,8 @@ Give shoppers a discount code they can enter at checkout. For example,
 offer 10% off selected products for a weekend, exclude sale items and
 limit the code to one use per shopper.
 
-**In development.** The sandboxed EmDash plugin is built and tested locally.
-The package is private at `0.0.0`. It has no native entry or hosted service.
+The sandboxed EmDash plugin is built and packaged for the EmDash Registry
+and npm (`@dinkuskit/coupons`). It has no native entry or hosted service.
 
 ## How a code reaches checkout
 
