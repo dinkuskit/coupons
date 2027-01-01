@@ -4,11 +4,11 @@
   "current_focus": {
     "cadence": "sequential",
     "confirmed": true,
-    "confirmed_at": "2026-11-24T15:45:26+00:00",
+    "confirmed_at": "2027-01-01T14:44:57+00:00",
     "domain": "coupons-plugin-rework",
-    "started_at": "2026-11-24T15:45:24+00:00",
+    "started_at": "2027-01-01T14:44:57+00:00",
     "status": "confirmed",
-    "summary": "The owner approved building the coupons plugin rework on 24 Nov 2026: all 8 decisions, plus Shopify's three combines-with boxes. The plugin's contract is docs/plugin.md."
+    "summary": "The approved coupon MCP scope is private Editor and Administrator list/show, with Administrator-only signed upsert, revision CAS and durable retries. Verify role checks, expiry, output allowlists, races, Registry size and bridge calls alongside all existing checkout and settlement invariants."
   },
   "decisions": [
     {
@@ -3011,6 +3011,34 @@
           "review_source_identity": null,
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T14:44:57+00:00",
+          "choice": "The plugin offers EmDash agent (MCP) tools to list, create, edit and turn coupons off and on, on the same private routes and permission as its admin page. There is no separate command-line tool. Shoppers' agents applying codes stay in phase 3 of the UCP scope.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "Separate read-only inspection from approval-gated writes without changing checkout or the admin page.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "reopened",
+          "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T14:44:57+00:00",
+          "choice": "The plugin offers EmDash agent (MCP) tools to list, create, edit and turn coupons off and on, on the same private routes and permission as its admin page. There is no separate command-line tool. Shoppers' agents applying codes stay in phase 3 of the UCP scope.",
+          "from": "reopened",
+          "implementation_ref": null,
+          "note": "Separate Editor and Administrator reads from signed, Administrator-only writes.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "coupons-agent-tools-20261124",
@@ -3023,9 +3051,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "locked",
-      "superseded_by": null,
-      "updated_at": "2026-11-24T15:45:25+00:00",
+      "status": "superseded",
+      "superseded_by": "coupons-native-mcp-20270101",
+      "updated_at": "2027-01-01T14:44:57+00:00",
       "verification_ref": null
     },
     {
@@ -3158,10 +3186,54 @@
       "superseded_by": null,
       "updated_at": "2026-12-29T11:05:15+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "Private EmDash MCP: Editors and Administrators can use coupons_list and coupons_show for allowlisted rules and aggregate counts without mutation. Only Administrators may use coupons_upsert to create, edit or toggle with independent short-lived signed human approval, atomic revision CAS and durable idempotency. Writes stay disabled until the store provisions its verification key and signer. No unsigned save or toggle routes, separate CLI or shopper tools.",
+      "context_ref": "file:docs/plugin.md",
+      "created_at": "2027-01-01T14:44:57+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "coupons-plugin-home-20261124",
+        "coupons-v1-settings-20261124"
+      ],
+      "domain": "coupons-plugin-rework",
+      "history": [
+        {
+          "at": "2027-01-01T14:44:57+00:00",
+          "choice": "Private EmDash MCP: Editors and Administrators can use coupons_list and coupons_show for allowlisted rules and aggregate counts without mutation. Only Administrators may use coupons_upsert to create, edit or toggle with independent short-lived signed human approval, atomic revision CAS and durable idempotency. Writes stay disabled until the store provisions its verification key and signer. No unsigned save or toggle routes, separate CLI or shopper tools.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "coupons-native-mcp-20270101",
+      "implementation_ref": null,
+      "question": "Which coupon tools may store agents use and how are live changes approved?",
+      "rationale": "Let staff inspect rules without granting mutation authority. Keep human approval independent and make retries safe without changing the admin page, checkout holds, settlement or their bridge budget.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2027-01-01T14:44:57+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
-    "at": "2026-10-08T23:43:47+00:00",
+    "at": "2027-01-01T14:44:57+00:00",
     "mechanism": "implicit"
   },
   "last_pause": null,
@@ -3171,5 +3243,5 @@
   "status": "active",
   "title": "Coupons v1 boundary",
   "track_id": "gt-20260930183102-25d567",
-  "updated_at": "2026-12-29T11:05:15+00:00"
+  "updated_at": "2027-01-01T14:44:57+00:00"
 }

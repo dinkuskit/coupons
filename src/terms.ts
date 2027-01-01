@@ -39,6 +39,8 @@ export interface Coupon {
   combines: Record<Kind, boolean>;
   createdAt: string;
   updatedAt: string;
+  /** Last successful agent write, committed with the rule. Never part of the editable terms. */
+  lastUpsert?: { key: string; digest: string; version: number };
 }
 
 export const keyOf = (code: string) => code.trim().toUpperCase();
@@ -115,6 +117,13 @@ function draftIds(value: unknown): string {
   // Keep one character beyond the limit so an oversized paste is refused, not saved as a prefix.
   return ids.slice(0, IDS_TEXT_MAX + 1);
 }
+
+export const RULE_CHOICES = {
+  discount: ["percent", "order", "each", "none"],
+  appliesTo: ["all", "products", "categories"],
+  minimum: ["none", "amount", "items"],
+} as const;
+
 const pick = <T extends string>(value: unknown, choices: readonly T[], fallback: T): T =>
   choices.includes(value as T) ? value as T : fallback;
 
@@ -125,14 +134,14 @@ export function draftFrom(values: Record<string, unknown>, base: Draft = blankDr
   const field = (key: keyof Draft) => has(key) ? text(values[key]) : base[key] as string;
   return {
     code: field("code"),
-    discount: has("discount") ? pick(values.discount, ["percent", "order", "each", "none"], "percent") : base.discount,
+    discount: has("discount") ? pick(values.discount, RULE_CHOICES.discount, "percent") : base.discount,
     percent: field("percent"),
     dollars: field("dollars"),
     freeShipping: flag("freeShipping"),
-    appliesTo: has("appliesTo") ? pick(values.appliesTo, ["all", "products", "categories"], "all") : base.appliesTo,
+    appliesTo: has("appliesTo") ? pick(values.appliesTo, RULE_CHOICES.appliesTo, "all") : base.appliesTo,
     ids: has("ids") ? draftIds(values.ids) : base.ids,
     excludeSale: flag("excludeSale"),
-    minimum: has("minimum") ? pick(values.minimum, ["none", "amount", "items"], "none") : base.minimum,
+    minimum: has("minimum") ? pick(values.minimum, RULE_CHOICES.minimum, "none") : base.minimum,
     minimumDollars: field("minimumDollars"),
     minimumItems: field("minimumItems"),
     startsOn: field("startsOn"),
@@ -151,7 +160,7 @@ const CODE = /^[A-Za-z0-9_-]+$/;
 export const isCheckoutCode = (code: string): boolean => CODE.test(code);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
-export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt">;
+export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt" | "lastUpsert">;
 
 /**
  * A draft as the coupon's terms in the store's time zone, or what to fix in plain words. A blank first day starts

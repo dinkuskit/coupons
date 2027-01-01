@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
-import { owner, store, storeCode } from "./store.mjs";
+import { approvedSave } from "./approval.mjs";
+import { store, storeCode } from "./store.mjs";
 
 const call = (ctx, path, route) => plugin.routes[path].handler(route, ctx);
 const pay = (ctx, cart, email, codes = ["SAVE"]) => call(ctx, "checkout/answer", storeCode({
   cart, email, codes, hold: true, lines: [{ item: "pack", price: "2000", quantity: 1 }],
 }));
 async function save(ctx, options) {
-  const result = await call(ctx, "tools/save", owner({ code: "SAVE", discount: "order", dollars: "5", ...options }));
+  const result = await approvedSave(ctx, { code: "SAVE", discount: "order", dollars: "5", ...options });
   assert.equal(result.saved, true);
   return result.coupon;
 }

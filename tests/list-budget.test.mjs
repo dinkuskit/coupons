@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { couponListFixture, queryMeter } from "./list-budget-fixture.mjs";
 import { owner } from "./store.mjs";
 
@@ -49,7 +50,7 @@ test("Admin more page of 20 coupons on a 45-coupon store completes within 24 cal
   const { ctx } = await couponListFixture(plugin);
   for (let index = 27; index <= 45; index++) {
     const code = `TRAIL${String(index).padStart(2, "0")}`;
-    const result = await plugin.routes["tools/save"].handler(owner({ code, discount: "percent", percent: "10", limit: "8" }), ctx);
+    const result = await approvedSave(ctx, { code, discount: "percent", percent: "10", limit: "8" });
     assert.equal(result.saved, true);
     const row = await ctx.storage.coupons.get(result.coupon.id);
     await ctx.storage.coupons.put(result.coupon.id, { ...row, createdAt: new Date(Date.UTC(2026, 0, index)).toISOString() });

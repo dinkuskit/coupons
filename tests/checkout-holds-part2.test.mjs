@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { assertPlainPrototypes, courier, lines, owner, store, storeCode } from "./store.mjs";
 
 const routes = plugin.routes;
@@ -10,7 +11,7 @@ const pin = (ctx, input) => routes["holds/pin"].handler(storeCode(input), ctx);
 const releaseHold = (ctx, input) => routes["holds/release"].handler(storeCode(input), ctx);
 const ask = (ctx, input) => routes["checkout/answer"].handler(storeCode({ cart: "cart-p2", lines: lines(), ...input }), ctx);
 const save = async (ctx, fields) => {
-  const done = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  const done = await approvedSave(ctx, { discount: "percent", percent: "10", ...fields });
   assert.equal(done.saved, true, JSON.stringify(done.problems));
   return done.coupon;
 };
@@ -283,7 +284,7 @@ test("D9 + Blocker #2: generation fencing, supersession prohibition, STALE_GENER
   assertPlainPrototypes(ctx.storage.guesses.rows.get(dholdKey("order:fence"))?.data);
 });
 
-test("6-code linked CartEnvelope (h1.) pin, release, and courier/inbox consumption fit strictly within 30 bridge calls", async () => {
+test("6-code linked CartEnvelope (h1.) pin, release, and courier/inbox consumption fit strictly within 30 bridge calls", async t => {
   const ctx = store();
   const coupons = [];
   for (let i = 1; i <= 5; i++) {
@@ -340,6 +341,7 @@ test("6-code linked CartEnvelope (h1.) pin, release, and courier/inbox consumpti
   assert.equal(settledB.moved, true);
   assert.ok(inboxMeter.calls <= 28, `6-code linked inbox settlement used ${inboxMeter.calls} calls`);
   assert.equal(ctx.storage.holds.rows.size, 0);
+  t.diagnostic(`6-code linked hold: pin=${pinMeter.calls}, release=${relMeter.calls}, settlement=${inboxMeter.calls}`);
   assert.equal((await counts(ctx, coupons[0].id)).used, 1);
 
   await assert.rejects(
@@ -739,7 +741,7 @@ test("P1 #4 & #5 regressions: unlinked/Part-1-linked dkh1 marks consumed on h1/h
   }
 });
 
-test("P1 #6 regression: 6-code legacy h_ linked pin failure on coupon #6 rolls back cleanly <= 30 bridge calls with zero dangling state", async () => {
+test("P1 #6 regression: 6-code legacy h_ linked pin failure on coupon #6 rolls back cleanly <= 30 bridge calls with zero dangling state", async t => {
   const ctx = store();
   const coupons = [];
   for (let i = 1; i <= 5; i++) {
@@ -778,6 +780,7 @@ test("P1 #6 regression: 6-code legacy h_ linked pin failure on coupon #6 rolls b
   );
   ctx.storage.holds.getVersioned = origGetV;
   assert.ok(m.calls <= 30, `6-code legacy rollback used ${m.calls} calls`);
+  t.diagnostic(`6-code legacy rollback: ${m.calls} calls`);
   assert.equal(ctx.storage.guesses.rows.has(dholdKey("order:l6f")), false, "pendingLink placeholder must be cleaned up");
   for (const row of ctx.storage.holds.rows.values()) {
     assert.equal(row.data.pinned, undefined, "all 5 frozen legacy rows must be rolled back");

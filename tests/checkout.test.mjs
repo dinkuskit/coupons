@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
 const save = async (ctx, fields) => {
-  const done = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  const done = await approvedSave(ctx, { discount: "percent", percent: "10", ...fields });
   assert.equal(done.saved, true, JSON.stringify(done.problems));
   return done.coupon;
 };
@@ -64,7 +65,7 @@ test("sale items are discounted unless the coupon excludes them; a minimum count
 test("a turned-off code answers exactly like a code that does not exist", async () => {
   const ctx = store();
   const coupon = await save(ctx, { code: "GONE" });
-  await routes["tools/turn"].handler(owner({ id: coupon.id, on: false }), ctx);
+  await approvedSave(ctx, { id: coupon.id, version: coupon.version, on: false });
   const off = await ask(ctx, { codes: ["GONE"] });
   const none = await ask(ctx, { codes: ["NOPE"], cart: "cart-2" });
   assert.deepEqual(off.codes[0], { ...none.codes[0], code: "GONE" });

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
@@ -18,7 +19,7 @@ const workerdStorage = (storage) => new Proxy(Object.create(null), {
   deleteProperty: (_target, prop) => { delete storage[prop]; return true; },
 });
 const inbox = (ctx, input) => routes["courier/inbox"].handler(courier(input), { ...ctx, storage: workerdStorage(ctx.storage) });
-const save = async (ctx, fields) => (await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx)).coupon;
+const save = async (ctx, fields) => (await approvedSave(ctx, { discount: "percent", percent: "10", ...fields })).coupon;
 const BOOKMARK_KEY = "courier:after:dinkus-commerce:order.paid";
 const PARTIAL_KEY = `${BOOKMARK_KEY}:partial`;
 /** The SHA-256 hex fingerprint the inbox stores for a finished prefix (or full page for legacy cursors). */
@@ -101,7 +102,7 @@ test("a payment after the hold lapsed still counts, even over the limit, and a r
   for (const row of ctx.storage.holds.rows.values()) row.data.until = new Date(Date.now() - 1).toISOString();
   const second = await routes["checkout/answer"].handler(storeCode({ cart: "b", codes: ["LAST"], lines: lines(), hold: true }), ctx);
   assert.equal(second.codes[0].ok, true);
-  await routes["tools/save"].handler(owner({ id: coupon.id, version: 1, code: "RENAMED" }), ctx);
+  await approvedSave(ctx, { id: coupon.id, version: 1, code: "RENAMED" });
   await inbox(ctx, { op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items: [
     paid("order-b", [{ from: "dinkus-coupons", ref: second.answer.ref, codes: ["LAST"] }]),
     paid("order-a", [{ from: "dinkus-coupons", ref: first.answer.ref, codes: ["LAST"] }]),

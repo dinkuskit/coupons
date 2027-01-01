@@ -52,9 +52,13 @@ ledger (`coupons-plugin-home-20261124` and the decisions beside it) and in
   (dinkuskit/courier), counts a use once per order and coupon.
 - Every route is private. The checkout doors and the courier inbox refuse any
   call with a signed-in person (`STORE_ONLY`, `COURIER_ONLY`); the admin page
-  and the agent (MCP) tools are for Administrators. The plugin asks for no
-  capability and no network host; `scripts/check-registry-bundle.mjs` fails
-  the build if that changes.
+  is for Administrators. Under `coupons-native-mcp-20270101`, Editors and
+  Administrators can inspect coupon rules and counts with `coupons_list`
+  and `coupons_show` without mutation. `coupons_upsert` requires an
+  Administrator, independent short-lived signed human approval, atomic
+  revision CAS and durable idempotency. No unsigned agent writes. The
+  plugin asks for no capability and no network host; the build checks this
+  in `scripts/check-registry-bundle.mjs`.
 - The rule set is the giants' shared set in `coupons-v1-settings-20261124`,
   combined Shopify's way (`coupons-combining-20261124`). Buy X get Y,
   automatic discounts, customer groups, store credit, gift cards, loyalty and

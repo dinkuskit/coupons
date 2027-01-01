@@ -249,14 +249,72 @@ tick; it never skips an unsaved use to move the bookmark.
 
 The Coupons page (Administrators) lists coupons with their uses, creates and
 edits them, and turns them on and off; it warns when the courier has not come
-by, because uses are counted only then. EmDash's agent tools
-`list_coupons`, `get_coupon`, `save_coupon` and `turn_coupon` use private
-routes with the same permission and take the same field names as the form.
-Dollar amounts (`dollars` and `minimumDollars`) are US dollars such as
-`12.50` or `$1,200.50`: commas are allowed only as thousands separators, so a
-malformed amount such as `0,25` is refused and nothing is saved. Amounts
-already saved as whole cents are read back unchanged.
+by, because uses are counted only then. Dollar amounts (`dollars` and
+`minimumDollars`) are US dollars such as `12.50` or `$1,200.50`: commas are
+allowed only as thousands separators. Amounts already saved as whole cents
+are read back unchanged.
 
-A timer every 5 minutes deletes ended holds and finished guess counts, so a
-store's history stays bounded: one row per coupon, one per paid use, and short-
-lived holds and guess counts.
+### Native MCP (`coupons-native-mcp-20270101`)
+
+This decision supersedes `coupons-agent-tools-20261124` for agent access.
+Review the new tool set and enable it in EmDash; the old unsigned save and
+toggle routes are removed, not aliases. EmDash prefixes tool names with `dinkus-coupons__`.
+All three routes are private JSON POSTs. The human admin page is unchanged.
+
+| Tool | Route / permission | Contract |
+| --- | --- | --- |
+| `coupons_list` | `tools/list` · `plugins:read` | Editors and Administrators. Pass `{}` or the previous `cursor`. Newest first, 12 per page, store `timeZone` even on an empty page. |
+| `coupons_show` | `tools/get` · `plugins:read` | Editors and Administrators. Pass exactly one `id` or `code`. |
+| `coupons_upsert` | `tools/upsert` · `plugins:manage` | Administrator plus independent approval. Create with `version: 0` and no `id`; edit with the `id` and positive `version` just read. |
+
+Reads return the code, id, version, enabled flag, status (`active`, `scheduled`,
+`expired` or `disabled`), rule `fields`, readable `terms`, time zone, paid
+non-test `used` count and live `held` count. They do not redeem, reserve,
+sweep, or return orders, shopper identifiers or internal receipts. A full
+page costs 26 storage/KV calls; one detail costs four. An Editor gets HTTP
+403 at the write route. The MCP transport reports permission failures as
+tool errors inside JSON-RPC, not an HTTP status for the whole session.
+
+### Enabling human-approved writes
+
+Writes are off until the store provisions a dedicated P-256 **public** key
+in this plugin's KV at `state:coupons:approval-p256` (uncompressed SEC1 point,
+`04` followed by 128 lowercase hex digits). Provision out of band, not via
+MCP. Rotate or remove the key to invalidate outstanding approvals. The store
+must supply a separate signer that authenticates a human, displays the exact
+change and target store, and signs only after confirmation. Never give an
+agent or the plugin the private key. No signer or provisioning endpoint is
+bundled here.
+
+Send `id` and `version` as above, a nonempty `rule` with the form fields
+(`ids` is an array), the reviewed `timeZone`, a fresh store-wide
+`idempotencyKey` (16–128 ASCII letters, digits, `_` or `-`) and
+`approval: { issuedAt, expiresAt, signature }`. Edits keep omitted fields;
+`on` explicitly enables or disables. Times are integer Unix seconds, valid
+from issue until **before** expiry, at most five minutes apart. The signer
+uses ECDSA/SHA-256 with a 64-byte raw `r || s` signature in lowercase hex.
+Sign the UTF-8 bytes of the following compact JSON, with the requesting
+Administrator's host-attested id and the store's exact `ctx.site.url`:
+
+```js
+const operation = ["dinkus-coupons/coupons_upsert/v1", siteUrl, actorId,
+  id ?? null, version, idempotencyKey, timeZone,
+  Object.keys(rule).sort().map(key => [key, rule[key]])];
+const message = JSON.stringify([operation, issuedAt, expiresAt]);
+```
+
+A verified but expired approval needs human review and reapproval. Missing
+keys, invalid signatures and unauthorized callers get no expiry information.
+Success returns `{ saved: true, coupon: { id, version } }`; use `coupons_show`
+for current state. A validation problem returns `saved: false`. On a conflict,
+read again and get approval with a new key for the revised operation.
+
+If the response is lost, retry the **same** operation and key (renew approval
+if necessary). A KV claim binds the key to the operation digest, even during
+an interrupted write. A create derives its stable id from the key. The
+coupon storage revision CAS commits the rule and its receipt together. UI
+edits keep the marker; before a later agent edit replaces it, the prior
+result is archived in its KV claim. Thus a retry returns the original id
+and version even after further edits, without keeping an unbounded receipt
+array on a checkout row. Claims and receipts are durable, not sweep targets.
+The five-minute sweep continues to clean ended holds and guess counts.

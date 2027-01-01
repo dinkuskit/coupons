@@ -3,16 +3,21 @@ import { couponsAdmin } from "./admin.js";
 import { answerCheckout, capabilitiesHold, pinHold, releaseCheckout, releaseHold } from "./checkout.js";
 import { courierInbox } from "./inbox.js";
 import { sweep } from "./store.js";
-import { getTool, listTool, mcp, saveTool, turnTool } from "./tools.js";
+import { getTool, listTool, mcp } from "./tools.js";
+import { upsertTool } from "./upsert.js";
 
 export const SWEEP_TASK = "sweep";
 export const SWEEP_SCHEDULE = "*/5 * * * *";
+
+function privatePost<T>(handler: T, permission: "plugins:read" | "plugins:manage" = "plugins:manage") {
+  return { public: false, permission, methods: ["POST" as const], handler };
+}
 
 /**
  * DinkusKit Coupons: discount codes shoppers type at checkout, kept in the store's own database.
  * The store's own checkout code asks `checkout/answer` and hands the answer to Commerce's add-ons door;
  * Commerce's paid news, carried by the store's courier, counts each use. Owners use the Coupons page, and
- * agents the same routes through EmDash's MCP tools.
+ * agents use private EmDash MCP routes.
  */
 const plugin = {
   hooks: {
@@ -25,19 +30,18 @@ const plugin = {
     },
   },
   routes: {
-    admin: { public: false, permission: "plugins:manage", methods: ["POST"], handler: couponsAdmin },
+    admin: privatePost(couponsAdmin),
     // The store's own code only (commerce-addons-door-20261124): private, and each refuses any signed-in caller.
-    "checkout/answer": { public: false, permission: "plugins:manage", methods: ["POST"], handler: answerCheckout },
-    "checkout/release": { public: false, permission: "plugins:manage", methods: ["POST"], handler: releaseCheckout },
-    "holds/capabilities": { public: false, permission: "plugins:manage", methods: ["POST"], handler: capabilitiesHold },
-    "holds/pin": { public: false, permission: "plugins:manage", methods: ["POST"], handler: pinHold },
-    "holds/release": { public: false, permission: "plugins:manage", methods: ["POST"], handler: releaseHold },
-    "courier/inbox": { public: false, permission: "plugins:manage", methods: ["POST"], handler: courierInbox },
-    // EmDash's agent tools, for Administrators (coupons-agent-tools-20261124).
-    "tools/list": { public: false, permission: "plugins:manage", methods: ["POST"], handler: listTool },
-    "tools/get": { public: false, permission: "plugins:manage", methods: ["POST"], handler: getTool },
-    "tools/save": { public: false, permission: "plugins:manage", methods: ["POST"], handler: saveTool },
-    "tools/turn": { public: false, permission: "plugins:manage", methods: ["POST"], handler: turnTool },
+    "checkout/answer": privatePost(answerCheckout),
+    "checkout/release": privatePost(releaseCheckout),
+    "holds/capabilities": privatePost(capabilitiesHold),
+    "holds/pin": privatePost(pinHold),
+    "holds/release": privatePost(releaseHold),
+    "courier/inbox": privatePost(courierInbox),
+    // EmDash checks the route permission before dispatch; each handler also checks the caller.
+    "tools/list": privatePost(listTool, "plugins:read"),
+    "tools/get": privatePost(getTool, "plugins:read"),
+    "tools/upsert": privatePost(upsertTool),
   },
   // Plain JSON Schema, which EmDash's build accepts as well as Zod.
   mcp: mcp as unknown as SandboxedPlugin["mcp"],
