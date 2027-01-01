@@ -1,6 +1,6 @@
 import type { SandboxedPlugin } from "emdash/plugin";
 import { couponsAdmin } from "./admin.js";
-import { answerCheckout, pinHold, releaseCheckout, releaseHold } from "./checkout.js";
+import { answerCheckout, capabilitiesHold, pinHold, releaseCheckout, releaseHold } from "./checkout.js";
 import { courierInbox } from "./inbox.js";
 import { sweep } from "./store.js";
 import { getTool, listTool, mcp, saveTool, turnTool } from "./tools.js";
@@ -29,6 +29,7 @@ const plugin = {
     // The store's own code only (commerce-addons-door-20261124): private, and each refuses any signed-in caller.
     "checkout/answer": { public: false, permission: "plugins:manage", methods: ["POST"], handler: answerCheckout },
     "checkout/release": { public: false, permission: "plugins:manage", methods: ["POST"], handler: releaseCheckout },
+    "holds/capabilities": { public: false, permission: "plugins:manage", methods: ["POST"], handler: capabilitiesHold },
     "holds/pin": { public: false, permission: "plugins:manage", methods: ["POST"], handler: pinHold },
     "holds/release": { public: false, permission: "plugins:manage", methods: ["POST"], handler: releaseHold },
     "courier/inbox": { public: false, permission: "plugins:manage", methods: ["POST"], handler: courierInbox },

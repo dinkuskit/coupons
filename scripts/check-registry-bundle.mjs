@@ -21,7 +21,7 @@ if (manifest.id !== "dinkus-coupons") throw new Error(`unexpected plugin id ${ma
 // (commerce-addons-door-20261124), and the courier and agent tools use private routes too.
 const open = manifest.routes.filter(route => route.public).map(route => route.name);
 if (open.length) throw new Error(`the Coupons plugin has no public routes, found: ${open.join()}`);
-for (const name of ["admin", "checkout/answer", "checkout/release", "holds/pin", "holds/release", "courier/inbox", "tools/list", "tools/get", "tools/save", "tools/turn"]) {
+for (const name of ["admin", "checkout/answer", "checkout/release", "holds/capabilities", "holds/pin", "holds/release", "courier/inbox", "tools/list", "tools/get", "tools/save", "tools/turn"]) {
   const route = manifest.routes.find(entry => entry.name === name);
   if (!route || route.permission !== "plugins:manage") throw new Error(`${name} must be a private route with the plugins:manage permission`);
 }

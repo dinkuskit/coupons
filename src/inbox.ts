@@ -1,6 +1,14 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { ADDON, HOLD_MS, PluginRouteError } from "./checkout.js";
 import {
+  deterministicHoldKey,
+  findDeterministicSlot,
+  isDeterministicHoldRecord,
+  markDeterministicHoldConsumed,
+  MAX_DETERMINISTIC_HOLD_REF_LENGTH,
+  parseDeterministicCheckoutHoldRef,
+} from "./holds.js";
+import {
   cartEnvelopeKey,
   db,
   emailKey,
@@ -71,7 +79,7 @@ export function paidUse(item: unknown): { order: string; email?: string; test: b
     ...(text(data.email, 254) ? { email: data.email } : {}),
     // An order is a test order unless Commerce says otherwise.
     test: data.test !== false,
-    ...(text(mine.ref, 200) ? { ref: mine.ref } : {}),
+    ...(text(mine.ref, MAX_DETERMINISTIC_HOLD_REF_LENGTH) ? { ref: mine.ref } : {}),
     codes,
   };
 }
@@ -191,6 +199,63 @@ async function writeUsesFromSnapshot(
 
 const LEGACY_SETTLE_MARKER_TTL_MS = 2 * HOLD_MS;
 
+async function consumeDeterministicHold(
+  ctx: PluginContext,
+  params: Parameters<typeof markDeterministicHoldConsumed>[1],
+): Promise<{ linkedHoldRef: string | null }> {
+  try {
+    return await markDeterministicHoldConsumed(ctx, params);
+  } catch (error) {
+    if (error instanceof PluginRouteError && error.code === "CONTENTION") {
+      throw new TransientSettlementError("CAS contention marking deterministic hold consumed.");
+    }
+    throw error;
+  }
+}
+
+async function releaseLinkedRefOnReflessSettle(
+  ctx: PluginContext,
+  orderId: string,
+  linkedHoldRef: string,
+  at: string,
+  nowMs: number,
+): Promise<void> {
+  const { guesses, holds } = db(ctx);
+  const parsed = parseHoldRef(linkedHoldRef);
+  if (parsed) {
+    const cartKey = cartEnvelopeKey(parsed.cartHash);
+    const snap = await guesses.getVersioned(cartKey);
+    if (!snap || !isCartEnvelope(snap.value)) return;
+    const env = snap.value;
+    if (env.phase === "idle" || env.generation !== parsed.generation || env.currentRef !== linkedHoldRef) return;
+    if (env.owner && env.owner.orderId !== orderId) return;
+    const rowIds = [...new Set([
+      ...envelopeRowIds(linkedHoldRef, env.couponSnapshot),
+      ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+      ...pendingCleanupOf(env),
+    ])];
+    if (rowIds.length) await holds.deleteMany(rowIds);
+    await guesses.compareAndSet(cartKey, snap.revision, toIdleEnvelope(env, nowMs));
+    return;
+  }
+  const legacyCoupons = parseLegacyHoldRef(linkedHoldRef);
+  if (!legacyCoupons) return;
+  const page = await holds.query({ where: { ref: linkedHoldRef }, limit: 20 });
+  const base = Number.isNaN(Date.parse(at)) ? nowMs : Date.parse(at);
+  await guesses.put(await legacyMarkerKey(linkedHoldRef), {
+    wrong: 0,
+    blocked: false,
+    until: new Date(base + LEGACY_SETTLE_MARKER_TTL_MS).toISOString(),
+    marker: { state: "settled", orderId, at },
+  });
+  for (const { id } of page.items) {
+    const current = await holds.getVersioned(id);
+    if (current?.value.ref === linkedHoldRef && (!current.value.pinned || current.value.pinned.orderId === orderId)) {
+      await holds.compareAndDelete(id, current.revision);
+    }
+  }
+}
+
 async function settleLegacyOrder(
   ctx: PluginContext,
   use: NonNullable<ReturnType<typeof paidUse>>,
@@ -201,12 +266,16 @@ async function settleLegacyOrder(
   progress: Progress,
   rKey: string,
   receiptSnap: { value: GuessDoc; revision: string } | null,
+  refOverride?: string,
+  deterministicMeta?: { generation: number; holdRef: string } | null,
 ): Promise<void> {
   const { guesses, holds, uses } = db(ctx);
-  const ref = use.ref!;
+  const ref = refOverride ?? use.ref!;
+  const receiptRef = use.ref ?? ref;
   // 1. Inspect any live legacy holds BEFORE writing uses so foreign pinned holds or email mismatches quarantine cleanly.
   const page = await holds.query({ where: { ref }, limit: 20 });
   let hasPinned = false;
+  let linkedDet = deterministicMeta ?? null;
   for (const { data } of page.items) {
     if (data.pinned && data.pinned.orderId !== use.order) {
       throw new DeterministicMismatchError("owner_mismatch", `Legacy hold belongs to order ${data.pinned.orderId}, not ${use.order}.`);
@@ -214,7 +283,12 @@ async function settleLegacyOrder(
     if (data.email !== undefined && data.email !== (emailHash ?? null)) {
       throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match legacy held email.");
     }
-    if (data.pinned) hasPinned = true;
+    if (data.pinned) {
+      hasPinned = true;
+      if (!linkedDet && data.pinned.deterministicRef) {
+        linkedDet = { holdRef: data.pinned.deterministicRef, generation: data.pinned.deterministicGeneration ?? 0 };
+      }
+    }
   }
 
   // 2. Verify coupon IDs named in the legacy ref exist (cached across the batch so tall upgrades stay within Gate(30)).
@@ -260,12 +334,24 @@ async function settleLegacyOrder(
     }
   }
 
+  if (linkedDet || hasPinned || !use.test || page.items.length === 0) {
+    await consumeDeterministicHold(ctx, {
+      orderId: use.order,
+      generation: linkedDet?.generation ?? null,
+      holdRef: linkedDet?.holdRef ?? null,
+      linkedHoldRef: ref,
+      operationKey: use.order,
+      committedAt: at,
+    });
+  }
+
   // 5. Persist completion receipt so future replays and holds/release see settled: true in O(1).
   const receipt: ReceiptRecord = {
     kind: "receipt",
     completed: true,
     orderId: use.order,
-    ref,
+    ref: receiptRef,
+    ...(ref !== receiptRef ? { linkedHoldRef: ref } : {}),
     ...(emailHash ? { emailHash } : {}),
     test: use.test,
     couponIds: validIds,
@@ -276,16 +362,169 @@ async function settleLegacyOrder(
   if (!recCas.applied) throw new TransientSettlementError("CAS contention writing legacy completion receipt.");
 }
 
+async function settleCartEnvelopeOrder(
+  ctx: PluginContext,
+  use: NonNullable<ReturnType<typeof paidUse>>,
+  targetRef: string,
+  parsed: { cartHash: string; generation: number },
+  emailHash: string | undefined,
+  at: string,
+  nowMs: number,
+  progress: Progress,
+  rKey: string,
+  receiptSnap: { value: GuessDoc; revision: string } | null,
+  deterministicMeta: { generation: number; holdRef: string } | null,
+): Promise<void> {
+  const { guesses, holds } = db(ctx);
+  const receiptRef = use.ref ?? targetRef;
+  const cartKey = cartEnvelopeKey(parsed.cartHash);
+  const envSnap = await guesses.getVersioned(cartKey);
+  const liveEnv = envSnap && isCartEnvelope(envSnap.value) ? envSnap.value : null;
+  const matchesLiveEnv = Boolean(
+    liveEnv && liveEnv.generation === parsed.generation && liveEnv.currentRef === targetRef && liveEnv.phase !== "idle",
+  );
+
+  if (!matchesLiveEnv) {
+    // Late payment after expiry+sweep, replacement, or release: resolve from immutable per-ref snap:<ref>
+    // without ever modifying CartEnvelope or any newer generation's capacity rows.
+    const snapDoc = await guesses.get(holdSnapshotKey(targetRef));
+    if (
+      !snapDoc ||
+      !isHoldSnapshotRecord(snapDoc) ||
+      snapDoc.ref !== targetRef ||
+      snapDoc.cartHash !== parsed.cartHash ||
+      snapDoc.generation !== parsed.generation ||
+      !snapDoc.couponSnapshot.length
+    ) {
+      throw new DeterministicMismatchError("missing_hold", "No CartEnvelope or hold snapshot found for paid order ref.");
+    }
+    if (snapDoc.emailHash !== null && snapDoc.emailHash !== (emailHash ?? null)) {
+      throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match held email.");
+    }
+    const couponIds = await writeUsesFromSnapshot(ctx, snapDoc.couponSnapshot, use.order, emailHash, use.test, at, progress);
+    const deadRowIds = envelopeRowIds(targetRef, snapDoc.couponSnapshot);
+    if (deadRowIds.length) await holds.deleteMany(deadRowIds);
+
+    if (deterministicMeta || !use.test) {
+      await consumeDeterministicHold(ctx, {
+        orderId: use.order,
+        generation: deterministicMeta?.generation ?? null,
+        holdRef: deterministicMeta?.holdRef ?? null,
+        linkedHoldRef: targetRef,
+        operationKey: use.order,
+        committedAt: at,
+      });
+    }
+
+    const receipt: ReceiptRecord = {
+      kind: "receipt",
+      completed: true,
+      orderId: use.order,
+      ref: receiptRef,
+      ...(targetRef !== receiptRef ? { linkedHoldRef: targetRef } : {}),
+      ...(emailHash ? { emailHash } : {}),
+      test: use.test,
+      couponIds,
+      couponSnapshot: snapDoc.couponSnapshot,
+      at,
+      until: PINNED_UNTIL,
+    };
+    const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
+    if (!recCas.applied) throw new TransientSettlementError("CAS contention writing late completion receipt.");
+    return;
+  }
+
+  const env = liveEnv!;
+  if (env.phase === "pinning") {
+    if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil)) {
+      throw new TransientSettlementError("Active foreign pinning lease in progress.");
+    }
+  } else if (env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") {
+    if (env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
+      throw new TransientSettlementError("Active transitional lease in progress.");
+    }
+  } else if (env.phase === "settling") {
+    if (env.owner && env.owner.orderId !== use.order) {
+      throw new DeterministicMismatchError("owner_mismatch", `Hold belongs to order ${env.owner.orderId}, not ${use.order}.`);
+    }
+  }
+
+  if (env.owner && env.owner.orderId !== use.order) {
+    throw new DeterministicMismatchError("owner_mismatch", `Hold belongs to order ${env.owner.orderId}, not ${use.order}.`);
+  }
+  if (env.emailHash !== null && env.emailHash !== (emailHash ?? null)) {
+    throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match held email.");
+  }
+  if (!env.couponSnapshot.length) {
+    throw new DeterministicMismatchError("missing_hold", "Held CartEnvelope has empty couponSnapshot.");
+  }
+
+  const settleNonce = newNonce();
+  const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
+  const settlingEnv: CartEnvelope = {
+    ...env,
+    phase: "settling",
+    nonce: settleNonce,
+    leaseUntil,
+    owner: env.owner ?? { orderId: use.order },
+    abortTarget: undefined,
+    until: leaseUntil,
+  };
+  const claimed = await guesses.compareAndSet(cartKey, envSnap!.revision, settlingEnv);
+  if (!claimed.applied) {
+    throw new TransientSettlementError("CAS contention claiming settling on CartEnvelope.");
+  }
+
+  const couponIds = await writeUsesFromSnapshot(ctx, env.couponSnapshot, use.order, emailHash, use.test, at, progress);
+  const rowIds = [...new Set([
+    ...envelopeRowIds(targetRef, env.couponSnapshot),
+    ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
+    ...pendingCleanupOf(env),
+  ])];
+  if (rowIds.length) await holds.deleteMany(rowIds);
+
+  const detRef = deterministicMeta?.holdRef ?? env.owner?.deterministicRef ?? null;
+  const detGen = deterministicMeta?.generation ?? env.owner?.deterministicGeneration ?? null;
+  if (detRef !== null || env.owner !== null || !use.test) {
+    await consumeDeterministicHold(ctx, {
+      orderId: use.order,
+      generation: detGen,
+      holdRef: detRef,
+      linkedHoldRef: targetRef,
+      operationKey: use.order,
+      committedAt: at,
+    });
+  }
+
+  const receipt: ReceiptRecord = {
+    kind: "receipt",
+    completed: true,
+    orderId: use.order,
+    ref: receiptRef,
+    ...(targetRef !== receiptRef ? { linkedHoldRef: targetRef } : {}),
+    ...(emailHash ? { emailHash } : {}),
+    test: use.test,
+    couponIds,
+    couponSnapshot: env.couponSnapshot,
+    at,
+    until: PINNED_UNTIL,
+  };
+  const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
+  if (!recCas.applied) throw new TransientSettlementError("CAS contention writing completion receipt.");
+
+  const idleCas = await guesses.compareAndSet(cartKey, claimed.revision, toIdleEnvelope(env, nowMs));
+  if (!idleCas.applied) throw new TransientSettlementError("CAS contention clearing settling envelope to idle.");
+}
+
 /**
  * Settles one paid order:
  * - Checks receipt first (`D13`, Blocker #5): matching hits finalize any lingering `settling -> idle` envelope
  *   without touching newer generations; conflicting payloads quarantine (`receipt_conflict`).
- * - Ref-backed orders validate exact `(generation, ref)`, `owner.orderId`, and `emailHash` against `CartEnvelope`,
- *   or resolve legitimate late payments after expiry/sweep/replacement/release via immutable `snap:<ref>` without
- *   touching any newer generation's capacity rows or `CartEnvelope`. Pre-upgrade `h_` refs settle via the legacy handler.
+ * - Ref-backed orders (`dkh1:coupon:...`, `h1...`, and legacy `h_...`) validate ownership, generation fencing,
+ *   and `emailHash`, settle capacity rows, and atomically mark any linked/matching deterministic hold `consumed`.
  * - Ref-less orders resolve codes to an immutable snapshot first (`D12`), checkpoint over-limit reconciliation
  *   across ticks when queries overflow, record an explicit anomaly on over-limit consumption, persist `uses`,
- *   and finalize the standardized empty-ref receipt.
+ *   mark any active deterministic hold `consumed`, and finalize the completion receipt.
  */
 async function settleOrder(
   ctx: PluginContext,
@@ -307,13 +546,40 @@ async function settleOrder(
       throw new DeterministicMismatchError("receipt_conflict", "Receipt payload mismatch on replay.");
     }
     if (use.ref) {
-      const parsed = parseHoldRef(use.ref);
+      let targetHoldRef: string | null = null;
+      let parsed = parseHoldRef(use.ref);
       if (parsed) {
+        targetHoldRef = use.ref;
+      } else {
+        const parsedDhold = parseDeterministicCheckoutHoldRef(use.ref);
+        if (parsedDhold && parsedDhold.orderId === use.order) {
+          let candidate: string | null = typeof receiptSnap.value.linkedHoldRef === "string"
+            ? receiptSnap.value.linkedHoldRef
+            : null;
+          if (candidate === null) {
+            const dSnap = await guesses.get(await deterministicHoldKey(use.order, "coupon"));
+            const existingDhold = isDeterministicHoldRecord(dSnap) ? dSnap : null;
+            const slot = findDeterministicSlot(existingDhold, parsedDhold.generation);
+            const pendingLink = existingDhold?.pendingLinks?.find(p => p.generation === parsedDhold.generation);
+            candidate = slot?.linkedHoldRef ?? pendingLink?.linkedHoldRef ?? null;
+          }
+          if (candidate) {
+            parsed = parseHoldRef(candidate);
+            if (parsed) targetHoldRef = candidate;
+          }
+        }
+      }
+      if (parsed && targetHoldRef) {
         const cartKey = cartEnvelopeKey(parsed.cartHash);
         const envSnap = await guesses.getVersioned(cartKey);
         if (envSnap && isCartEnvelope(envSnap.value)) {
           const env = envSnap.value;
-          if (env.phase === "settling" && env.generation === parsed.generation && env.currentRef === use.ref) {
+          if (
+            env.phase === "settling" &&
+            env.generation === parsed.generation &&
+            env.currentRef === targetHoldRef &&
+            (!env.owner || env.owner.orderId === use.order)
+          ) {
             const pending = pendingCleanupOf(env);
             if (pending.length) await holds.deleteMany(pending);
             const idle = await guesses.compareAndSet(cartKey, envSnap.revision, toIdleEnvelope(env, nowMs));
@@ -325,140 +591,73 @@ async function settleOrder(
     return;
   }
 
-  // 2. Ref-backed settlement (D12, D13, D14, Blocker #6, immutable snap:<ref> late recovery, and legacy h_ compatibility).
+  let deterministicTarget: { generation: number; holdRef: string } | null = null;
+
+  // 2. Ref-backed settlement (Part 2 dkh1:coupon:..., Part 1 CartEnvelope h1., and legacy h_ compatibility).
   if (use.ref) {
-    const parsed = parseHoldRef(use.ref);
-    if (!parsed) {
-      const legacyCoupons = parseLegacyHoldRef(use.ref);
-      if (!legacyCoupons) {
-        throw new DeterministicMismatchError("missing_hold", "Malformed hold reference on paid order.");
+    const parsedDhold = parseDeterministicCheckoutHoldRef(use.ref);
+    if (parsedDhold) {
+      if (parsedDhold.orderId !== use.order) {
+        throw new DeterministicMismatchError("owner_mismatch", `Deterministic hold belongs to order ${parsedDhold.orderId}, not ${use.order}.`);
       }
-      await settleLegacyOrder(ctx, use, legacyCoupons, emailHash, at, seen, progress, rKey, receiptSnap);
-      return;
-    }
-    const cartKey = cartEnvelopeKey(parsed.cartHash);
-    const envSnap = await guesses.getVersioned(cartKey);
-    const liveEnv = envSnap && isCartEnvelope(envSnap.value) ? envSnap.value : null;
-    const matchesLiveEnv = Boolean(
-      liveEnv && liveEnv.generation === parsed.generation && liveEnv.currentRef === use.ref && liveEnv.phase !== "idle",
-    );
-
-    if (!matchesLiveEnv) {
-      // Late payment after expiry+sweep, replacement, or release: resolve from immutable per-ref snap:<ref>
-      // without ever modifying CartEnvelope or any newer generation's capacity rows.
-      const snapDoc = await guesses.get(holdSnapshotKey(use.ref));
+      const dSnap = await guesses.get(await deterministicHoldKey(use.order, "coupon"));
+      const existingDhold = isDeterministicHoldRecord(dSnap) ? dSnap : null;
+      const slot = findDeterministicSlot(existingDhold, parsedDhold.generation);
+      const pendingLink = existingDhold?.pendingLinks?.find(p => p.generation === parsedDhold.generation);
       if (
-        !snapDoc ||
-        !isHoldSnapshotRecord(snapDoc) ||
-        snapDoc.ref !== use.ref ||
-        snapDoc.cartHash !== parsed.cartHash ||
-        snapDoc.generation !== parsed.generation ||
-        !snapDoc.couponSnapshot.length
+        existingDhold &&
+        existingDhold.currentGeneration >= 0 &&
+        parsedDhold.generation < existingDhold.currentGeneration &&
+        (!slot || slot.status !== "consumed")
       ) {
-        throw new DeterministicMismatchError("missing_hold", "No CartEnvelope or hold snapshot found for paid order ref.");
+        throw new DeterministicMismatchError("owner_mismatch", "Paid order names a stale checkout hold generation.");
       }
-      if (snapDoc.emailHash !== null && snapDoc.emailHash !== (emailHash ?? null)) {
-        throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match held email.");
+      if (
+        existingDhold &&
+        existingDhold.currentGeneration >= 0 &&
+        existingDhold.status === "pinned" &&
+        parsedDhold.generation !== existingDhold.currentGeneration
+      ) {
+        throw new DeterministicMismatchError("owner_mismatch", "Paid order generation does not match active pinned hold.");
       }
-      const couponIds = await writeUsesFromSnapshot(ctx, snapDoc.couponSnapshot, use.order, emailHash, use.test, at, progress);
-      // Clean up any leftover expired rows keyed strictly to this exact dead ref (disjoint from any newer generation).
-      const deadRowIds = envelopeRowIds(use.ref, snapDoc.couponSnapshot);
-      if (deadRowIds.length) await holds.deleteMany(deadRowIds);
-
-      const receipt: ReceiptRecord = {
-        kind: "receipt",
-        completed: true,
-        orderId: use.order,
-        ref: use.ref,
-        ...(emailHash ? { emailHash } : {}),
-        test: use.test,
-        couponIds,
-        couponSnapshot: snapDoc.couponSnapshot,
-        at,
-        until: PINNED_UNTIL,
-      };
-      const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
-      if (!recCas.applied) throw new TransientSettlementError("CAS contention writing late completion receipt.");
+      deterministicTarget = { generation: parsedDhold.generation, holdRef: use.ref };
+      const linkedHoldRef = slot?.linkedHoldRef ?? pendingLink?.linkedHoldRef ?? null;
+      if (linkedHoldRef) {
+        const linkedParsed = parseHoldRef(linkedHoldRef);
+        if (linkedParsed) {
+          await settleCartEnvelopeOrder(ctx, use, linkedHoldRef, linkedParsed, emailHash, at, nowMs, progress, rKey, receiptSnap, deterministicTarget);
+          return;
+        }
+        const linkedLegacy = parseLegacyHoldRef(linkedHoldRef);
+        if (!linkedLegacy) {
+          throw new DeterministicMismatchError("missing_hold", "Malformed linked hold reference on deterministic hold.");
+        }
+        await settleLegacyOrder(ctx, use, linkedLegacy, emailHash, at, seen, progress, rKey, receiptSnap, linkedHoldRef, deterministicTarget);
+        return;
+      }
+    } else {
+      const parsed = parseHoldRef(use.ref);
+      if (!parsed) {
+        const legacyCoupons = parseLegacyHoldRef(use.ref);
+        if (!legacyCoupons) {
+          throw new DeterministicMismatchError("missing_hold", "Malformed hold reference on paid order.");
+        }
+        await settleLegacyOrder(ctx, use, legacyCoupons, emailHash, at, seen, progress, rKey, receiptSnap);
+        return;
+      }
+      await settleCartEnvelopeOrder(ctx, use, use.ref, parsed, emailHash, at, nowMs, progress, rKey, receiptSnap, null);
       return;
     }
-
-    const env = liveEnv!;
-    if (env.phase === "pinning") {
-      if (!env.leaseUntil || nowMs < Date.parse(env.leaseUntil)) {
-        throw new TransientSettlementError("Active foreign pinning lease in progress.");
-      }
-    } else if (env.phase === "replacing" || env.phase === "releasing" || env.phase === "aborting") {
-      if (env.leaseUntil && nowMs < Date.parse(env.leaseUntil)) {
-        throw new TransientSettlementError("Active transitional lease in progress.");
-      }
-    } else if (env.phase === "settling") {
-      if (env.owner && env.owner.orderId !== use.order) {
-        throw new DeterministicMismatchError("owner_mismatch", `Hold belongs to order ${env.owner.orderId}, not ${use.order}.`);
-      }
-      // Same-order settling takeover is idempotent and recovers immediately from mid-order budget pauses or crashes.
-    }
-
-    if (env.owner && env.owner.orderId !== use.order) {
-      throw new DeterministicMismatchError("owner_mismatch", `Hold belongs to order ${env.owner.orderId}, not ${use.order}.`);
-    }
-    if (env.emailHash !== null && env.emailHash !== (emailHash ?? null)) {
-      throw new DeterministicMismatchError("email_mismatch", "Paid order email does not match held email.");
-    }
-    if (!env.couponSnapshot.length) {
-      throw new DeterministicMismatchError("missing_hold", "Held CartEnvelope has empty couponSnapshot.");
-    }
-
-    const settleNonce = newNonce();
-    const leaseUntil = new Date(nowMs + TRANSITIONAL_LEASE_MS).toISOString();
-    const settlingEnv: CartEnvelope = {
-      ...env,
-      phase: "settling",
-      nonce: settleNonce,
-      leaseUntil,
-      owner: env.owner ?? { orderId: use.order },
-      abortTarget: undefined,
-      until: leaseUntil,
-    };
-    const claimed = await guesses.compareAndSet(cartKey, envSnap!.revision, settlingEnv);
-    if (!claimed.applied) {
-      throw new TransientSettlementError("CAS contention claiming settling on CartEnvelope.");
-    }
-
-    const couponIds = await writeUsesFromSnapshot(ctx, env.couponSnapshot, use.order, emailHash, use.test, at, progress);
-    const rowIds = [...new Set([
-      ...envelopeRowIds(use.ref, env.couponSnapshot),
-      ...envelopeRowIds(env.pendingRef ?? null, env.pendingSnapshot),
-      ...pendingCleanupOf(env),
-    ])];
-    if (rowIds.length) await holds.deleteMany(rowIds);
-
-    const receipt: ReceiptRecord = {
-      kind: "receipt",
-      completed: true,
-      orderId: use.order,
-      ref: use.ref,
-      ...(emailHash ? { emailHash } : {}),
-      test: use.test,
-      couponIds,
-      couponSnapshot: env.couponSnapshot,
-      at,
-      until: PINNED_UNTIL,
-    };
-    const recCas = await guesses.compareAndSet(rKey, receiptSnap?.revision ?? null, receipt);
-    if (!recCas.applied) throw new TransientSettlementError("CAS contention writing completion receipt.");
-
-    const idleCas = await guesses.compareAndSet(cartKey, claimed.revision, toIdleEnvelope(env, nowMs));
-    if (!idleCas.applied) throw new TransientSettlementError("CAS contention clearing settling envelope to idle.");
-    return;
   }
 
-  // 3. Ref-less settlement (Blocker #1, D12, Blocker #5, Blocker #6, and bounded cross-tick checkpointed reconciliation).
+  // 3. Ref-less (and unlinked dkh1:) settlement (Blocker #1, D12, Blocker #5, Blocker #6, and bounded cross-tick checkpointed reconciliation).
+  const expectedReceiptRef = use.ref ?? null;
   let snapshot: CouponSnapshot[] = [];
   let receiptRev = receiptSnap?.revision ?? null;
   let alreadyReconciled = false;
   let reconcileState: ReceiptReconcileState | undefined = undefined;
   if (receiptSnap && isReceiptRecord(receiptSnap.value) && !receiptSnap.value.completed && receiptSnap.value.couponSnapshot) {
-    if (!receiptMatchesPayload(receiptSnap.value, use.order, null, emailHash, use.test)) {
+    if (!receiptMatchesPayload(receiptSnap.value, use.order, expectedReceiptRef, emailHash, use.test)) {
       throw new DeterministicMismatchError("receipt_conflict", "In-flight ref-less receipt payload mismatch.");
     }
     snapshot = receiptSnap.value.couponSnapshot;
@@ -495,7 +694,7 @@ async function settleOrder(
       completed: false,
       reconciled: use.test || !snapshot.some(s => s.limit !== undefined || s.oncePerShopper),
       orderId: use.order,
-      ref: null,
+      ref: expectedReceiptRef,
       ...(emailHash ? { emailHash } : {}),
       test: use.test,
       couponIds: snapshot.map(s => s.id),
@@ -518,7 +717,7 @@ async function settleOrder(
         reconciled: nextState.reconciled,
         ...(nextState.reconcile ? { reconcile: nextState.reconcile } : {}),
         orderId: use.order,
-        ref: null,
+        ref: expectedReceiptRef,
         ...(emailHash ? { emailHash } : {}),
         test: use.test,
         couponIds: snapshot.map(s => s.id),
@@ -695,11 +894,22 @@ async function settleOrder(
   }
 
   const couponIds = await writeUsesFromSnapshot(ctx, snapshot, use.order, emailHash, use.test, at, progress);
+  const consumedDet = await consumeDeterministicHold(ctx, {
+    orderId: use.order,
+    generation: deterministicTarget?.generation ?? null,
+    holdRef: deterministicTarget?.holdRef ?? null,
+    linkedHoldRef: null,
+    operationKey: use.order,
+    committedAt: at,
+  });
+  if (consumedDet.linkedHoldRef) {
+    await releaseLinkedRefOnReflessSettle(ctx, use.order, consumedDet.linkedHoldRef, at, nowMs);
+  }
   const completedReceipt: ReceiptRecord = {
     kind: "receipt",
     completed: true,
     orderId: use.order,
-    ref: null,
+    ref: expectedReceiptRef,
     ...(emailHash ? { emailHash } : {}),
     test: use.test,
     couponIds,

@@ -1,6 +1,7 @@
 // The store's own coupon records, in the plugin's storage (coupons-plugin-home-20261124).
 import type { PluginContext } from "emdash/plugin";
 import { DEFAULT_ZONE, validZone } from "./dates.js";
+import type { DeterministicHoldRecord } from "./holds.js";
 import { isCoupon, keyOf, type Coupon, type Terms } from "./terms.js";
 
 /** Sentinel `until` value for pinned holds, receipts, and quarantine records so TTL sweeps retain them. */
@@ -23,6 +24,8 @@ export interface EnvelopeOwner {
   orderId: string;
   attemptId?: string;
   operationKey?: string;
+  deterministicRef?: string;
+  deterministicGeneration?: number;
 }
 
 export type EnvelopePhase =
@@ -78,6 +81,8 @@ export interface LegacyHoldPin {
   pinnedAt: string;
   holdUntil: string;
   deadlineAt?: number;
+  deterministicRef?: string;
+  deterministicGeneration?: number;
 }
 
 /** Legacy hold lifecycle marker stored in `guesses['marker:' + sha256(ref)]` for pre-upgrade `h_` holds. */
@@ -126,6 +131,7 @@ export interface ReceiptRecord {
   reconcile?: ReceiptReconcileState;
   orderId: string;
   ref: string | null;
+  linkedHoldRef?: string;
   emailHash?: string;
   test: boolean;
   couponIds: string[];
@@ -156,7 +162,7 @@ export interface QuarantineRecord {
   until: string;
 }
 
-export type GuessDoc = CartEnvelope | ConnectionGuess | HoldSnapshotRecord | ReceiptRecord | QuarantineRecord;
+export type GuessDoc = CartEnvelope | ConnectionGuess | HoldSnapshotRecord | ReceiptRecord | QuarantineRecord | DeterministicHoldRecord;
 
 /** Generation-scoped capacity projection row in `holds['${ref}:${couponId}']` (D5), or legacy pre-upgrade `holds['${cart}:${couponId}']`. */
 export interface Hold {
@@ -763,8 +769,8 @@ export async function sweep(ctx: PluginContext, rounds = 1): Promise<number> {
             if ((await db(inner).holds.compareAndDelete(id, current.revision)).applied) gone++;
             continue;
           }
-          // Discriminate guesses prefixes (D4, D16, immutable per-ref snapshots, and legacy pinned markers).
-          if (id.startsWith("receipt:") || id.startsWith("quarantine:") || id.startsWith("snap:")) continue;
+          // Discriminate guesses prefixes (D4, D16, immutable per-ref snapshots, deterministic hold tombstones/owners, and legacy pinned markers).
+          if (id.startsWith("receipt:") || id.startsWith("quarantine:") || id.startsWith("snap:") || id.startsWith("dhold:")) continue;
           if (legacyMarkerOf(current.value)?.state === "pinned") continue;
           if (id.startsWith("cart:") && isCartEnvelope(current.value)) {
             if (current.value.until > now) continue;
