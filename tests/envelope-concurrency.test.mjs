@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { assertPlainPrototypes, courier, lines, owner, store, storeCode } from "./store.mjs";
 
 const routes = plugin.routes;
@@ -15,7 +16,7 @@ const deliver = (ctx, items, over = {}) => routes["courier/inbox"].handler(couri
   op: "deliver", from: "dinkus-commerce", topic: "order.paid", after: null, next: "k1", items, ...over,
 }), ctx);
 const save = async (ctx, fields) => {
-  const res = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  const res = await approvedSave(ctx, { discount: "percent", percent: "10", ...fields });
   assert.equal(res.saved, true, JSON.stringify(res.problems));
   return res.coupon;
 };
@@ -714,7 +715,7 @@ test("P1 #2 regression: late order.paid resolves from snap:<ref> after expiry+sw
 
     // Rival claims & pays the 1 use and owner renames SNAP1 -> SNAP1NEW before exp-cart's late payment arrives.
     const rival = await ask(ctx, { cart: "rival-cart", email: "other@example.test", codes: ["SNAP1"], hold: true });
-    await routes["tools/save"].handler(owner({ id: c1.id, version: c1.version, code: "SNAP1NEW", limit: "1" }), ctx);
+    await approvedSave(ctx, { id: c1.id, version: c1.version, code: "SNAP1NEW", limit: "1" });
     const rivalPaid = await deliver(ctx, [
       paid("ord-rival", { from: "dinkus-coupons", ref: rival.answer.ref, codes: ["SNAP1"] }, { email: "other@example.test" }),
     ], { after: null, next: "k-r1" });

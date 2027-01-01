@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { courier, lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
@@ -325,7 +326,7 @@ test("an NFD coupon stored before the ASCII rule still matches that exact key, r
   const view = await routes["tools/get"].handler(owner({ code: NFD }), ctx);
   assert.equal(view.coupon.used, 1);
   assert.equal(view.coupon.held, 0);
-  const fixed = await routes["tools/save"].handler(owner({ id, version: 1, code: "CAFE25" }), ctx);
+  const fixed = await approvedSave(ctx, { id, version: 1, code: "CAFE25" });
   assert.equal(fixed.saved, true, JSON.stringify(fixed.problems));
   assert.equal(fixed.coupon.id, id);
   assert.equal(fixed.coupon.used, 1);

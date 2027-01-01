@@ -507,7 +507,7 @@ export async function listCoupons(ctx: PluginContext, cursor?: string, limit = 2
 
 export type Saved = { saved: { id: string; coupon: Coupon } } | { problem: "taken" | "changed" | "gone" };
 
-async function writeCoupon(ctx: PluginContext, id: string, revision: string | null, coupon: Coupon): Promise<Saved> {
+export async function writeCoupon(ctx: PluginContext, id: string, revision: string | null, coupon: Coupon): Promise<Saved> {
   try {
     const result = await db(ctx).coupons.compareAndSet(id, revision, coupon);
     return result.applied ? { saved: { id, coupon } } : { problem: "changed" };
@@ -539,6 +539,7 @@ export async function saveCoupon(ctx: PluginContext, terms: Terms, edit?: { id: 
   if (!current || !isCoupon(current.value)) return { problem: "gone" };
   if (current.value.version !== edit.version) return { problem: "changed" };
   const coupon: Coupon = { ...terms, version: edit.version + 1, createdAt: current.value.createdAt, updatedAt: now };
+  if (current.value.lastUpsert) coupon.lastUpsert = current.value.lastUpsert;
   return writeCoupon(ctx, edit.id, current.revision, coupon);
 }
 

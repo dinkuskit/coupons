@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
@@ -11,7 +12,7 @@ const ask = (ctx, input) => routes["checkout/answer"].handler(storeCode({ cart: 
 test("saving a new coupon with accented/non-ASCII characters is rejected", async () => {
   const ctx = store();
   for (const code of ["CAFÉ25", "café25", "ÑANDU10", "naïve-10", "SEÑOR5", "ünïcode10"]) {
-    const done = await routes["tools/save"].handler(owner({ code, discount: "percent", percent: "10" }), ctx);
+    const done = await approvedSave(ctx, { code, discount: "percent", percent: "10" });
     assert.equal(done.saved, false, `expected ${code} to be rejected`);
     assert.ok(
       done.problems.some(problem => /ASCII|English letters/.test(problem)),
@@ -34,7 +35,7 @@ test("the admin form refuses accented codes and keeps the typed value with an AS
 test("other invalid characters stay refused: spaces and punctuation", async () => {
   const ctx = store();
   for (const code of ["CAFE 25", "CAFE.25", "CAFE+25", "CAFE/25", "CAFE:25", "CAFÉ*"]) {
-    const done = await routes["tools/save"].handler(owner({ code, discount: "percent", percent: "10" }), ctx);
+    const done = await approvedSave(ctx, { code, discount: "percent", percent: "10" });
     assert.equal(done.saved, false, code);
   }
 });
@@ -42,7 +43,7 @@ test("other invalid characters stay refused: spaces and punctuation", async () =
 test("ASCII codes save, apply and checkout normally, case-insensitively", async () => {
   const ctx = store();
   for (const code of ["CAFE25", "SPRING-25", "SAVE_10", "A1-b_2", "Z".repeat(64)]) {
-    const done = await routes["tools/save"].handler(owner({ code, discount: "percent", percent: "10" }), ctx);
+    const done = await approvedSave(ctx, { code, discount: "percent", percent: "10" });
     assert.equal(done.saved, true, `${code}: ${JSON.stringify(done.problems)}`);
   }
   const preview = await ask(ctx, { codes: ["cafe25"] });
@@ -89,7 +90,7 @@ test("a legacy stored non-ASCII coupon is rejected cleanly on preview and hold, 
   assert.equal(lower.codes[0].reason, "unsupported");
   assert.equal(lower.answer, null);
   // A supported code alongside the legacy one still works alone, and the legacy one blocks hold.
-  await routes["tools/save"].handler(owner({ code: "CAFE25", discount: "percent", percent: "10" }), ctx);
+  await approvedSave(ctx, { code: "CAFE25", discount: "percent", percent: "10" });
   const mixedPreview = await ask(ctx, { codes: ["CAFE25", "CAFÉ25"] });
   assert.deepEqual(mixedPreview.codes.map(code => code.ok), [true, false]);
   assert.deepEqual(mixedPreview.answer.codes, ["CAFE25"]);
@@ -108,7 +109,7 @@ test("unsupported codes do not count as wrong guesses", async () => {
     combines: { product: false, order: false, shipping: false },
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   });
-  await routes["tools/save"].handler(owner({ code: "REAL", discount: "percent", percent: "10" }), ctx);
+  await approvedSave(ctx, { code: "REAL", discount: "percent", percent: "10" });
   for (let n = 0; n < 10; n++) {
     assert.equal((await ask(ctx, { codes: ["CAFÉ25"], connection: "203.0.113.7" })).codes[0].reason, "unsupported");
   }

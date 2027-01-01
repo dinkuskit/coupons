@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { courier, owner, store } from "./store.mjs";
+import { approvedSave } from "./approval.mjs";
+import { courier, store } from "./store.mjs";
 
 // Each normal storage or KV call uses one query in the D1-backed store. The budget fixture
 // counts only those plugin calls, not the runtime's own work.
@@ -24,7 +25,7 @@ export async function couponListFixture(plugin) {
   const codes = Array.from({ length: 26 }, (_, index) => `TRAIL${String(index + 1).padStart(2, "0")}`);
   const coupons = [];
   for (const [index, code] of codes.entries()) {
-    const result = await plugin.routes["tools/save"].handler(owner({ code, discount: "percent", percent: "10", limit: "8" }), ctx);
+    const result = await approvedSave(ctx, { code, discount: "percent", percent: "10", limit: "8" });
     assert.equal(result.saved, true);
     const { id } = result.coupon;
     const row = await ctx.storage.coupons.get(id);

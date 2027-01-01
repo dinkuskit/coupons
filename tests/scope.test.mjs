@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { owner, store, storeCode } from "./store.mjs";
 
 const admin = plugin.routes.admin.handler;
@@ -19,9 +20,9 @@ test("the coupon form keeps every chosen category when editing a coupon saved by
   const ctx = store();
   const scope = categories.join(", ");
   assert.ok(scope.length > 4000);
-  const { saved, coupon } = await plugin.routes["tools/save"].handler(owner({
+  const { saved, coupon } = await approvedSave(ctx, {
     code: "TRAIL", discount: "percent", percent: "15", appliesTo: "categories", ids: categories,
-  }), ctx);
+  });
   assert.equal(saved, true);
   assert.equal((await apply(ctx, "initial-cart", categories.at(-1))).codes[0].off, "300");
 

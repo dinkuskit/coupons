@@ -39,6 +39,8 @@ export interface Coupon {
   combines: Record<Kind, boolean>;
   createdAt: string;
   updatedAt: string;
+  /** Last successful agent write, committed with the rule. Never part of the editable terms. */
+  lastUpsert?: { key: string; digest: string; version: number };
 }
 
 export const keyOf = (code: string) => code.trim().toUpperCase();
@@ -151,7 +153,7 @@ const CODE = /^[A-Za-z0-9_-]+$/;
 export const isCheckoutCode = (code: string): boolean => CODE.test(code);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
-export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt">;
+export type Terms = Omit<Coupon, "version" | "createdAt" | "updatedAt" | "lastUpsert">;
 
 /**
  * A draft as the coupon's terms in the store's time zone, or what to fix in plain words. A blank first day starts

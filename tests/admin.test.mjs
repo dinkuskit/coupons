@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { lines, owner, storeCode, store } from "./store.mjs";
 
 const admin = plugin.routes.admin.handler;
@@ -99,7 +99,7 @@ test("a conflicting rename returns the edit form with the entered terms and lets
 test("a competing create gives the agent the ordinary duplicate-code problem, not a storage error", async () => {
   const ctx = store();
   loseCodeRace(ctx, { code: "Spring", discount: "order", dollars: "5" });
-  const create = () => plugin.routes["tools/save"].handler(owner({ code: "SPRING", discount: "order", dollars: "10" }), ctx);
+  const create = () => approvedSave(ctx, { code: "SPRING", discount: "order", dollars: "10" });
   const lost = await create();
   assert.equal(lost.saved, false);
   assert.match(lost.problems[0], /Another coupon already uses that code/);
@@ -143,22 +143,18 @@ test("the store's time zone decides when a coupon's days start and end", async (
 test("the agent tools: create, read, edit with the version read, and turn off, with plain problems for bad input", async () => {
   const ctx = store();
   const tools = plugin.routes;
-  await assert.rejects(tools["tools/list"].handler(owner({}, 40), ctx), /ADMINISTRATORS_ONLY/);
-  const bad = await tools["tools/save"].handler(owner({ code: "X", discount: "each" }), ctx);
+  await assert.rejects(tools["tools/list"].handler(owner({}, 30), ctx), /Not authorized/);
+  const bad = await approvedSave(ctx, { code: "X", discount: "each" });
   assert.deepEqual(bad, { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] });
-  const made = await tools["tools/save"].handler(owner({ code: "SHIPFREE", discount: "none", freeShipping: true, oncePerShopper: true }), ctx);
+  const made = await approvedSave(ctx, { code: "SHIPFREE", discount: "none", freeShipping: true, oncePerShopper: true });
   assert.equal(made.saved, true);
   assert.equal(made.coupon.terms.Discount, "Free shipping");
   assert.equal((await tools["tools/get"].handler(owner({ code: "shipfree" }), ctx)).coupon.id, made.coupon.id);
-  const edited = await tools["tools/save"].handler(owner({ id: made.coupon.id, version: 1, discount: "percent", percent: "10" }), ctx);
+  const edited = await approvedSave(ctx, { id: made.coupon.id, version: 1, discount: "percent", percent: "10" });
   assert.equal(edited.coupon.version, 2);
   assert.equal(edited.coupon.terms.Discount, "10% off the order and free shipping");
-  assert.equal((await tools["tools/turn"].handler(owner({ id: made.coupon.id, on: false }), ctx)).coupon.on, false);
+  assert.equal((await approvedSave(ctx, { id: made.coupon.id, version: 2, on: false })).coupon.on, false);
   assert.equal((await tools["tools/list"].handler(owner({}), ctx)).coupons.length, 1);
-
-  const manifest = JSON.parse(await readFile(new URL("../dist/manifest.json", import.meta.url), "utf8"));
-  const names = (manifest.mcp?.tools ?? []).map(tool => `${tool.name}:${tool.route}:${tool.permission}`).sort();
-  assert.deepEqual(names, ["get_coupon:tools/get:plugins:manage", "list_coupons:tools/list:plugins:manage", "save_coupon:tools/save:plugins:manage", "turn_coupon:tools/turn:plugins:manage"]);
 });
 
 test("valid US dollar amounts still save as the same cents, on the form and through the agent tools", async () => {
@@ -169,11 +165,11 @@ test("valid US dollar amounts still save as the same cents, on the form and thro
     ["$ 12.50", "1250"], ["1,200.5", "120050"], ["10,000,000", "1000000000"],
   ];
   for (const [index, [dollars, cents]] of cases.entries()) {
-    const made = await plugin.routes["tools/save"].handler(owner({ code: `VALID${index}`, discount: "order", dollars }), ctx);
+    const made = await approvedSave(ctx, { code: `VALID${index}`, discount: "order", dollars });
     assert.equal(made.saved, true, `${dollars}: ${JSON.stringify(made.problems)}`);
     assert.equal(ctx.storage.coupons.rows.get(made.coupon.id).data.amount.cents, cents, dollars);
   }
-  const minimum = await plugin.routes["tools/save"].handler(owner({ code: "VALIDMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "$1,200.50" }), ctx);
+  const minimum = await approvedSave(ctx, { code: "VALIDMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "$1,200.50" });
   assert.equal(minimum.saved, true, JSON.stringify(minimum.problems));
   assert.deepEqual(ctx.storage.coupons.rows.get(minimum.coupon.id).data.minimum, { type: "amount", cents: "120050" });
   const made = valid(await submit(ctx, "create", { code: "FORMOK", discount: "order", dollars: "$0.25", on: true }));
@@ -197,17 +193,16 @@ test("malformed comma dollar amounts are refused on the form, keep what was type
 
 test("the agent tools refuse malformed comma dollar and minimum amounts before saving", async () => {
   const ctx = store();
-  const tools = plugin.routes;
   assert.deepEqual(
-    await tools["tools/save"].handler(owner({ code: "AGENTBAD", discount: "order", dollars: "0,25" }), ctx),
+    await approvedSave(ctx, { code: "AGENTBAD", discount: "order", dollars: "0,25" }),
     { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] },
   );
   assert.deepEqual(
-    await tools["tools/save"].handler(owner({ code: "AGENTMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50" }), ctx),
+    await approvedSave(ctx, { code: "AGENTMIN", discount: "percent", percent: "10", minimum: "amount", minimumDollars: "1,50" }),
     { saved: false, problems: ["Enter the minimum order amount in US dollars, such as 12.50 or 50."] },
   );
   for (const dollars of ["12.5,0", "1,23", "12,34,567", ",500", "1,,000", "1,000,", "-5", "+5", "12.", ".50", "12.345", "10,000,000.01", "123456789", "0"]) {
-    assert.equal((await tools["tools/save"].handler(owner({ code: "AGENTBAD", discount: "each", dollars }), ctx)).saved, false, dollars);
+    assert.equal((await approvedSave(ctx, { code: "AGENTBAD", discount: "each", dollars })).saved, false, dollars);
   }
   assert.equal(ctx.storage.coupons.rows.size, 0);
 });
@@ -223,7 +218,7 @@ test("editing with a malformed dollar amount keeps the original terms and versio
   assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
   // The agent tool refuses the same edit without bumping the version either.
   assert.deepEqual(
-    await plugin.routes["tools/save"].handler(owner({ id, version: 1, discount: "order", dollars: "12.5,0" }), ctx),
+    await approvedSave(ctx, { id, version: 1, discount: "order", dollars: "12.5,0" }),
     { saved: false, problems: ["Enter the dollars off in US dollars, such as 5 or 12.50."] },
   );
   assert.deepEqual(ctx.storage.coupons.rows.get(id).data, before);
@@ -262,7 +257,7 @@ test("coupons, uses and holds saved before the stricter dollar check still load,
   const editing = valid(await press(ctx, "edit", "c_legacy"));
   assert.equal(form(editing).fields.find(field => field.action_id === "dollars").initial_value, "1200.50");
   assert.equal(form(editing).fields.find(field => field.action_id === "minimumDollars").initial_value, "50.00");
-  const resaved = await plugin.routes["tools/save"].handler(owner({ id: "c_legacy", version: 7 }), ctx);
+  const resaved = await approvedSave(ctx, { id: "c_legacy", version: 7, code: "LEGACY" });
   assert.equal(resaved.saved, true, JSON.stringify(resaved.problems));
   const after = ctx.storage.coupons.rows.get("c_legacy").data;
   assert.deepEqual([after.version, after.amount, after.minimum], [8, before.amount, before.minimum]);

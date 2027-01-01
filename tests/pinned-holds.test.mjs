@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { courier, lines, owner, store, storeCode } from "./store.mjs";
 
 const routes = plugin.routes;
 const save = async (ctx, fields) => {
-  const done = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  const done = await approvedSave(ctx, { discount: "percent", percent: "10", ...fields });
   assert.equal(done.saved, true, JSON.stringify(done.problems));
   return done.coupon;
 };
@@ -186,7 +187,7 @@ test("60-minute coupon lineage deadline never slides across 10 release/reclaim c
       setNow(t0 + i * 5 * 60_000);
       const code = i === 5 ? "EPOCH2" : (i > 5 ? "EPOCH2" : "EPOCH");
       if (i === 5) {
-        const renamed = await routes["tools/save"].handler(owner({ id: coupon.id, version: coupon.version, code: "EPOCH2", limit: "1" }), ctx);
+        const renamed = await approvedSave(ctx, { id: coupon.id, version: coupon.version, code: "EPOCH2", limit: "1" });
         assert.equal(renamed.saved, true);
       }
       const next = await ask(ctx, { codes: [code], hold: true });

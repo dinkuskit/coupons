@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
-import { owner, store, storeCode } from "./store.mjs";
+import { approvedSave } from "./approval.mjs";
+import { store, storeCode } from "./store.mjs";
 
 const money = ["TRAIL", "CAMP", "LAKE", "PINE", "PASS"];
 const shipping = "FREIGHT";
@@ -29,10 +30,10 @@ async function setup(limit = "1", extraCodes = []) {
   const ids = new Map();
   for (const code of [...money, "RIDGE", shipping, ...extraCodes]) {
     const isShip = code === shipping || code.endsWith("SHIP");
-    const result = await route(ctx, "tools/save", owner({
+    const result = await approvedSave(ctx, {
       code, limit, oncePerShopper: true, combinesWithOrder: true, combinesWithShipping: true,
       ...(isShip ? { discount: "none", freeShipping: true } : { discount: "percent", percent: "1" }),
-    }));
+    });
     assert.equal(result.saved, true);
     ids.set(code, result.coupon.id);
   }

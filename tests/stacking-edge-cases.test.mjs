@@ -4,11 +4,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
+import { approvedSave } from "./approval.mjs";
 import { lines, owner, storeCode, store } from "./store.mjs";
 
 const routes = plugin.routes;
 const save = async (ctx, fields) => {
-  const done = await routes["tools/save"].handler(owner({ discount: "percent", percent: "10", ...fields }), ctx);
+  const done = await approvedSave(ctx, { discount: "percent", percent: "10", ...fields });
   assert.equal(done.saved, true, JSON.stringify(done.problems));
   return done.coupon;
 };
